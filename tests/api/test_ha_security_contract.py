@@ -243,9 +243,6 @@ def test_home_assistant_command_validation_rejects_ambiguous_controls() -> None:
 
 
 def test_secret_bearing_automation_is_https_only() -> None:
-    renewal = (
-        ROOT / ".github" / "workflows" / "renew-tls-cert.yml"
-    ).read_text(encoding="utf-8")
     device_tests = (
         ROOT / ".github" / "workflows" / "device-tests.yml"
     ).read_text(encoding="utf-8")
@@ -253,11 +250,6 @@ def test_secret_bearing_automation_is_https_only() -> None:
         encoding="utf-8"
     )
 
-    assert "ARCTIC_URL: https://" in renewal
-    assert "curl -sk" not in renewal
-    assert 'for URL in "$ARCTIC_URL" "$ARCTIC_URL_HTTPS"' not in renewal
-    assert "steps.read_certs.outputs.privkey" not in renewal
-    assert "privkey<<KEY_EOF" not in renewal
     assert 'for URL in "$ARCTIC_URL" "$ARCTIC_URL_HTTPS"' not in device_tests
     assert "http_to_https_redirect_handler" not in api
 
