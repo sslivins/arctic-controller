@@ -2,8 +2,8 @@ name: Keep-Alive
 
 # Resets GitHub's 60-day scheduled-workflow inactivity timer by force-pushing
 # an empty commit to a dedicated `keepalive` branch on the 1st of each month.
-# Without this, Device Tests and Renew TLS Certificate get auto-disabled and
-# silently stop running.
+# Without this, the scheduled Device Tests get auto-disabled and silently stop
+# running.
 #
 # We don't push to main because branch protection requires status checks; any
 # branch push counts as repo activity for the inactivity timer.
