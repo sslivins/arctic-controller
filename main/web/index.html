@@ -1027,7 +1027,7 @@
         ["performance", "Heat output & COP", "#f97316", slIcon('<path d="M3 12h4l3-8 4 16 3-8h4"/>')]]],
       ["Connection", [
         ["wifi", "WiFi", "#3b82f6", slIcon('<path d="M2 9a15 15 0 0 1 20 0M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r=".8" fill="currentColor"/>')],
-        ["home_assistant", "Home Assistant", "#06b6d4", slIcon('<path d="M3 11l9-7 9 7v9H3z"/><path d="M9 20v-6h6v6"/>')]]],
+        ["home_assistant", "Integrations", "#06b6d4", slIcon('<path d="M3 11l9-7 9 7v9H3z"/><path d="M9 20v-6h6v6"/>')]]],
       ["Controller", [
         ["preferences", "Preferences", "#14b8a6", slIcon('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>')],
         ["time", "Time & Location", "#22c55e", slIcon('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>')],
@@ -2504,31 +2504,34 @@
         // The client's request reissued the code; only the controller's
         // screen shows it, so approving needs someone at the unit.
         const downgraded = grant.scope !== grant.requested_scope;
+        const replaced = grant.replaces_existing
+          ? ((ha.clients || []).find(c => String(c.name).toLowerCase() === String(grant.name).toLowerCase()) || { name: grant.name, scope: "control" })
+          : null;
         body = `<div class="ha-request" data-ha-request>
           <div class="notice"><strong>${esc(grant.name)}</strong> is asking for ${grant.requested_scope === "read" ? "read-only" : "control"} access${grant.requester_ip ? ` from ${esc(grant.requester_ip)}` : ""}.
           ${downgraded ? ` It will get read-only access.` : ""}
-          ${grant.replaces_existing ? `<br>This replaces the paired client with the same name.` : ""}</div>
+          ${replaced ? `<br>Replaces ${esc(replaced.name)} (${scopeLabel(replaced.scope)}).` : ""}</div>
           <p class="metric-sub">To approve, read the code shown on the controller's screen into the client. Deny closes the pairing window.</p>
           <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
           <div class="btn-row" style="margin-top:14px"><button class="btn danger" data-action="ha-deny">Deny</button></div></div>`;
       } else if (active && code) {
-        body = `<div class="notice">Pairing is active. Enter this code in Home Assistant to finish.${grant ? ` This code grants <strong>${esc(grant.name)}</strong>: ${scopeLabel(grant.scope)}.` : ""}</div>
+        body = `<div class="notice">Pairing is active. Enter this code in ${esc(grant ? grant.name : "Home Assistant")} to finish.${grant ? ` This code grants <strong>${esc(grant.name)}</strong>: ${scopeLabel(grant.scope)}.` : ""}</div>
           <div style="font-size:44px;letter-spacing:12px;text-align:center;color:var(--cp-accent);font-weight:700;margin:14px 0">${esc(code)}</div>
           <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
           <div class="btn-row" style="margin-top:14px"><button class="btn" data-action="copy-ha-code">Copy code</button><button class="btn danger" data-action="ha-cancel">Cancel pairing</button></div>`;
       } else if (active) {
-        body = `<div class="notice">A pairing window is already open. Enter the code shown where it was started (this page or the controller's screen) into Home Assistant, or cancel to start a new one.</div>
+        body = `<div class="notice">A pairing window is already open. Enter the code shown where it was started (this page or the controller's screen) into the client, or cancel to start a new one.</div>
           <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
           <div class="btn-row" style="margin-top:14px"><button class="btn danger" data-action="ha-cancel">Cancel pairing</button></div>`;
       } else {
         const pairIntro = paired
-          ? "This controller is paired with Home Assistant. Re-pair to connect a different Home Assistant or refresh the credential — the current connection keeps working until you finish."
-          : "Start pairing to connect this controller to Home Assistant. A six-digit code will be shown here; enter it in Home Assistant to finish.";
+          ? "Pair again to add an integration client, such as Home Assistant, or to refresh one's credential. Clients that are already paired keep working."
+          : "Start pairing to connect an integration client, such as Home Assistant. A six-digit code will be shown here; enter it in the client to finish.";
         body = `<p class="metric-sub">${pairIntro}</p>
           <div class="btn-row"><button class="btn ${paired ? "" : "primary"}" data-action="ha-pair">${paired ? "Re-pair" : "Start pairing"}</button></div>`;
       }
       return `<div class="grid"><section class="card">
-        <div class="card-head"><h2>Home Assistant</h2><span class="badge ${paired ? "good" : ""}">${paired ? "Paired" : "Not paired"}</span></div>
+        <div class="card-head"><h2>Integrations</h2><span class="badge ${paired ? "good" : ""}">${paired ? "Paired" : "Not paired"}</span></div>
         <div class="kv"><span>Device name</span><strong>${esc(ha.device_name || "--")}</strong></div>
         ${body}
         ${haClientsTable(ha.clients || [])}

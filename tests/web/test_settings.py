@@ -101,7 +101,7 @@ class TestSettingsWorkspace:
         expect(dashboard_page.locator(".settings-nav .sl-gh")).to_have_text(
             ["Heat pump", "Connection", "Controller", "Security", "System"])
         labels = dashboard_page.locator(".settings-nav .sl-t").all_inner_texts()
-        assert labels == ["Heat output & COP", "WiFi", "Home Assistant", "Preferences",
+        assert labels == ["Heat output & COP", "WiFi", "Integrations", "Preferences",
                           "Time & Location", "Display", "Security", "Firmware", "Diagnostics", "System"]
 
     def test_rows_show_current_values(self, dashboard_page: Page):

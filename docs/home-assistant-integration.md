@@ -434,7 +434,7 @@ name, scope, requested scope, requester address, `replaces_existing`). A
 window opened from the Security screen to reset credentials cannot pair a
 client.
 
-The web UI and the admin API (`X-API-Key` or session) list clients through
+The web UI (Settings → Integrations) and the admin API (`X-API-Key` or session) list clients through
 `GET /api/ha/status` (`clients`, `max_clients`) and revoke one with
 `POST /api/ha/revoke {"id": N}`; a revoked client's WebSocket closes. Without a
 body `POST /api/ha/revoke` keeps its old meaning: revoke every client and
