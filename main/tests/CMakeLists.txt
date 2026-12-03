@@ -117,7 +117,7 @@ add_test(NAME history_storage COMMAND test_history_storage)
 # auth_manager spawns threads: its whole point is contending the integration-
 # token mutex, which a single-threaded test cannot do.
 find_package(Threads REQUIRED)
-add_executable(test_auth_manager test_auth_manager.cpp)
+add_executable(test_auth_manager test_auth_manager.cpp host_stubs/time_fake.cpp)
 target_link_libraries(test_auth_manager PRIVATE arctic_main_host Threads::Threads)
 add_test(NAME auth_manager COMMAND test_auth_manager)
 

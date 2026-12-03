@@ -13,7 +13,6 @@
 #include <freertos/semphr.h>
 #include <stddef.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
 
 static const char* TAG = "auth_mgr";
@@ -171,7 +170,14 @@ static int64_t integration_now(void)
 
 static bool name_equal(const char* lhs, const char* rhs)
 {
-    return strcasecmp(lhs, rhs) == 0;
+    for (;; ++lhs, ++rhs) {
+        unsigned char a = (unsigned char)*lhs;
+        unsigned char b = (unsigned char)*rhs;
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return false;
+        if (a == 0) return true;
+    }
 }
 
 static bool is_default_control_client(const integration_client_t* client)
