@@ -1920,9 +1920,17 @@ paths:
                     enum: [closed, open, requested, setup]
                     description: >-
                       `open`: an integration window grants its default
-                      client. `requested`: a client filed a request; its code
-                      is shown on the device screen only. `setup`: the
+                      client. `requested`: a client filed a request and the
+                      code was reissued (device screen, or
+                      `GET /api/ha/pair` for an administrator). `setup`: the
                       window authorizes a credential reset and pairs nothing.
+                  pairing_generation:
+                    type: integer
+                    description: >-
+                      Changes whenever the pairing code or grant changes. This
+                      response never carries the code; fetch
+                      `GET /api/ha/pair` when this moves.
+                    example: 7
                   pairing_request:
                     type: object
                     nullable: true
@@ -1992,6 +2000,41 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
   /api/ha/pair:
+    get:
+      tags:
+      - HomeAssistant
+      summary: Read the open pairing window and its code (web UI)
+      description: |
+        Returns what the controller's Integrations screen shows for the open
+        integration window, including the current code. After a client's
+        `POST /api/v1/pair/request` this is the reissued code, so an
+        administrator can approve the request from the web UI. The admin
+        already has full control of the controller, so this grants nothing
+        new. Never answered on port 8443 or for integration tokens, and never
+        returns the code of a credential-reset (`setup`) window.
+      operationId: getHomeAssistantPairing
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      responses:
+        '200':
+          description: 'The open integration window (sent with `Cache-Control: no-store`)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HaPairingWindow'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No integration pairing window is open
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     post:
       tags:
       - HomeAssistant
@@ -2001,8 +2044,8 @@ paths:
         six-digit code. Enter it into Home Assistant to complete pairing. With
         no client request the code grants "Home Assistant" with `control`; the
         device screen shows the window too. If a client then files
-        `POST /api/v1/pair/request`, this code stops working and the new one
-        is shown on the device screen only.
+        `POST /api/v1/pair/request`, this code stops working; the new one is
+        shown on the device screen and by `GET /api/ha/pair`.
 
         The authenticated web user is already a full administrator, so returning
         the code here is not a privilege escalation; the integration token it
@@ -2095,6 +2138,70 @@ paths:
                   ok:
                     type: boolean
                     example: true
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No pairing request is pending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/ha/pair/new-code:
+    post:
+      tags:
+      - HomeAssistant
+      summary: Issue a new code for the pending request (web UI)
+      description: |
+        New Code, as on the device screen: the old code stops working and the
+        failed-attempt count resets; the grant and the timer stay. Only while
+        a client request is pending.
+      operationId: newHomeAssistantPairingCode
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      responses:
+        '200':
+          description: 'The window with its new code (sent with `Cache-Control: no-store`)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HaPairingWindow'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No pairing request is pending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/ha/pair/downgrade:
+    post:
+      tags:
+      - HomeAssistant
+      summary: Grant the pending request read-only access (web UI)
+      description: |
+        Grant Read-only Instead, as on the device screen: the code stays the
+        same and grants `read`. The client still names the scope it asked for
+        when it claims. Only while a client request is pending.
+      operationId: downgradeHomeAssistantPairingRequest
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      responses:
+        '200':
+          description: 'The window with its downgraded grant (sent with `Cache-Control: no-store`)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HaPairingWindow'
         '401':
           description: API key required
           content:
@@ -5579,6 +5686,42 @@ components:
             POSIX TZ string derived from the location's IANA zone, or empty if
             there is no location or the zone is unmapped.
           example: "<PCT>7"
+    HaPairingWindow:
+      type: object
+      description: The open integration pairing window, as the device screen shows it
+      properties:
+        code:
+          type: string
+          description: Six-digit pairing code
+          example: "526203"
+        generation:
+          type: integer
+          description: Matches `pairing_generation` in `GET /api/ha/status`
+          example: 7
+        pairing_state:
+          type: string
+          enum: [open, requested]
+        expires_in_seconds:
+          type: integer
+          example: 300
+        pairing_request:
+          type: object
+          description: What the code grants (same fields as in `GET /api/ha/status`)
+          properties:
+            name:
+              type: string
+              example: BlackDiamondHub
+            scope:
+              type: string
+              enum: [read, control]
+            requested_scope:
+              type: string
+              enum: [read, control]
+            requester_ip:
+              type: string
+              nullable: true
+            replaces_existing:
+              type: boolean
     Error:
       type: object
       properties:

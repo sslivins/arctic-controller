@@ -68,6 +68,7 @@
 #include <esp_https_server.h>
 #include <esp_tls.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/platform_util.h>
 #include <esp_log.h>
 #include <lwip/sockets.h>
 #include <mdns.h>
@@ -338,6 +339,9 @@ static esp_err_t ha_manage_status_get_handler(httpd_req_t* req);
 static esp_err_t ha_manage_pair_post_handler(httpd_req_t* req);
 static esp_err_t ha_manage_pair_cancel_handler(httpd_req_t* req);
 static esp_err_t ha_manage_pair_deny_handler(httpd_req_t* req);
+static esp_err_t ha_manage_pair_get_handler(httpd_req_t* req);
+static esp_err_t ha_manage_pair_downgrade_handler(httpd_req_t* req);
+static esp_err_t ha_manage_pair_new_code_handler(httpd_req_t* req);
 static esp_err_t ha_manage_revoke_post_handler(httpd_req_t* req);
 
 // ============================================================================
@@ -1907,6 +1911,33 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(ha_manage_pair_deny_uri);
+
+    // GET /api/ha/pair - The open window's code and grant (admin, no-store)
+    httpd_uri_t ha_manage_pair_get_uri = {
+        .uri = "/api/ha/pair",
+        .method = HTTP_GET,
+        .handler = ha_manage_pair_get_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(ha_manage_pair_get_uri);
+
+    // POST /api/ha/pair/downgrade - Grant the pending request read-only access
+    httpd_uri_t ha_manage_pair_downgrade_uri = {
+        .uri = "/api/ha/pair/downgrade",
+        .method = HTTP_POST,
+        .handler = ha_manage_pair_downgrade_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(ha_manage_pair_downgrade_uri);
+
+    // POST /api/ha/pair/new-code - Reissue the pending request's code
+    httpd_uri_t ha_manage_pair_new_code_uri = {
+        .uri = "/api/ha/pair/new-code",
+        .method = HTTP_POST,
+        .handler = ha_manage_pair_new_code_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(ha_manage_pair_new_code_uri);
 
     // POST /api/ha/revoke - Revoke one integration client ({"id"}) or all
     httpd_uri_t ha_manage_revoke_uri = {
@@ -8678,6 +8709,41 @@ static void ha_manage_build_device_name(char* out, size_t out_len)
     snprintf(out, out_len, "Macon Heat Pump Controller %s", last4);
 }
 
+// Adds "pairing_request" (the grant of the open integration window, or null).
+static void ha_manage_add_grant(cJSON* root, const setup_pairing_status_t& pairing)
+{
+    if (pairing.state == SETUP_PAIRING_STATE_CLOSED) {
+        cJSON_AddNullToObject(root, "pairing_request");
+        return;
+    }
+    cJSON* grant = cJSON_AddObjectToObject(root, "pairing_request");
+    if (grant == nullptr) {
+        return;
+    }
+    cJSON_AddStringToObject(grant, "name", pairing.name);
+    cJSON_AddStringToObject(
+        grant, "scope", auth_mgr_integration_scope_name(pairing.scope));
+    cJSON_AddStringToObject(
+        grant, "requested_scope",
+        auth_mgr_integration_scope_name(pairing.requested_scope));
+    if (pairing.requester_ip[0] != '\0') {
+        cJSON_AddStringToObject(grant, "requester_ip", pairing.requester_ip);
+    } else {
+        cJSON_AddNullToObject(grant, "requester_ip");
+    }
+    cJSON_AddBoolToObject(
+        grant, "replaces_existing",
+        auth_mgr_integration_client_exists(pairing.name));
+}
+
+static const char* ha_manage_pairing_state_name(const setup_pairing_status_t& pairing)
+{
+    static const char* const PAIRING_STATES[] = {"closed", "open", "requested"};
+    return pairing.active && pairing.purpose == SETUP_PAIRING_PURPOSE_ADMIN
+               ? "setup"
+               : PAIRING_STATES[pairing.state];
+}
+
 static esp_err_t ha_manage_status_get_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
@@ -8696,36 +8762,14 @@ static esp_err_t ha_manage_status_get_handler(httpd_req_t* req)
     cJSON_AddBoolToObject(root, "pairing_active", pairing.active);
     cJSON_AddNumberToObject(
         root, "remaining_seconds", pairing.remaining_seconds);
-    // What the open window grants. Never the code: after a request it is
-    // shown on the device screen only.
-    static const char* const PAIRING_STATES[] = {"closed", "open", "requested"};
+    // What the open window grants, but never the code: this is polled every
+    // second, so the code is fetched (no-store) from GET /api/ha/pair only
+    // when pairing_generation says it changed.
     cJSON_AddStringToObject(
-        root, "pairing_state",
-        pairing.active && pairing.purpose == SETUP_PAIRING_PURPOSE_ADMIN
-            ? "setup"
-            : PAIRING_STATES[pairing.state]);
-    if (pairing.state != SETUP_PAIRING_STATE_CLOSED) {
-        cJSON* grant = cJSON_AddObjectToObject(root, "pairing_request");
-        if (grant != nullptr) {
-            cJSON_AddStringToObject(grant, "name", pairing.name);
-            cJSON_AddStringToObject(
-                grant, "scope", auth_mgr_integration_scope_name(pairing.scope));
-            cJSON_AddStringToObject(
-                grant, "requested_scope",
-                auth_mgr_integration_scope_name(pairing.requested_scope));
-            if (pairing.requester_ip[0] != '\0') {
-                cJSON_AddStringToObject(
-                    grant, "requester_ip", pairing.requester_ip);
-            } else {
-                cJSON_AddNullToObject(grant, "requester_ip");
-            }
-            cJSON_AddBoolToObject(
-                grant, "replaces_existing",
-                auth_mgr_integration_client_exists(pairing.name));
-        }
-    } else {
-        cJSON_AddNullToObject(root, "pairing_request");
-    }
+        root, "pairing_state", ha_manage_pairing_state_name(pairing));
+    cJSON_AddNumberToObject(
+        root, "pairing_generation", (double)pairing.generation);
+    ha_manage_add_grant(root, pairing);
     cJSON_AddNumberToObject(root, "max_clients", AUTH_INTEGRATION_MAX_CLIENTS);
     auth_integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
     const int count =
@@ -8828,6 +8872,82 @@ static esp_err_t ha_manage_pair_deny_handler(httpd_req_t* req)
     set_json_content_type(req);
     httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
+}
+
+// Sends the open integration window with its code (admin only, no-store), or
+// 404. A credential-reset window has no integration code to show.
+static esp_err_t ha_manage_send_pairing_code(httpd_req_t* req)
+{
+    char code[SETUP_PAIRING_CODE_LEN + 1] = {};
+    setup_pairing_status_t pairing = {};
+    if (!setup_pairing_copy_integration_code(code, &pairing)) {
+        send_json_error(req, "404 Not Found", "No pairing window is open");
+        return ESP_OK;
+    }
+
+    set_json_content_type(req);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "code", code);
+    mbedtls_platform_zeroize(code, sizeof(code));
+    cJSON_AddNumberToObject(root, "generation", (double)pairing.generation);
+    cJSON_AddStringToObject(
+        root, "pairing_state", ha_manage_pairing_state_name(pairing));
+    cJSON_AddNumberToObject(
+        root, "expires_in_seconds", pairing.remaining_seconds);
+    ha_manage_add_grant(root, pairing);
+
+    char* json_str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json_str == nullptr) {
+        send_json_error(req, "500 Internal Server Error", "Out of memory");
+        return ESP_OK;
+    }
+    httpd_resp_sendstr(req, json_str);
+    mbedtls_platform_zeroize(json_str, strlen(json_str));
+    free(json_str);
+    return ESP_OK;
+}
+
+// GET /api/ha/pair - the open integration window's code and grant. Admins get
+// what the controller's screen shows, including the code reissued for a
+// client's request.
+static esp_err_t ha_manage_pair_get_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    return ha_manage_send_pairing_code(req);
+}
+
+// POST /api/ha/pair/downgrade - Grant Read-only Instead, as on the device.
+static esp_err_t ha_manage_pair_downgrade_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    if (!setup_pairing_downgrade()) {
+        send_json_error(req, "404 Not Found", "No pending pairing request");
+        return ESP_OK;
+    }
+    return ha_manage_send_pairing_code(req);
+}
+
+// POST /api/ha/pair/new-code - New Code, as on the device: the old code stops
+// working; the grant and timer stay.
+static esp_err_t ha_manage_pair_new_code_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    if (!setup_pairing_regenerate(nullptr)) {
+        send_json_error(req, "404 Not Found", "No pending pairing request");
+        return ESP_OK;
+    }
+    return ha_manage_send_pairing_code(req);
 }
 
 static esp_err_t ha_manage_revoke_post_handler(httpd_req_t* req)

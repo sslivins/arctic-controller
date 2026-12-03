@@ -112,12 +112,27 @@ setup_pairing_status_t setup_pairing_get_status(void);
 
 /**
  * @brief Copy the active code. For the device screen (and test firmware):
- *        a request reissues the code, and only the screen may show the new one.
+ *        a request reissues the code, and the new one is shown only to
+ *        someone at the controller or an administrator.
+ *
+ * Returns the code of any window, including a credential-reset window.
  *
  * @param generation_out Optional; the generation the code belongs to.
  * @return false if no window is active.
  */
 bool setup_pairing_copy_code(char* code_out, uint32_t* generation_out);
+
+/**
+ * @brief Copy the code and status of the open integration window, atomically.
+ *
+ * For the admin API. Never returns the code of a credential-reset window.
+ *
+ * @param status_out Optional; the status the code belongs to.
+ * @return false (and an empty code) unless an integration window is open.
+ */
+bool setup_pairing_copy_integration_code(
+    char* code_out,
+    setup_pairing_status_t* status_out);
 
 /**
  * @brief File a client's request with the open integration window.
@@ -134,15 +149,19 @@ setup_pairing_request_result_t setup_pairing_request(
     const char* requester_ip);
 
 /**
- * @brief Issue a new code for the open window, keeping its grant and timer.
+ * @brief Issue a new code for a pending request, keeping its grant and timer.
+ *
+ * @return false unless an integration window holds a request.
  */
 bool setup_pairing_regenerate(char* code_out);
 
 /**
- * @brief Make the open integration window grant read-only access instead.
+ * @brief Make a pending request grant read-only access instead.
  *
  * The code stays the same. A claim still names the scope the client asked
  * for; it receives the downgraded one.
+ *
+ * @return false unless an integration window holds a request.
  */
 bool setup_pairing_downgrade(void);
 

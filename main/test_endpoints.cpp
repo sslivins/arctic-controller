@@ -211,8 +211,16 @@ static esp_err_t integration_token_post_handler(httpd_req_t* req)
 
 static esp_err_t integration_pairing_post_handler(httpd_req_t* req)
 {
+    // ?purpose=setup opens a credential-reset window (as the Security screen
+    // does) instead of an integration one.
+    char query[32] = {};
+    char purpose[16] = {};
+    const bool setup =
+        httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "purpose", purpose, sizeof(purpose)) == ESP_OK &&
+        strcmp(purpose, "setup") == 0;
     char code[SETUP_PAIRING_CODE_LEN + 1] = {};
-    if (!setup_pairing_start(code)) {
+    if (!(setup ? setup_pairing_start_admin(code) : setup_pairing_start(code))) {
         send_json_error(
             req, "500 Internal Server Error",
             "Could not open integration pairing window");

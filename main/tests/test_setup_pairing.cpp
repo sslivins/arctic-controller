@@ -316,6 +316,52 @@ void test_second_client_keeps_first() {
     CHECK(ha != nullptr && ha->scope == CONTROL);
 }
 
+// The admin API reads the code through copy_integration_code: it follows the
+// integration window (open or requested) and never returns the code of a
+// credential-reset window.
+void test_integration_code_copy_skips_admin_window() {
+    boot();
+    char code[SETUP_PAIRING_CODE_LEN + 1] = {};
+    setup_pairing_status_t status = {};
+    CHECK(!setup_pairing_copy_integration_code(code, &status));
+    CHECK(code[0] == '\0');
+
+    const std::string opened = open_window();
+    CHECK(setup_pairing_copy_integration_code(code, &status));
+    CHECK(opened == code);
+    CHECK(status.state == SETUP_PAIRING_STATE_OPEN);
+
+    CHECK(setup_pairing_request(HUB, CONTROL, IP) == SETUP_PAIRING_REQUEST_OK);
+    CHECK(setup_pairing_copy_integration_code(code, &status));
+    CHECK(current_code() == code);
+    CHECK(status.state == SETUP_PAIRING_STATE_REQUESTED);
+    CHECK(std::strcmp(status.name, HUB) == 0);
+    CHECK(status.generation == setup_pairing_get_status().generation);
+
+    char admin[SETUP_PAIRING_CODE_LEN + 1] = {};
+    CHECK(setup_pairing_start_admin(admin));
+    CHECK(!setup_pairing_copy_integration_code(code, &status));
+    CHECK(code[0] == '\0');
+    CHECK(status.state == SETUP_PAIRING_STATE_CLOSED);
+}
+
+// Read-only and New Code act on a pending request only (the device screen and
+// the admin API offer them only then), and never on a credential-reset window.
+void test_downgrade_and_regenerate_need_request() {
+    boot();
+    const std::string code = open_window();
+    char fresh[SETUP_PAIRING_CODE_LEN + 1] = {};
+    CHECK(!setup_pairing_downgrade());
+    CHECK(!setup_pairing_regenerate(fresh));
+    CHECK(setup_pairing_get_status().scope == CONTROL);
+    CHECK(current_code() == code);
+
+    char admin[SETUP_PAIRING_CODE_LEN + 1] = {};
+    CHECK(setup_pairing_start_admin(admin));
+    CHECK(!setup_pairing_regenerate(fresh));
+    CHECK(current_code() == admin);
+}
+
 using Test = void (*)();
 
 int run_test(const char *name, Test fn) {
@@ -363,6 +409,8 @@ int main() {
     TEST(test_request_window_expires);
     TEST(test_admin_window_cannot_pair);
     TEST(test_second_client_keeps_first);
+    TEST(test_integration_code_copy_skips_admin_window);
+    TEST(test_downgrade_and_regenerate_need_request);
     std::printf("%d/%d setup_pairing tests passed\n", total - failed, total);
     return failed == 0 ? 0 : 1;
 }

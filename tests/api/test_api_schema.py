@@ -103,6 +103,8 @@ SKIP_ENTIRELY = {
     "/api/heatpump/demo",           # mutates simulated sensor fields
     "/api/brownout/clear",          # clears persistent boot statistics
     "/api/ha/pair",                 # opens/cancels a Home Assistant pairing window
+    "/api/ha/pair/new-code",        # reissues a pending request's code
+    "/api/ha/pair/downgrade",       # downgrades a pending request (test_integration_clients.py)
     "/api/ha/revoke",               # revokes the Home Assistant integration token
     "/api/v1/pair/request",         # port 8443 only; files a request into an open
                                     # pairing window (test_pairing_requests.py)

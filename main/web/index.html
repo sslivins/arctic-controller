@@ -2501,19 +2501,27 @@
       const scopeLabel = scope => scope === "read" ? "Read-only" : "Control";
       let body;
       if (ha.pairing_state === "requested" && grant) {
-        // The client's request reissued the code; only the controller's
-        // screen shows it, so approving needs someone at the unit.
+        // Same panel as the controller's screen: the request, the reissued
+        // code and the same three choices. Both act on the same window.
         const downgraded = grant.scope !== grant.requested_scope;
         const replaced = grant.replaces_existing
           ? ((ha.clients || []).find(c => String(c.name).toLowerCase() === String(grant.name).toLowerCase()) || { name: grant.name, scope: "control" })
           : null;
+        const asking = downgraded
+          ? `<strong>${esc(grant.name)}</strong> asked for control. It will get read-only access.`
+          : `<strong>${esc(grant.name)}</strong> is asking for ${grant.scope === "read" ? "read-only" : "control"} access`;
         body = `<div class="ha-request" data-ha-request>
-          <div class="notice"><strong>${esc(grant.name)}</strong> is asking for ${grant.requested_scope === "read" ? "read-only" : "control"} access${grant.requester_ip ? ` from ${esc(grant.requester_ip)}` : ""}.
-          ${downgraded ? ` It will get read-only access.` : ""}
-          ${replaced ? `<br>Replaces ${esc(replaced.name)} (${scopeLabel(replaced.scope)}).` : ""}</div>
-          <p class="metric-sub">To approve, read the code shown on the controller's screen into the client. Deny closes the pairing window.</p>
+          <div class="notice"><span data-ha-request-grant>${asking}</span>
+          ${grant.requester_ip ? `<br><span data-ha-request-from>From ${esc(grant.requester_ip)}</span>` : ""}
+          ${replaced ? `<br><span data-ha-request-replaces>Replaces ${esc(replaced.name)} (${scopeLabel(replaced.scope)})</span>` : ""}</div>
+          <p class="metric-sub" data-ha-request-hint>Enter this code in ${esc(grant.name)}. Pairing closes after one successful claim.</p>
+          <div data-ha-code style="font-size:44px;letter-spacing:12px;text-align:center;color:var(--cp-accent);font-weight:700;margin:14px 0">${code ? esc(code) : "------"}</div>
           <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
-          <div class="btn-row" style="margin-top:14px"><button class="btn danger" data-action="ha-deny">Deny</button></div></div>`;
+          <div class="btn-row" style="margin-top:14px">
+            ${code ? `<button class="btn" data-action="copy-ha-code">Copy code</button>` : ""}
+            <button class="btn" data-action="ha-new-code">New Code</button>
+            ${grant.scope === "control" ? `<button class="btn" data-action="ha-downgrade">Grant Read-only Instead</button>` : ""}
+            <button class="btn danger" data-action="ha-deny">Deny</button></div></div>`;
       } else if (active && code) {
         body = `<div class="notice">Pairing is active. Enter this code in ${esc(grant ? grant.name : "Home Assistant")} to finish.${grant ? ` This code grants <strong>${esc(grant.name)}</strong>: ${scopeLabel(grant.scope)}.` : ""}</div>
           <div style="font-size:44px;letter-spacing:12px;text-align:center;color:var(--cp-accent);font-weight:700;margin:14px 0">${esc(code)}</div>
@@ -3766,13 +3774,21 @@
     function stopLogPolling() { if (state.logTimer) clearInterval(state.logTimer); state.logTimer = null; }
     async function loadHaStatus() {
       const data = await api("/api/ha/status");
-      if (data.pairing_active && data.pairing_state !== "requested") {
-        const code = (state.ha && state.ha.code) || sessionStorage.getItem("ha_pair_code") || "";
-        state.ha = { ...data, code };
-      } else {
-        sessionStorage.removeItem("ha_pair_code");
-        state.ha = { ...data, code: "" };
+      const prev = state.ha || {};
+      let code = "", codeGeneration = null;
+      if (data.pairing_state === "open" || data.pairing_state === "requested") {
+        // The polled status never carries the code; fetch it (no-store) only
+        // when the window's generation moves (new window, request, new code).
+        if (prev.code && prev.code_generation === data.pairing_generation) {
+          code = prev.code; codeGeneration = prev.code_generation;
+        } else {
+          try {
+            const pair = await api("/api/ha/pair");
+            code = pair.code || ""; codeGeneration = pair.generation;
+          } catch (_) {}
+        }
       }
+      state.ha = { ...data, code, code_generation: codeGeneration };
     }
     function startHaPolling() {
       stopHaPolling();
@@ -4943,25 +4959,28 @@
       }
       if (action === "ha-pair") {
         const data = await mutate("/api/ha/pair", { method: "POST" }, "Pairing started");
-        const code = data.code || "";
-        if (code) sessionStorage.setItem("ha_pair_code", code);
-        state.ha = { ...state.ha, code, pairing_active: true, remaining_seconds: data.expires_in_seconds || 0 };
+        state.ha = { ...state.ha, code: data.code || "", code_generation: null, pairing_active: true, remaining_seconds: data.expires_in_seconds || 0 };
+        await loadHaStatus().catch(() => {});
         render(); startHaPolling();
       }
       if (action === "ha-cancel") {
         await mutate("/api/ha/pair", { method: "DELETE" }, "Pairing cancelled");
-        sessionStorage.removeItem("ha_pair_code");
-        stopHaPolling(); state.ha = { ...state.ha, code: "", pairing_active: false, remaining_seconds: 0 }; render();
+        stopHaPolling(); state.ha = { ...state.ha, code: "", code_generation: null, pairing_active: false, remaining_seconds: 0 }; render();
       }
       if (action === "ha-deny") {
         await mutate("/api/ha/pair/deny", { method: "POST" }, "Pairing request denied");
-        sessionStorage.removeItem("ha_pair_code");
+        await loadHaStatus().catch(() => {}); render();
+      }
+      if (action === "ha-new-code" || action === "ha-downgrade") {
+        const newCode = action === "ha-new-code";
+        const pair = await mutate(newCode ? "/api/ha/pair/new-code" : "/api/ha/pair/downgrade", { method: "POST" },
+          newCode ? "New pairing code issued" : "Read-only access will be granted");
+        state.ha = { ...state.ha, code: pair.code || "", code_generation: pair.generation };
         await loadHaStatus().catch(() => {}); render();
       }
       if (action === "ha-revoke" && await askConfirm({ title: "Revoke all integrations?", message: "Every paired client, including Home Assistant, will lose access until it is paired again.", confirmLabel: "Revoke", danger: true })) {
         await mutate("/api/ha/revoke", { method: "POST" }, "Pairing revoked");
-        sessionStorage.removeItem("ha_pair_code");
-        stopHaPolling(); state.ha = { ...state.ha, paired: false, clients: [], code: "", pairing_active: false, remaining_seconds: 0 }; render();
+        stopHaPolling(); state.ha = { ...state.ha, paired: false, clients: [], code: "", code_generation: null, pairing_active: false, remaining_seconds: 0 }; render();
       }
       if (action === "ha-revoke-client" && await askConfirm({ title: `Revoke ${el.dataset.clientName || "client"}?`, message: "This client will lose access until it is paired again. Other clients keep working.", confirmLabel: "Revoke", danger: true })) {
         await mutate("/api/ha/revoke", jsonOptions("POST", { id: Number(el.dataset.clientId) }), "Client revoked");
