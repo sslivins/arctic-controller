@@ -259,6 +259,9 @@ def test_pairing_rejects_invalid_names_and_scopes(body):
     response = _pair({"code": code, **body})
     assert response.status_code == 400
     assert _status()["clients"] == []
+    # A rejected request leaves the window open; claim it so later tests see
+    # the device with no pairing window.
+    assert _pair({"code": code}).status_code == 200
 
 
 def test_admin_client_list_requires_authentication():
