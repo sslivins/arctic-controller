@@ -2571,9 +2571,7 @@
       </section></div>`;
     }
     function haClientTime(epoch) {
-      if (!epoch) return "--";
-      const d = new Date(epoch * 1000);
-      return isNaN(d) ? "--" : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+      return Number(epoch) > 0 ? fmtHistClock(Number(epoch), true) : "--";
     }
     // Same steps as the controller's list: "12 s ago", "3 min ago", "2 h ago", "4 d ago".
     function haRelativeTime(epoch) {

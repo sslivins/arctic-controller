@@ -8,6 +8,7 @@ shows up on the other. Paired clients are removed one at a time from their row
 (with a confirmation), or all at once from the "Remove all…" link.
 """
 
+import datetime as dt
 import os
 import re
 
@@ -271,5 +272,30 @@ def test_remove_all_link(dashboard_page: Page, base_url: str, api):
         expect(dashboard_page.locator(".ha-clients")).to_have_count(0)
         expect(link).to_have_count(0)
         assert api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"] == []
+    finally:
+        api.delete(f"{base_url}/api/test/ha-token", timeout=10)
+
+@pytest.mark.browser_context_args(timezone_id="America/Los_Angeles")
+def test_paired_time_uses_the_controller_clock(controller_zone, base_url: str, api):
+    """The browser is in Los Angeles and the controller in Tokyo: "Paired"
+    reads like the header clock (Tokyo), not the browser's zone."""
+    issued = api.post(f"{base_url}/api/test/ha-token",
+                      params={"name": CLIENT, "scope": "read"}, timeout=10)
+    if issued.status_code == 404:
+        pytest.skip("Device firmware does not expose test instrumentation")
+    issued.raise_for_status()
+    try:
+        client = next(c for c in api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"]
+                      if c["name"] == CLIENT)
+        page = controller_zone("JST-9")
+        open_settings(page, "Integrations")
+        row = page.locator("[data-ha-client]", has=page.locator("strong", has_text=CLIENT))
+        expect(row).to_have_count(1, timeout=10000)
+
+        at = dt.datetime.fromtimestamp(client["created_at"], dt.timezone(dt.timedelta(hours=9)))
+        day = f"{at:%b} {at.day}"
+        expected = {f"{day}, {at.hour:02}:{at.minute:02}",
+                    f"{day}, {at.hour % 12 or 12}:{at.minute:02} {'AM' if at.hour < 12 else 'PM'}"}
+        assert row.locator("td").nth(2).inner_text() in expected
     finally:
         api.delete(f"{base_url}/api/test/ha-token", timeout=10)
