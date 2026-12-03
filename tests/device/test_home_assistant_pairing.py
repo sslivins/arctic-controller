@@ -220,3 +220,31 @@ def test_deny_closes_the_window(device: DeviceClient):
         f"https://{host}:8443/api/v1/pair", json={"code": code}, timeout=10
     )
     assert response.status_code == 403
+
+def test_admin_actions_update_the_screen(device: DeviceClient):
+    """New Code and Grant Read-only Instead from the web UI (admin API) act on
+    the same window the screen shows, so the screen follows them."""
+    device.session.delete(f"{device.base_url}/api/test/ha-token", timeout=10)
+    _open_pairing_screen(device)
+    code = _file_request(device, "Hub", "control")
+    _wait_text(device, "home_assistant_code", code)
+
+    response = device.session.post(f"{device.base_url}/api/ha/pair/new-code", timeout=10)
+    response.raise_for_status()
+    fresh = response.json()["code"]
+    assert fresh != code
+    _wait_text(device, "home_assistant_code", fresh)
+
+    response = device.session.post(f"{device.base_url}/api/ha/pair/downgrade", timeout=10)
+    response.raise_for_status()
+    assert response.json()["code"] == fresh
+    _wait_text(
+        device,
+        "home_assistant_grant",
+        "Hub asked for control. It will get read-only access.",
+    )
+    device.wait_until(
+        "read-only button hidden",
+        lambda: device.find_widget(tag="home_assistant_read_only") is None,
+        timeout=5.0,
+    )
