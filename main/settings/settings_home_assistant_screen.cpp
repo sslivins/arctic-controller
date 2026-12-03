@@ -169,8 +169,25 @@ static void refresh_grant(const setup_pairing_status_t& pairing)
         set_text_if_changed(state.requester_label, text);
     }
     set_hidden(state.requester_label, pairing.requester_ip[0] == '\0');
-    set_hidden(state.replaces_label,
-               !auth_mgr_integration_client_exists(pairing.name));
+
+    // Names the client a claim would replace, as stored (names match
+    // case-insensitively).
+    auth_integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    const int count =
+        auth_mgr_list_integration_clients(clients, AUTH_INTEGRATION_MAX_CLIENTS);
+    const auth_integration_client_t* existing = nullptr;
+    for (int i = 0; i < count; ++i) {
+        if (auth_mgr_integration_name_equal(clients[i].name, pairing.name)) {
+            existing = &clients[i];
+            break;
+        }
+    }
+    if (existing != nullptr) {
+        snprintf(text, sizeof(text), i18n_get(STR_HA_REPLACES_EXISTING),
+                 existing->name, scope_text(existing->scope));
+        set_text_if_changed(state.replaces_label, text);
+    }
+    set_hidden(state.replaces_label, existing == nullptr);
 }
 
 static void refresh_ui(void)
@@ -199,9 +216,10 @@ static void refresh_ui(void)
     }
 
     if (open && state.have_code) {
-        lv_label_set_text(
-            state.description_label,
-            i18n_get(STR_HA_PAIRING_ACTIVE));
+        char hint[256];
+        snprintf(hint, sizeof(hint), i18n_get(STR_HA_PAIRING_ACTIVE),
+                 pairing.name);
+        set_text_if_changed(state.description_label, hint);
         refresh_grant(pairing);
         set_hidden(state.grant_label, false);
         set_hidden(state.code_title, false);
@@ -410,6 +428,7 @@ void home_assistant_screen_create(
     }
 
     state.description_label = lv_label_create(card);
+    lv_obj_set_user_data(state.description_label, (void*)"home_assistant_description");
     lv_obj_set_width(state.description_label, LV_PCT(100));
     lv_label_set_long_mode(
         state.description_label, LV_LABEL_LONG_WRAP);
@@ -439,7 +458,7 @@ void home_assistant_screen_create(
     lv_obj_set_user_data(state.replaces_label, (void*)"home_assistant_replaces");
     lv_obj_set_width(state.replaces_label, LV_PCT(100));
     lv_label_set_long_mode(state.replaces_label, LV_LABEL_LONG_WRAP);
-    lv_label_set_text(state.replaces_label, i18n_get(STR_HA_REPLACES_EXISTING));
+    lv_label_set_text(state.replaces_label, "");
     lv_obj_set_style_text_font(state.replaces_label, FONT_NORMAL, LV_PART_MAIN);
     lv_obj_set_style_text_color(state.replaces_label, COLOR_WARNING, LV_PART_MAIN);
 

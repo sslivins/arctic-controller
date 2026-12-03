@@ -29,6 +29,7 @@ def _open_pairing_screen(device: DeviceClient) -> None:
     device.click(tag="settings_home_assistant")
     assert device.wait_for_screen("home_assistant", timeout=5.0)
     assert device.wait_for_widget(tag="home_assistant_device_name", timeout=5.0)
+    assert device.find_widget(text="Integrations") is not None
 
 
 def test_pairing_screen_shows_identity_and_one_time_code(
@@ -147,6 +148,9 @@ def test_open_window_shows_what_the_code_grants(device: DeviceClient):
     assert _text(device, "home_assistant_grant") == (
         "This code grants Home Assistant: Control"
     )
+    assert _text(device, "home_assistant_description") == (
+        "Enter this code in Home Assistant. Pairing closes after one successful claim."
+    )
     assert device.find_widget(tag="home_assistant_requester") is None
     assert device.find_widget(tag="home_assistant_read_only") is None
     assert device.find_widget(tag="home_assistant_new_code") is None
@@ -169,7 +173,10 @@ def test_request_shows_requester_and_a_new_code(device: DeviceClient):
     _wait_text(device, "home_assistant_code", code)
     assert _text(device, "home_assistant_requester") == "From 192.0.2.44"
     assert _text(device, "home_assistant_replaces") == (
-        "Replaces the paired client with this name"
+        "Replaces Hub (Read-only)"
+    )
+    assert _text(device, "home_assistant_description") == (
+        "Enter this code in Hub. Pairing closes after one successful claim."
     )
     assert device.find_widget(text="Deny") is not None
 

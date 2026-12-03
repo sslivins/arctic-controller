@@ -192,7 +192,7 @@ Home Assistant is unaffected either way: it always uses the dedicated, pinned TL
 Install the [`hass-macon`](https://github.com/sslivins/hass-macon) custom integration,
 which uses the [`pymacon`](https://github.com/sslivins/pymacon) client library. Then:
 
-1. On the controller, open **Settings → Home Assistant** and tap **Start Pairing**.
+1. On the controller, open **Settings → Integrations** and tap **Start Pairing**.
 2. Add the integration in Home Assistant and enter the one-time code shown on the
    device. Controllers are discovered automatically over mDNS.
 

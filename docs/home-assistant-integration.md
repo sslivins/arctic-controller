@@ -396,7 +396,7 @@ credential. Each client has:
 The person at the controller must see what a code grants before reading it
 out, so the grant belongs to the pairing window, not to the claim:
 
-1. The user opens a pairing window (the controller's Home Assistant screen, or
+1. The user opens a pairing window (the controller's Settings → Integrations screen, or
    the web UI). With no request it grants "Home Assistant" with `control`, and
    the screen says so next to the code.
 2. A client that wants its own name or scope calls
@@ -406,8 +406,8 @@ out, so the grant belongs to the pairing window, not to the claim:
    are checked here (`400` / `409`), so the user is never shown a code that
    cannot work. The answer is `202` and never contains a code.
 3. The screen then shows "<name> is asking for <scope> access", the caller's
-   address, a warning when the name is already paired (the claim replaces that
-   client), and a **new** code; the old one stops working and the five minutes
+   address, "Replaces <name> (<scope>)" when the name is already paired, the
+   hint "Enter this code in <name>", and a **new** code; the old one stops working and the five minutes
    restart. The user can Deny (closes the window), ask for a New Code, or
    Grant Read-only Instead.
 4. The user types the code into the client, which calls `POST /api/v1/pair`
@@ -438,7 +438,7 @@ The web UI and the admin API (`X-API-Key` or session) list clients through
 `GET /api/ha/status` (`clients`, `max_clients`) and revoke one with
 `POST /api/ha/revoke {"id": N}`; a revoked client's WebSocket closes. Without a
 body `POST /api/ha/revoke` keeps its old meaning: revoke every client and
-cancel any pairing window. The controller's Home Assistant screen lists the
+cancel any pairing window. The controller's Integrations screen lists the
 clients read-only; it has no revoke, so one tap can't cut Home Assistant off.
 
 Storage: clients live in the NVS blob `ha_clients` (an 8-byte header — format
