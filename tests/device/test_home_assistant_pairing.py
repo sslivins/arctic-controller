@@ -154,6 +154,10 @@ def test_open_window_shows_what_the_code_grants(device: DeviceClient):
     assert device.find_widget(tag="home_assistant_requester") is None
     assert device.find_widget(tag="home_assistant_read_only") is None
     assert device.find_widget(tag="home_assistant_new_code") is None
+    # Without a request the status lines and code label stay.
+    assert device.find_widget(tag="home_assistant_status") is not None
+    assert device.find_widget(tag="home_assistant_device_name") is not None
+    assert device.find_widget(text="One-time pairing code") is not None
 
 
 def test_request_shows_requester_and_a_new_code(device: DeviceClient):
@@ -179,6 +183,25 @@ def test_request_shows_requester_and_a_new_code(device: DeviceClient):
         "Enter this code in Hub. Pairing closes after one successful claim."
     )
     assert device.find_widget(text="Deny") is not None
+
+    # Reads like the web panel: request, from, replaces, hint, code, expiry.
+    # The paired status, client list and device name step aside for it.
+    for tag in ("home_assistant_status", "home_assistant_clients",
+                "home_assistant_device_name"):
+        assert device.find_widget(tag=tag) is None, tag
+    assert device.find_widget(text="One-time pairing code") is None
+    order = ("home_assistant_grant", "home_assistant_requester",
+             "home_assistant_replaces", "home_assistant_description",
+             "home_assistant_code", "home_assistant_countdown")
+
+    def in_order() -> bool:
+        widgets = [device.find_widget(tag=tag) for tag in order]
+        if any(widget is None for widget in widgets):
+            return False
+        tops = [widget.y for widget in widgets]
+        return tops == sorted(tops) and len(set(tops)) == len(tops)
+
+    device.wait_until("request card in web-panel order", in_order, timeout=5.0)
 
     device.click(tag="home_assistant_new_code")
     fresh = _text(device, "home_assistant_code")
@@ -215,6 +238,8 @@ def test_deny_closes_the_window(device: DeviceClient):
         lambda: device.find_widget(tag="home_assistant_code") is None,
         timeout=5.0,
     )
+    assert device.find_widget(tag="home_assistant_status") is not None
+    assert device.find_widget(tag="home_assistant_device_name") is not None
     host = urlsplit(device.base_url).hostname
     response = device.session.post(
         f"https://{host}:8443/api/v1/pair", json={"code": code}, timeout=10

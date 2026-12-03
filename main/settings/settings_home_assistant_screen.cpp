@@ -38,6 +38,7 @@ typedef struct {
     lv_obj_t* screen;
     lv_obj_t* status_label;
     lv_obj_t* clients_label;
+    lv_obj_t* device_name_label;
     lv_obj_t* description_label;
     lv_obj_t* code_title;
     lv_obj_t* code_label;
@@ -116,7 +117,7 @@ static lv_obj_t* create_button(
 // One line per paired client: "Name - Control". Read-only: revoking here could
 // cut Home Assistant off with one tap, so that lives in the web dashboard. Only
 // re-set when it changes, since this runs every second.
-static void refresh_clients(void)
+static void refresh_clients(bool hidden)
 {
     auth_integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
     const int count =
@@ -138,11 +139,7 @@ static void refresh_clients(void)
     if (strcmp(lv_label_get_text(state.clients_label), text) != 0) {
         lv_label_set_text(state.clients_label, text);
     }
-    if (count > 0) {
-        lv_obj_clear_flag(state.clients_label, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(state.clients_label, LV_OBJ_FLAG_HIDDEN);
-    }
+    set_hidden(state.clients_label, hidden || count == 0);
 }
 
 // What the open window grants, so the person reading out the code knows.
@@ -199,7 +196,11 @@ static void refresh_ui(void)
     const setup_pairing_status_t pairing = setup_pairing_get_status();
     const bool paired = auth_mgr_has_integration_token();
     const bool open = pairing.state != SETUP_PAIRING_STATE_CLOSED;
-    refresh_clients();
+    // A pending request reads like the web panel: who is asking, from where,
+    // what it replaces, the hint, then the code. The paired status, client
+    // list and device name step aside for it.
+    const bool requesting = pairing.state == SETUP_PAIRING_STATE_REQUESTED;
+    refresh_clients(requesting);
 
     lv_label_set_text(
         state.status_label,
@@ -221,8 +222,10 @@ static void refresh_ui(void)
                  pairing.name);
         set_text_if_changed(state.description_label, hint);
         refresh_grant(pairing);
+        set_hidden(state.status_label, requesting);
+        set_hidden(state.device_name_label, requesting);
         set_hidden(state.grant_label, false);
-        set_hidden(state.code_title, false);
+        set_hidden(state.code_title, requesting);
         set_hidden(state.code_label, false);
         set_hidden(state.countdown_label, false);
         set_text_if_changed(state.code_label, state.pairing_code);
@@ -235,21 +238,22 @@ static void refresh_ui(void)
             pairing.remaining_seconds / 60,
             pairing.remaining_seconds % 60);
         lv_label_set_text(state.countdown_label, countdown);
-        const bool requested = pairing.state == SETUP_PAIRING_STATE_REQUESTED;
         lv_label_set_text(
             state.pairing_btn_label,
-            i18n_get(requested ? STR_HA_DENY : STR_HA_CANCEL_PAIRING));
+            i18n_get(requesting ? STR_HA_DENY : STR_HA_CANCEL_PAIRING));
         lv_obj_set_style_bg_color(
-            state.pairing_btn, requested ? COLOR_ERROR : COLOR_WARNING,
+            state.pairing_btn, requesting ? COLOR_ERROR : COLOR_WARNING,
             LV_PART_MAIN);
         set_hidden(state.read_only_btn,
-                   !requested ||
+                   !requesting ||
                        pairing.scope != AUTH_INTEGRATION_SCOPE_CONTROL);
-        set_hidden(state.new_code_btn, !requested);
+        set_hidden(state.new_code_btn, !requesting);
     } else {
         if (state.have_code) {
             forget_code();
         }
+        set_hidden(state.status_label, false);
+        set_hidden(state.device_name_label, false);
         state.pairing_started = false;
         lv_label_set_text(state.code_label, "");
         lv_label_set_text(
@@ -404,7 +408,8 @@ void home_assistant_screen_create(
     lv_obj_set_style_text_font(state.clients_label, FONT_NORMAL, LV_PART_MAIN);
     lv_obj_set_style_text_color(state.clients_label, COLOR_TEXT, LV_PART_MAIN);
 
-    lv_obj_t* device_name_label = lv_label_create(card);
+    state.device_name_label = lv_label_create(card);
+    lv_obj_t* device_name_label = state.device_name_label;
     lv_obj_set_user_data(
         device_name_label, (void*)"home_assistant_device_name");
     lv_obj_set_width(device_name_label, LV_PCT(100));
@@ -426,16 +431,6 @@ void home_assistant_screen_create(
             HA_DEVICE_NAME_PREFIX, last4);
         lv_label_set_text(device_name_label, device_name);
     }
-
-    state.description_label = lv_label_create(card);
-    lv_obj_set_user_data(state.description_label, (void*)"home_assistant_description");
-    lv_obj_set_width(state.description_label, LV_PCT(100));
-    lv_label_set_long_mode(
-        state.description_label, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_font(
-        state.description_label, FONT_NORMAL, LV_PART_MAIN);
-    lv_obj_set_style_text_color(
-        state.description_label, COLOR_TEXT_DIM, LV_PART_MAIN);
 
     state.grant_label = lv_label_create(card);
     lv_obj_set_user_data(state.grant_label, (void*)"home_assistant_grant");
@@ -461,6 +456,16 @@ void home_assistant_screen_create(
     lv_label_set_text(state.replaces_label, "");
     lv_obj_set_style_text_font(state.replaces_label, FONT_NORMAL, LV_PART_MAIN);
     lv_obj_set_style_text_color(state.replaces_label, COLOR_WARNING, LV_PART_MAIN);
+
+    state.description_label = lv_label_create(card);
+    lv_obj_set_user_data(state.description_label, (void*)"home_assistant_description");
+    lv_obj_set_width(state.description_label, LV_PCT(100));
+    lv_label_set_long_mode(
+        state.description_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(
+        state.description_label, FONT_NORMAL, LV_PART_MAIN);
+    lv_obj_set_style_text_color(
+        state.description_label, COLOR_TEXT_DIM, LV_PART_MAIN);
 
     state.code_title = lv_label_create(card);
     lv_label_set_text(state.code_title, i18n_get(STR_HA_PAIRING_CODE));
