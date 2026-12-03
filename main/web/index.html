@@ -2517,7 +2517,7 @@
           <button type="button" class="icon-btn ha-copy" data-action="copy-ha-code" data-ha-copy aria-label="Copy code" title="Copy code"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18q-.825 0-1.412-.587T7 16V4q0-.825.588-1.412T9 2h9q.825 0 1.413.588T20 4v12q0 .825-.587 1.413T18 18zm0-2h9V4H9zm-4 6q-.825 0-1.412-.587T3 20V6h2v14h11v2z"/></svg></button>
           <span class="ha-copied" data-ha-copied role="status" aria-live="polite"></span></div>`;
       const requesting = ha.pairing_state === "requested" && grant;
-      let body;
+      let body = "", footer = "";
       if (requesting) {
         // Same panel, same order as the controller's screen: who is asking,
         // from where, what it replaces, the hint, the code. Both act on the
@@ -2554,19 +2554,20 @@
         body = `<div class="notice" data-ha-expired><strong>Code expired</strong><br>The pairing window closed before the code was used.</div>
           <div class="ha-actions"><button class="btn primary" data-action="ha-pair">Get a new code</button>
           ${paired ? `<button type="button" class="link-btn danger" data-action="ha-revoke">Remove all…</button>` : ""}</div>`;
+      } else if (paired) {
+        // Like the controller's screen: the list, then the actions under it.
+        footer = `<div class="ha-actions"><button class="btn" data-action="ha-pair">Pair a new integration</button>
+          <button type="button" class="link-btn danger" data-action="ha-revoke">Remove all…</button></div>`;
       } else {
-        const pairIntro = paired
-          ? "Pair a new integration client, such as Home Assistant, or pair one again to refresh its credential. Clients that are already paired keep working."
-          : "Start pairing to connect an integration client, such as Home Assistant. A six-digit code will be shown here; enter it in the client to finish.";
-        body = `<p class="metric-sub">${pairIntro}</p>
-          <div class="ha-actions"><button class="btn ${paired ? "" : "primary"}" data-action="ha-pair">${paired ? "Pair a new integration" : "Start pairing"}</button>
-          ${paired ? `<button type="button" class="link-btn danger" data-action="ha-revoke">Remove all…</button>` : ""}</div>`;
+        body = `<p class="metric-sub">Start pairing to connect an integration client, such as Home Assistant. A six-digit code will be shown here; enter it in the client to finish.</p>
+          <div class="ha-actions"><button class="btn primary" data-action="ha-pair">Start pairing</button></div>`;
       }
       return `<div class="grid"><section class="card">
         <div class="card-head"><h2>Integrations</h2><span class="badge ${paired ? "good" : ""}">${paired ? "Paired" : "Not paired"}</span></div>
         <div class="kv"><span>Device name</span><strong>${esc(ha.device_name || "--")}</strong></div>
         ${body}
         ${requesting ? "" : haClientsTable(ha.clients || [])}
+        ${footer}
       </section></div>`;
     }
     function haClientTime(epoch) {
