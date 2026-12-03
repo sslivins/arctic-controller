@@ -11,11 +11,16 @@ shows up on the other. Paired clients are removed one at a time from their row
 import datetime as dt
 import os
 import re
+import sys
+from pathlib import Path
 
 import pytest
 import requests
 import urllib3
 from playwright.sync_api import Page, expect
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ha_clients import empty_client_table  # noqa: E402
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -32,16 +37,15 @@ def open_settings(page: Page, section: str):
 
 @pytest.fixture
 def api(base_url: str):
+    """Admin API session; the test runs with no paired clients and the ones
+    already on the controller come back afterwards."""
     session = requests.Session()
     session.verify = False
     session.headers["X-API-Key"] = API_KEY
     session.delete(f"{base_url}/api/ha/pair", timeout=10)
-    yield session
-    session.delete(f"{base_url}/api/ha/pair", timeout=10)
-    status = session.get(f"{base_url}/api/ha/status", timeout=10).json()
-    for client in status.get("clients", []):
-        if client["name"] == CLIENT:
-            session.post(f"{base_url}/api/ha/revoke", json={"id": client["id"]}, timeout=10)
+    with empty_client_table(session, base_url):
+        yield session
+        session.delete(f"{base_url}/api/ha/pair", timeout=10)
     session.close()
 
 

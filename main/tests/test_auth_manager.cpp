@@ -261,6 +261,33 @@ void revoking_an_absent_token_succeeds() {
     CHECK(!auth_mgr_has_integration_token());
 }
 
+// Tests on a shared controller wipe the table and put back what they found.
+void restoring_saved_clients_brings_back_their_tokens() {
+    boot_with_credentials();
+    CHECK(!auth_mgr_restore_integration_clients_for_test());
+    char kept[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    CHECK(issue(kept, "Hub", READ));
+    const uint32_t kept_id = id_of(kept);
+    CHECK(auth_mgr_save_integration_clients_for_test());
+
+    CHECK(auth_mgr_revoke_integration_token());
+    char temporary[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    CHECK(issue(temporary, "Test Hub", READ));
+    const uint32_t temporary_id = id_of(temporary);
+
+    CHECK(auth_mgr_restore_integration_clients_for_test());
+    CHECK(auth_mgr_validate_integration_token(kept));
+    CHECK(id_of(kept) == kept_id);
+    CHECK(!auth_mgr_validate_integration_token(temporary));
+    CHECK(clients().size() == 1);
+    // Ids keep counting up past the ones handed out meanwhile.
+    char next[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    CHECK(issue(next, "Other", READ));
+    CHECK(id_of(next) > temporary_id);
+    // The copy is used up.
+    CHECK(!auth_mgr_restore_integration_clients_for_test());
+}
+
 // ---------------------------------------------------------------------------
 // Hash failures. Injectable only from the host; on the device this branch is
 // dead code that has never once executed.
@@ -1354,6 +1381,8 @@ int main() {
     TEST("a revoke that succeeds invalidates the token",
          a_revoke_that_succeeds_invalidates_the_token);
     TEST("revoking an absent token succeeds", revoking_an_absent_token_succeeds);
+    TEST("restoring saved clients brings back their tokens",
+         restoring_saved_clients_brings_back_their_tokens);
 
     TEST("a hash failure never authenticates", a_hash_failure_never_authenticates);
     TEST("a hash failure during login rejects a correct password",

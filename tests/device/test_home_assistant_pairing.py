@@ -1,26 +1,31 @@
 """Physical Home Assistant pairing-screen tests."""
 
 import re
+import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
 from device_client import DeviceClient
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ha_clients import empty_client_table  # noqa: E402
+
 
 @pytest.fixture(autouse=True)
-def _revoke_integration_token(device: DeviceClient):
-    """Leave the controller unpaired after each test.
+def _no_paired_clients(device: DeviceClient):
+    """Run each test with no paired clients, then put back the ones found.
 
-    Several tests pair the controller (issuing an integration token). Without
-    cleanup the device is left in a "Paired" state, which misrepresents a fresh device on the next boot/CI run.
+    Tests pair, replace and remove clients and assert exact client lists, so
+    they start from an empty table. A shared controller may already have
+    clients (the Home Assistant E2E suite's); those come back afterwards with
+    their original tokens, and the device is never left with test clients.
     """
-    yield
-    try:
+    device.session.delete(f"{device.base_url}/api/ha/pair", timeout=10)
+    with empty_client_table(device.session, device.base_url):
+        yield
         device.session.delete(f"{device.base_url}/api/ha/pair", timeout=10)
-        device.session.delete(f"{device.base_url}/api/test/ha-token", timeout=10)
-    except Exception:
-        pass
 
 
 def _open_pairing_screen(device: DeviceClient) -> None:

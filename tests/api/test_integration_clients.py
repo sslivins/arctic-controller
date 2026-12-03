@@ -8,7 +8,9 @@ The request-then-code flow itself is in test_pairing_requests.py.
 """
 
 import os
+import sys
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -17,6 +19,9 @@ import requests
 import urllib3
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ha_clients import empty_client_table  # noqa: E402
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -42,13 +47,6 @@ def _bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _revoke_all() -> None:
-    response = _session.delete(f"{BASE_URL}/api/test/ha-token", timeout=10)
-    if response.status_code == 404:
-        pytest.skip("Device firmware does not expose test instrumentation")
-    response.raise_for_status()
-
-
 def _close_window() -> None:
     _session.delete(f"{BASE_URL}/api/ha/pair", headers=_admin(), timeout=10)
 
@@ -56,10 +54,9 @@ def _close_window() -> None:
 @pytest.fixture(autouse=True)
 def _clean_clients():
     _close_window()
-    _revoke_all()
-    yield
-    _close_window()
-    _revoke_all()
+    with empty_client_table(_session, BASE_URL):
+        yield
+        _close_window()
     _session.close()
 
 

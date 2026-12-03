@@ -3,6 +3,7 @@
  * Authentication Manager - Session and API Key Implementation
  */
 #include "auth_manager.h"
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
 #include <nvs_flash.h>
@@ -1230,6 +1231,64 @@ bool auth_mgr_revoke_integration_token(void)
     }
     ESP_LOGI(TAG, "All integration clients revoked");
     return true;
+}
+
+// Held in PSRAM, and only while a test has one saved.
+typedef struct {
+    integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    uint32_t next_id;
+} saved_clients_t;
+static saved_clients_t* saved_clients_for_test = NULL;
+
+bool auth_mgr_save_integration_clients_for_test(void)
+{
+    if (integration_token_mutex == NULL ||
+        xSemaphoreTake(integration_token_mutex, portMAX_DELAY) != pdTRUE) {
+        return false;
+    }
+    if (saved_clients_for_test == NULL) {
+        saved_clients_for_test = static_cast<saved_clients_t*>(
+            heap_caps_calloc(1, sizeof(saved_clients_t), MALLOC_CAP_SPIRAM));
+    }
+    const bool ok = saved_clients_for_test != NULL;
+    if (ok) {
+        snapshot_integration_clients(saved_clients_for_test->clients,
+                                     &saved_clients_for_test->next_id);
+    }
+    xSemaphoreGive(integration_token_mutex);
+    return ok;
+}
+
+bool auth_mgr_restore_integration_clients_for_test(void)
+{
+    if (integration_token_mutex == NULL ||
+        xSemaphoreTake(integration_token_mutex, portMAX_DELAY) != pdTRUE) {
+        return false;
+    }
+    saved_clients_t* saved = saved_clients_for_test;
+    if (saved == NULL) {
+        xSemaphoreGive(integration_token_mutex);
+        return false;
+    }
+    integration_client_t current[AUTH_INTEGRATION_MAX_CLIENTS];
+    uint32_t next_id = 0;
+    snapshot_integration_clients(current, &next_id);
+    mbedtls_platform_zeroize(current, sizeof(current));
+    if (saved->next_id > next_id) {
+        next_id = saved->next_id;
+    }
+    const bool saved_ok = persist_integration_clients(saved->clients, next_id);
+    if (saved_ok) {
+        publish_integration_clients(saved->clients, next_id);
+        mbedtls_platform_zeroize(saved, sizeof(*saved));
+        heap_caps_free(saved);
+        saved_clients_for_test = NULL;
+    }
+    xSemaphoreGive(integration_token_mutex);
+    if (saved_ok) {
+        ESP_LOGI(TAG, "Integration clients restored for a test");
+    }
+    return saved_ok;
 }
 
 // Writes last-used times back once they are LAST_USED_PERSIST_SEC newer than
