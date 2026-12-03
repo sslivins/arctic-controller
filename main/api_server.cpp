@@ -241,6 +241,7 @@ static esp_err_t http_bad_request_handler(httpd_req_t* req,
 static esp_err_t web_login_handler(httpd_req_t* req);
 static esp_err_t web_logout_handler(httpd_req_t* req);
 static esp_err_t favicon_handler(httpd_req_t* req);
+static void send_json_error(httpd_req_t* req, const char* status, const char* message);
 
 // API handlers
 static esp_err_t health_get_handler(httpd_req_t* req);
