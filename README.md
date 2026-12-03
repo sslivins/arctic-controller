@@ -200,7 +200,7 @@ Home Assistant gets its own credentials, separate from your web login and API ke
 connects on a dedicated HTTPS/WebSocket port (8443). State is pushed the moment it
 changes, with periodic REST reconciliation as a fallback. Controls are limited to an
 allowlist (working mode and setpoints); Home Assistant never gets register-level or
-technician access. Re-pairing or revoking from the device cuts off the old credentials.
+technician access. Re-pairing a client cuts off its old credentials; the web dashboard revokes clients.
 
 The design and threat model are in
 [docs/home-assistant-integration.md](docs/home-assistant-integration.md).

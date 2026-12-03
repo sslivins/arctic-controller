@@ -6,19 +6,15 @@
 
 #include "settings_common.h"
 #include "settings_menu.h"
-#include "ui_overlay.h"
 #include "auth_manager.h"
 #include "setup_pairing.h"
 #include "ha_integration.h"
 #include "i18n/i18n.h"
 
-#include <esp_log.h>
 #include <mbedtls/platform_util.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
-
-static const char* TAG = "ha_settings";
 
 // The pairing screen shows the exact name Home Assistant will display for the
 // device so a user with more than one controller can tell them apart. This
@@ -40,8 +36,6 @@ typedef struct {
     lv_obj_t* countdown_label;
     lv_obj_t* pairing_btn;
     lv_obj_t* pairing_btn_label;
-    lv_obj_t* revoke_btn;
-    lv_obj_t* revoke_overlay;
     lv_timer_t* timer;
     char pairing_code[SETUP_PAIRING_CODE_LEN + 1];
 } home_assistant_screen_state_t;
@@ -51,9 +45,6 @@ static home_assistant_screen_state_t state = {};
 static void refresh_ui(void);
 static void back_btn_cb(lv_event_t* event);
 static void pairing_btn_cb(lv_event_t* event);
-static void revoke_btn_cb(lv_event_t* event);
-static void revoke_confirm_cb(lv_event_t* event);
-static void revoke_cancel_cb(lv_event_t* event);
 
 static lv_obj_t* create_button(
     lv_obj_t* parent,
@@ -78,8 +69,9 @@ static lv_obj_t* create_button(
     return button;
 }
 
-// One line per paired client: "Name - Control". Only re-set when it changes,
-// since this runs every second.
+// One line per paired client: "Name - Control". Read-only: revoking here could
+// cut Home Assistant off with one tap, so that lives in the web dashboard. Only
+// re-set when it changes, since this runs every second.
 static void refresh_clients(void)
 {
     auth_integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
@@ -168,12 +160,6 @@ static void refresh_ui(void)
         lv_obj_set_style_bg_color(
             state.pairing_btn, COLOR_ACCENT, LV_PART_MAIN);
     }
-
-    if (paired) {
-        lv_obj_clear_flag(state.revoke_btn, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(state.revoke_btn, LV_OBJ_FLAG_HIDDEN);
-    }
 }
 
 static void timer_cb(lv_timer_t* timer)
@@ -208,55 +194,6 @@ static void pairing_btn_cb(lv_event_t* event)
         state.pairing_started = true;
     }
     refresh_ui();
-}
-
-static void dismiss_revoke_overlay(void)
-{
-    if (state.revoke_overlay) {
-        lv_obj_delete(state.revoke_overlay);
-        state.revoke_overlay = NULL;
-    }
-}
-
-static void revoke_confirm_cb(lv_event_t* event)
-{
-    (void)event;
-    if (!auth_mgr_revoke_integration_token()) {
-        ESP_LOGE(TAG, "Failed to revoke Home Assistant credential");
-    }
-    setup_pairing_cancel();
-    dismiss_revoke_overlay();
-    refresh_ui();
-}
-
-static void revoke_cancel_cb(lv_event_t* event)
-{
-    (void)event;
-    dismiss_revoke_overlay();
-}
-
-static void revoke_btn_cb(lv_event_t* event)
-{
-    (void)event;
-    if (state.revoke_overlay) {
-        return;
-    }
-
-    state.revoke_overlay = ui_dialog_create(
-        i18n_get(STR_HA_REVOKE_CONFIRM), i18n_get(STR_HA_REVOKE_DESCRIPTION));
-    if (!state.revoke_overlay) {
-        return;
-    }
-    // The dialog lives on the top layer, so it can also be torn down by the
-    // shell's lv_obj_clean(lv_layer_top()); clear our handle either way.
-    ui_overlay_track(state.revoke_overlay, &state.revoke_overlay);
-
-    ui_dialog_add_action(state.revoke_overlay, i18n_get(STR_CANCEL),
-                         "ha_revoke_cancel", UI_DIALOG_ACTION_SECONDARY,
-                         revoke_cancel_cb);
-    ui_dialog_add_action(state.revoke_overlay, i18n_get(STR_HA_REVOKE_ACTION),
-                         "ha_revoke_confirm", UI_DIALOG_ACTION_DANGER,
-                         revoke_confirm_cb);
 }
 
 void home_assistant_screen_create(
@@ -408,13 +345,6 @@ void home_assistant_screen_create(
         "home_assistant_pair");
     state.pairing_btn_label = lv_obj_get_child(state.pairing_btn, 0);
 
-    state.revoke_btn = create_button(
-        content,
-        i18n_get(STR_HA_REVOKE),
-        COLOR_ERROR,
-        revoke_btn_cb,
-        "home_assistant_revoke");
-
     state.visible = true;
     state.timer = lv_timer_create(timer_cb, 1000, NULL);
     refresh_ui();
@@ -434,9 +364,6 @@ void home_assistant_screen_close(void)
     if (state.pairing_started) {
         setup_pairing_cancel();
     }
-    // The confirm dialog lives on the top layer, so it would outlive this
-    // screen unless it is dismissed explicitly.
-    dismiss_revoke_overlay();
     mbedtls_platform_zeroize(
         state.pairing_code, sizeof(state.pairing_code));
     state.visible = false;

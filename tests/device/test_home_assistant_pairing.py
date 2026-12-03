@@ -13,8 +13,7 @@ def _revoke_integration_token(device: DeviceClient):
     """Leave the controller unpaired after each test.
 
     Several tests pair the controller (issuing an integration token). Without
-    cleanup the device is left in a "Paired" state with the revoke button
-    visible, which misrepresents a fresh device on the next boot/CI run.
+    cleanup the device is left in a "Paired" state, which misrepresents a fresh device on the next boot/CI run.
     """
     yield
     try:
@@ -98,28 +97,21 @@ def test_controller_code_completes_pairing(device: DeviceClient):
     assert status.text == "Paired"
 
 
-def test_revoke_button_hidden_until_paired(device: DeviceClient):
-    """The revoke button only appears once an integration token exists."""
+def test_screen_lists_paired_clients_without_revoke(device: DeviceClient):
+    """The screen lists each paired client and its scope but offers no revoke:
+    one tap must not cut Home Assistant off (revoke lives in the web UI)."""
     device.session.delete(f"{device.base_url}/api/test/ha-token", timeout=10)
+    device.session.post(f"{device.base_url}/api/test/ha-token", timeout=10)
+    device.session.post(
+        f"{device.base_url}/api/test/ha-token",
+        params={"name": "Hub", "scope": "read"},
+        timeout=10,
+    )
     _open_pairing_screen(device)
+    device.wait_until(
+        "home_assistant_clients lists both clients",
+        lambda: (w := device.find_widget(tag="home_assistant_clients")) is not None
+        and w.text == "Home Assistant - Control\nHub - Read-only",
+        timeout=5.0,
+    )
     assert device.find_widget(tag="home_assistant_revoke") is None
-
-    device.session.post(f"{device.base_url}/api/test/ha-token", timeout=10)
-    device.click(tag="home_assistant_back")
-    assert device.wait_for_screen("settings", timeout=5.0)
-    device.click(tag="settings_home_assistant")
-    assert device.wait_for_screen("home_assistant", timeout=5.0)
-    assert device.wait_for_widget(tag="home_assistant_revoke", timeout=5.0)
-    assert device.find_widget(tag="home_assistant_revoke") is not None
-
-
-def test_revoke_modal_confirm_label_is_concise(device: DeviceClient):
-    """Revoke modal confirm button uses the short 'Revoke' label so the text
-    does not overflow the fixed-width button."""
-    device.session.post(f"{device.base_url}/api/test/ha-token", timeout=10)
-    _open_pairing_screen(device)
-    device.click(tag="home_assistant_revoke")
-    assert device.wait_for_widget(text="Revoke", timeout=5.0)
-    # The full "Revoke Home Assistant" wording remains on the background
-    # screen button; the modal confirm button must be the concise action.
-    assert device.find_widget(text="Revoke") is not None

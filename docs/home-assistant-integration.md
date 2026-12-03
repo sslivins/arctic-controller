@@ -405,7 +405,7 @@ The web UI and the admin API (`X-API-Key` or session) list clients through
 `POST /api/ha/revoke {"id": N}`; a revoked client's WebSocket closes. Without a
 body `POST /api/ha/revoke` keeps its old meaning: revoke every client and
 cancel any pairing window. The controller's Home Assistant screen lists the
-clients and offers "revoke all".
+clients read-only; it has no revoke, so one tap can't cut Home Assistant off.
 
 Storage: clients live in the NVS blob `ha_clients` (an 8-byte header — format
 version 1, count, reserved, next id — followed by one 86-byte record per client
