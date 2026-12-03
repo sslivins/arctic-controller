@@ -104,6 +104,8 @@ SKIP_ENTIRELY = {
     "/api/brownout/clear",          # clears persistent boot statistics
     "/api/ha/pair",                 # opens/cancels a Home Assistant pairing window
     "/api/ha/revoke",               # revokes the Home Assistant integration token
+    "/api/v1/pair/request",         # port 8443 only; files a request into an open
+                                    # pairing window (test_pairing_requests.py)
     "/api/tls/certificate",         # POST persists certs to NVS, DELETE erases them —
                                     # either can break the HTTPS the test run depends on
     "/login",                       # session management
