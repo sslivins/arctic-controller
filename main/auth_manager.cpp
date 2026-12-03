@@ -1073,6 +1073,22 @@ auth_integration_issue_result_t auth_mgr_can_issue_integration_token(
     return available ? AUTH_INTEGRATION_ISSUE_OK : AUTH_INTEGRATION_ISSUE_FULL;
 }
 
+bool auth_mgr_integration_name_equal(const char* lhs, const char* rhs)
+{
+    return lhs != NULL && rhs != NULL && name_equal(lhs, rhs);
+}
+
+bool auth_mgr_integration_client_exists(const char* name)
+{
+    if (name == NULL) {
+        return false;
+    }
+    portENTER_CRITICAL(&integration_token_lock);
+    const bool exists = find_client_by_name(state.clients, name) >= 0;
+    portEXIT_CRITICAL(&integration_token_lock);
+    return exists;
+}
+
 auth_integration_issue_result_t auth_mgr_issue_integration_token(
     const char* name,
     auth_integration_scope_t scope,

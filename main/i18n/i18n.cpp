@@ -160,6 +160,15 @@ static const char* const strings_en[STR_COUNT] = {
     [STR_HA_PAIRING_FAILED] = "Unable to start pairing. Please try again.",
     [STR_HA_SCOPE_CONTROL] = "Control",
     [STR_HA_SCOPE_READ] = "Read-only",
+    [STR_HA_GRANTS] = "This code grants %s: %s",
+    [STR_HA_REQUEST_CONTROL] = "%s is asking for control access",
+    [STR_HA_REQUEST_READ] = "%s is asking for read-only access",
+    [STR_HA_REQUEST_DOWNGRADED] = "%s asked for control. It will get read-only access.",
+    [STR_HA_REQUEST_FROM] = "From %s",
+    [STR_HA_REPLACES_EXISTING] = "Replaces the paired client with this name",
+    [STR_HA_GRANT_READ_ONLY] = "Grant Read-only Instead",
+    [STR_HA_NEW_CODE] = "New Code",
+    [STR_HA_DENY] = "Deny",
 
     // Security Panel (Home-Assistant-independent device securing)
     [STR_SETTINGS_SECURITY] = "Security",
@@ -856,6 +865,15 @@ static const char* const strings_fr[STR_COUNT] = {
     [STR_HA_PAIRING_FAILED] = "Impossible de démarrer l'association. Réessayez.",
     [STR_HA_SCOPE_CONTROL] = "Contrôle",
     [STR_HA_SCOPE_READ] = "Lecture seule",
+    [STR_HA_GRANTS] = "Ce code autorise %s : %s",
+    [STR_HA_REQUEST_CONTROL] = "%s demande l'accès en contrôle",
+    [STR_HA_REQUEST_READ] = "%s demande l'accès en lecture seule",
+    [STR_HA_REQUEST_DOWNGRADED] = "%s a demandé le contrôle. Il recevra l'accès en lecture seule.",
+    [STR_HA_REQUEST_FROM] = "Depuis %s",
+    [STR_HA_REPLACES_EXISTING] = "Remplace le client associé portant ce nom",
+    [STR_HA_GRANT_READ_ONLY] = "Accorder la lecture seule",
+    [STR_HA_NEW_CODE] = "Nouveau code",
+    [STR_HA_DENY] = "Refuser",
 
     // Security Panel (Home-Assistant-independent device securing)
     [STR_SETTINGS_SECURITY] = "Sécurité",
@@ -1553,6 +1571,15 @@ static const char* const strings_es[STR_COUNT] = {
     [STR_HA_PAIRING_FAILED] = "No se pudo iniciar el emparejamiento. Inténtalo de nuevo.",
     [STR_HA_SCOPE_CONTROL] = "Control",
     [STR_HA_SCOPE_READ] = "Solo lectura",
+    [STR_HA_GRANTS] = "Este código autoriza %s: %s",
+    [STR_HA_REQUEST_CONTROL] = "%s solicita acceso de control",
+    [STR_HA_REQUEST_READ] = "%s solicita acceso de solo lectura",
+    [STR_HA_REQUEST_DOWNGRADED] = "%s pidió control. Recibirá acceso de solo lectura.",
+    [STR_HA_REQUEST_FROM] = "Desde %s",
+    [STR_HA_REPLACES_EXISTING] = "Sustituye al cliente emparejado con este nombre",
+    [STR_HA_GRANT_READ_ONLY] = "Conceder solo lectura",
+    [STR_HA_NEW_CODE] = "Nuevo código",
+    [STR_HA_DENY] = "Denegar",
 
     // Security Panel (Home-Assistant-independent device securing)
     [STR_SETTINGS_SECURITY] = "Seguridad",

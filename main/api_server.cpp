@@ -259,6 +259,7 @@ static esp_err_t wifi_connect_post_handler(httpd_req_t* req);
 static esp_err_t wifi_disconnect_post_handler(httpd_req_t* req);
 static esp_err_t info_get_handler(httpd_req_t* req);
 static esp_err_t ha_pair_post_handler(httpd_req_t* req);
+static esp_err_t ha_pair_request_post_handler(httpd_req_t* req);
 static esp_err_t ha_capabilities_get_handler(httpd_req_t* req);
 static esp_err_t ha_state_get_handler(httpd_req_t* req);
 static esp_err_t ha_power_put_handler(httpd_req_t* req);
@@ -336,6 +337,7 @@ static esp_err_t tls_cert_delete_handler(httpd_req_t* req);
 static esp_err_t ha_manage_status_get_handler(httpd_req_t* req);
 static esp_err_t ha_manage_pair_post_handler(httpd_req_t* req);
 static esp_err_t ha_manage_pair_cancel_handler(httpd_req_t* req);
+static esp_err_t ha_manage_pair_deny_handler(httpd_req_t* req);
 static esp_err_t ha_manage_revoke_post_handler(httpd_req_t* req);
 
 // ============================================================================
@@ -841,8 +843,8 @@ static bool start_integration_locked(void)
     httpd_ssl_config_t integration_config = HTTPD_SSL_CONFIG_DEFAULT();
     integration_config.port_secure = 8443;
     integration_config.httpd.ctrl_port = 32771;
-    // 8 core HA handlers (pair, capabilities, state, events/WSS, power,
-    // mode, setpoint + WSS worker) plus the 3 OTA control endpoints the
+    // 9 core HA handlers (pair, pair/request, capabilities, state,
+    // events/WSS, power, mode, setpoint + WSS worker) plus the 3 OTA control endpoints the
     // integration drives (status, releases, github) plus headroom.
     integration_config.httpd.max_uri_handlers = 14;
     integration_config.httpd.max_open_sockets = 5;
@@ -901,6 +903,8 @@ static bool start_integration_locked(void)
     const httpd_uri_t routes[] = {
         {.uri = "/api/v1/pair", .method = HTTP_POST,
          .handler = ha_pair_post_handler, .user_ctx = NULL},
+        {.uri = "/api/v1/pair/request", .method = HTTP_POST,
+         .handler = ha_pair_request_post_handler, .user_ctx = NULL},
         {.uri = "/api/v1/capabilities", .method = HTTP_GET,
          .handler = ha_capabilities_get_handler, .user_ctx = NULL},
         {.uri = "/api/v1/state", .method = HTTP_GET,
@@ -1894,6 +1898,15 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(ha_manage_pair_cancel_uri);
+
+    // POST /api/ha/pair/deny - Refuse the pending client request
+    httpd_uri_t ha_manage_pair_deny_uri = {
+        .uri = "/api/ha/pair/deny",
+        .method = HTTP_POST,
+        .handler = ha_manage_pair_deny_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(ha_manage_pair_deny_uri);
 
     // POST /api/ha/revoke - Revoke one integration client ({"id"}) or all
     httpd_uri_t ha_manage_revoke_uri = {
@@ -3481,6 +3494,152 @@ static bool read_integration_body(
         return "Setpoint control is unsupported by the active runtime";
     }
 
+// Reads the optional (or, for a request, required) "name" and "scope" of a
+// pairing body. Returns an error message, or nullptr. name is left empty when
+// absent.
+static const char* parse_integration_request(
+    const cJSON* root,
+    bool required,
+    char* name,
+    size_t name_size,
+    auth_integration_scope_t* scope)
+{
+    name[0] = '\0';
+    const cJSON* name_json = cJSON_GetObjectItemCaseSensitive(root, "name");
+    const cJSON* scope_json = cJSON_GetObjectItemCaseSensitive(root, "scope");
+    const bool name_absent = name_json == nullptr || cJSON_IsNull(name_json);
+    const bool scope_absent = scope_json == nullptr || cJSON_IsNull(scope_json);
+    if (required && name_absent) {
+        return "name is required";
+    }
+    if (!name_absent) {
+        if (!cJSON_IsString(name_json) ||
+            !auth_mgr_integration_name_valid(name_json->valuestring)) {
+            return "name must be 1-32 bytes without control characters, "
+                   "quotes or backslashes";
+        }
+        snprintf(name, name_size, "%s", name_json->valuestring);
+    }
+    if (required && scope_absent) {
+        name[0] = '\0';
+        return "scope is required";
+    }
+    if (!scope_absent &&
+        (!cJSON_IsString(scope_json) ||
+         !auth_mgr_parse_integration_scope(scope_json->valuestring, scope))) {
+        name[0] = '\0';
+        return "scope must be \"read\" or \"control\"";
+    }
+    return nullptr;
+}
+
+// The requesting client's address, shown to the person approving it.
+static void request_peer_ip(httpd_req_t* req, char* out, size_t out_len)
+{
+    out[0] = '\0';
+    struct sockaddr_storage addr = {};
+    socklen_t addr_len = sizeof(addr);
+    const int fd = httpd_req_to_sockfd(req);
+    if (fd < 0 ||
+        getpeername(fd, (struct sockaddr*)&addr, &addr_len) != 0) {
+        return;
+    }
+    if (addr.ss_family == AF_INET) {
+        inet_ntop(AF_INET, &((struct sockaddr_in*)&addr)->sin_addr, out,
+                  out_len);
+        return;
+    }
+#ifdef CONFIG_LWIP_IPV6
+    if (addr.ss_family == AF_INET6) {
+        const struct sockaddr_in6* in6 = (const struct sockaddr_in6*)&addr;
+        const uint8_t* bytes = (const uint8_t*)&in6->sin6_addr;
+        static const uint8_t V4_MAPPED[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                              0xff, 0xff};
+        if (memcmp(bytes, V4_MAPPED, sizeof(V4_MAPPED)) == 0) {
+            snprintf(out, out_len, "%u.%u.%u.%u", bytes[12], bytes[13],
+                     bytes[14], bytes[15]);
+        } else {
+            inet_ntop(AF_INET6, &in6->sin6_addr, out, out_len);
+        }
+    }
+#endif
+}
+
+// POST /api/v1/pair/request {name, scope}: a client asks the open pairing
+// window for access. The device screen then shows who is asking, for what,
+// and a fresh code; the client never sees the code.
+static esp_err_t ha_pair_request_post_handler(httpd_req_t* req)
+{
+    constexpr int REQUEST_BODY_MAX = 320;
+    if (req->content_len <= 0 || req->content_len >= REQUEST_BODY_MAX) {
+        send_json_error(req, "400 Bad Request", "name and scope required");
+        return ESP_OK;
+    }
+    char body[REQUEST_BODY_MAX];
+    int received = 0;
+    while (received < req->content_len) {
+        const int result = httpd_req_recv(
+            req, body + received, req->content_len - received);
+        if (result <= 0) {
+            send_json_error(req, "400 Bad Request", "Could not read body");
+            return ESP_OK;
+        }
+        received += result;
+    }
+    body[received] = '\0';
+    cJSON* root = cJSON_Parse(body);
+    if (root == NULL) {
+        send_json_error(req, "400 Bad Request", "Invalid JSON");
+        return ESP_OK;
+    }
+    char name[AUTH_INTEGRATION_NAME_MAX + 1] = {};
+    auth_integration_scope_t scope = AUTH_INTEGRATION_SCOPE_CONTROL;
+    const char* error =
+        parse_integration_request(root, true, name, sizeof(name), &scope);
+    cJSON_Delete(root);
+    if (error != nullptr) {
+        send_json_error(req, "400 Bad Request", error);
+        return ESP_OK;
+    }
+
+    char ip[SETUP_PAIRING_IP_MAX + 1];
+    request_peer_ip(req, ip, sizeof(ip));
+    switch (setup_pairing_request(name, scope, ip)) {
+        case SETUP_PAIRING_REQUEST_OK:
+            break;
+        case SETUP_PAIRING_REQUEST_NOT_OPEN:
+            send_json_error(
+                req, "403 Forbidden", "Pairing window is not open");
+            return ESP_OK;
+        case SETUP_PAIRING_REQUEST_ALREADY_REQUESTED:
+            send_json_error(
+                req, "409 Conflict",
+                "This pairing window already has a request");
+            return ESP_OK;
+        case SETUP_PAIRING_REQUEST_FULL:
+            send_json_error(
+                req, "409 Conflict",
+                "All integration client slots are in use; revoke one first");
+            return ESP_OK;
+        default:
+            send_json_error(req, "400 Bad Request", "Invalid client name");
+            return ESP_OK;
+    }
+
+    const setup_pairing_status_t pairing = setup_pairing_get_status();
+    char response[192];
+    snprintf(response, sizeof(response),
+             "{\"status\":\"pending\",\"name\":\"%s\",\"scope\":\"%s\","
+             "\"expires_in_seconds\":%lu}",
+             name, auth_mgr_integration_scope_name(scope),
+             (unsigned long)pairing.remaining_seconds);
+    set_json_content_type(req);
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, response);
+    return ESP_OK;
+}
+
 static esp_err_t ha_pair_post_handler(httpd_req_t* req)
 {
     // Room for the code, a 32-byte name with every byte \u-escaped and the
@@ -3529,29 +3688,17 @@ static esp_err_t ha_pair_post_handler(httpd_req_t* req)
     memset(
         code_json->valuestring, 0, strlen(code_json->valuestring));
 
-    // Optional, so hass-macon's {"code"} keeps pairing (and replacing) the
-    // "Home Assistant" control client as before.
-    char name[AUTH_INTEGRATION_NAME_MAX + 1] = AUTH_INTEGRATION_DEFAULT_NAME;
+    // The window decides what the code grants: the client's request, or
+    // "Home Assistant" with control when there was none (hass-macon's plain
+    // {"code"}). A name or scope here only has to match it.
+    char name[AUTH_INTEGRATION_NAME_MAX + 1] = {};
     auth_integration_scope_t scope = AUTH_INTEGRATION_SCOPE_CONTROL;
-    const cJSON* name_json = cJSON_GetObjectItemCaseSensitive(root, "name");
-    const cJSON* scope_json = cJSON_GetObjectItemCaseSensitive(root, "scope");
-    const char* request_error = nullptr;
-    if (name_json != nullptr && !cJSON_IsNull(name_json)) {
-        if (!cJSON_IsString(name_json) ||
-            !auth_mgr_integration_name_valid(name_json->valuestring)) {
-            request_error =
-                "name must be 1-32 bytes without control characters, quotes "
-                "or backslashes";
-        } else {
-            snprintf(name, sizeof(name), "%s", name_json->valuestring);
-        }
-    }
-    if (request_error == nullptr && scope_json != nullptr &&
-        !cJSON_IsNull(scope_json) &&
-        (!cJSON_IsString(scope_json) ||
-         !auth_mgr_parse_integration_scope(scope_json->valuestring, &scope))) {
-        request_error = "scope must be \"read\" or \"control\"";
-    }
+    const char* request_error =
+        parse_integration_request(root, false, name, sizeof(name), &scope);
+    const bool has_name = name[0] != '\0';
+    const bool has_scope = request_error == nullptr &&
+        cJSON_GetObjectItemCaseSensitive(root, "scope") != nullptr &&
+        !cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(root, "scope"));
     cJSON_Delete(root);
     if (request_error != nullptr) {
         memset(code, 0, sizeof(code));
@@ -3570,8 +3717,11 @@ static esp_err_t ha_pair_post_handler(httpd_req_t* req)
 
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {};
     uint32_t client_id = 0;
-    const setup_pairing_claim_result_t result =
-        setup_pairing_claim(code, name, scope, token, &client_id);
+    char granted_name[AUTH_INTEGRATION_NAME_MAX + 1] = {};
+    auth_integration_scope_t granted_scope = AUTH_INTEGRATION_SCOPE_CONTROL;
+    const setup_pairing_claim_result_t result = setup_pairing_claim(
+        code, has_name ? name : nullptr, has_scope ? &scope : nullptr, token,
+        &client_id, granted_name, &granted_scope);
     memset(code, 0, sizeof(code));
 
     if (result != SETUP_PAIRING_CLAIM_OK) {
@@ -3601,6 +3751,12 @@ static esp_err_t ha_pair_post_handler(httpd_req_t* req)
                 send_json_error(
                     req, "400 Bad Request", "Invalid client name");
                 break;
+            case SETUP_PAIRING_CLAIM_MISMATCH:
+                send_json_error(
+                    req, "403 Forbidden",
+                    "The pairing code was issued for a different client or "
+                    "scope");
+                break;
             default:
                 send_json_error(
                     req, "500 Internal Server Error",
@@ -3622,8 +3778,8 @@ static esp_err_t ha_pair_post_handler(httpd_req_t* req)
         fingerprint,
         token,
         (unsigned long)client_id,
-        name,
-        auth_mgr_integration_scope_name(scope));
+        granted_name,
+        auth_mgr_integration_scope_name(granted_scope));
     memset(token, 0, sizeof(token));
     memset(fingerprint, 0, sizeof(fingerprint));
     if (response_len <= 0 || response_len >= (int)sizeof(response)) {
@@ -8540,6 +8696,36 @@ static esp_err_t ha_manage_status_get_handler(httpd_req_t* req)
     cJSON_AddBoolToObject(root, "pairing_active", pairing.active);
     cJSON_AddNumberToObject(
         root, "remaining_seconds", pairing.remaining_seconds);
+    // What the open window grants. Never the code: after a request it is
+    // shown on the device screen only.
+    static const char* const PAIRING_STATES[] = {"closed", "open", "requested"};
+    cJSON_AddStringToObject(
+        root, "pairing_state",
+        pairing.active && pairing.purpose == SETUP_PAIRING_PURPOSE_ADMIN
+            ? "setup"
+            : PAIRING_STATES[pairing.state]);
+    if (pairing.state != SETUP_PAIRING_STATE_CLOSED) {
+        cJSON* grant = cJSON_AddObjectToObject(root, "pairing_request");
+        if (grant != nullptr) {
+            cJSON_AddStringToObject(grant, "name", pairing.name);
+            cJSON_AddStringToObject(
+                grant, "scope", auth_mgr_integration_scope_name(pairing.scope));
+            cJSON_AddStringToObject(
+                grant, "requested_scope",
+                auth_mgr_integration_scope_name(pairing.requested_scope));
+            if (pairing.requester_ip[0] != '\0') {
+                cJSON_AddStringToObject(
+                    grant, "requester_ip", pairing.requester_ip);
+            } else {
+                cJSON_AddNullToObject(grant, "requester_ip");
+            }
+            cJSON_AddBoolToObject(
+                grant, "replaces_existing",
+                auth_mgr_integration_client_exists(pairing.name));
+        }
+    } else {
+        cJSON_AddNullToObject(root, "pairing_request");
+    }
     cJSON_AddNumberToObject(root, "max_clients", AUTH_INTEGRATION_MAX_CLIENTS);
     auth_integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
     const int count =
@@ -8623,6 +8809,24 @@ static esp_err_t ha_manage_pair_cancel_handler(httpd_req_t* req)
     httpd_resp_sendstr(req, json_str);
     free(json_str);
     cJSON_Delete(root);
+    return ESP_OK;
+}
+
+// POST /api/ha/pair/deny - refuse the pending client request (closes the
+// window, as Deny on the device does).
+static esp_err_t ha_manage_pair_deny_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    if (setup_pairing_get_status().state != SETUP_PAIRING_STATE_REQUESTED) {
+        send_json_error(req, "404 Not Found", "No pending pairing request");
+        return ESP_OK;
+    }
+    setup_pairing_cancel();
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
 

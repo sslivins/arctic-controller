@@ -229,6 +229,12 @@ int auth_mgr_list_integration_clients(auth_integration_client_t* out, int max);
 auth_integration_issue_result_t auth_mgr_can_issue_integration_token(
     const char* name);
 
+// Client names are matched case-insensitively (ASCII), as the store does.
+bool auth_mgr_integration_name_equal(const char* lhs, const char* rhs);
+
+// Whether a client with @p name is paired (pairing it would replace it).
+bool auth_mgr_integration_client_exists(const char* name);
+
 /**
  * @brief Generate and persist a token for the named client.
  *

@@ -174,6 +174,15 @@ typedef enum {
     STR_HA_PAIRING_FAILED,
     STR_HA_SCOPE_CONTROL,
     STR_HA_SCOPE_READ,
+    STR_HA_GRANTS,
+    STR_HA_REQUEST_CONTROL,
+    STR_HA_REQUEST_READ,
+    STR_HA_REQUEST_DOWNGRADED,
+    STR_HA_REQUEST_FROM,
+    STR_HA_REPLACES_EXISTING,
+    STR_HA_GRANT_READ_ONLY,
+    STR_HA_NEW_CODE,
+    STR_HA_DENY,
     
     // ========================================================================
     // Security Panel (Home-Assistant-independent device securing)

@@ -2497,9 +2497,22 @@
       const code = ha.code || "";
       const remaining = Math.max(0, ha.remaining_seconds || 0);
       const clock = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
+      const grant = ha.pairing_request || null;
+      const scopeLabel = scope => scope === "read" ? "Read-only" : "Control";
       let body;
-      if (active && code) {
-        body = `<div class="notice">Pairing is active. Enter this code in Home Assistant to finish.</div>
+      if (ha.pairing_state === "requested" && grant) {
+        // The client's request reissued the code; only the controller's
+        // screen shows it, so approving needs someone at the unit.
+        const downgraded = grant.scope !== grant.requested_scope;
+        body = `<div class="ha-request" data-ha-request>
+          <div class="notice"><strong>${esc(grant.name)}</strong> is asking for ${grant.requested_scope === "read" ? "read-only" : "control"} access${grant.requester_ip ? ` from ${esc(grant.requester_ip)}` : ""}.
+          ${downgraded ? ` It will get read-only access.` : ""}
+          ${grant.replaces_existing ? `<br>This replaces the paired client with the same name.` : ""}</div>
+          <p class="metric-sub">To approve, read the code shown on the controller's screen into the client. Deny closes the pairing window.</p>
+          <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
+          <div class="btn-row" style="margin-top:14px"><button class="btn danger" data-action="ha-deny">Deny</button></div></div>`;
+      } else if (active && code) {
+        body = `<div class="notice">Pairing is active. Enter this code in Home Assistant to finish.${grant ? ` This code grants <strong>${esc(grant.name)}</strong>: ${scopeLabel(grant.scope)}.` : ""}</div>
           <div style="font-size:44px;letter-spacing:12px;text-align:center;color:var(--cp-accent);font-weight:700;margin:14px 0">${esc(code)}</div>
           <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
           <div class="btn-row" style="margin-top:14px"><button class="btn" data-action="copy-ha-code">Copy code</button><button class="btn danger" data-action="ha-cancel">Cancel pairing</button></div>`;
@@ -3750,7 +3763,7 @@
     function stopLogPolling() { if (state.logTimer) clearInterval(state.logTimer); state.logTimer = null; }
     async function loadHaStatus() {
       const data = await api("/api/ha/status");
-      if (data.pairing_active) {
+      if (data.pairing_active && data.pairing_state !== "requested") {
         const code = (state.ha && state.ha.code) || sessionStorage.getItem("ha_pair_code") || "";
         state.ha = { ...data, code };
       } else {
@@ -3763,9 +3776,9 @@
       state.haTimer = setInterval(async () => {
         if (state.route !== "settings" || state.settingsPage !== "home_assistant") { stopHaPolling(); return; }
         try {
-          const before = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.device_name, state.ha.code, state.ha.clients]);
+          const before = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.pairing_state, state.ha.pairing_request, state.ha.device_name, state.ha.code, state.ha.clients]);
           await loadHaStatus();
-          const after = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.device_name, state.ha.code, state.ha.clients]);
+          const after = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.pairing_state, state.ha.pairing_request, state.ha.device_name, state.ha.code, state.ha.clients]);
           if (before !== after) { render(); return; }
           // Only the countdown changed: update it in place so an active code
           // stays selectable and the DOM isn't rebuilt every second.
@@ -4936,6 +4949,11 @@
         await mutate("/api/ha/pair", { method: "DELETE" }, "Pairing cancelled");
         sessionStorage.removeItem("ha_pair_code");
         stopHaPolling(); state.ha = { ...state.ha, code: "", pairing_active: false, remaining_seconds: 0 }; render();
+      }
+      if (action === "ha-deny") {
+        await mutate("/api/ha/pair/deny", { method: "POST" }, "Pairing request denied");
+        sessionStorage.removeItem("ha_pair_code");
+        await loadHaStatus().catch(() => {}); render();
       }
       if (action === "ha-revoke" && await askConfirm({ title: "Revoke all integrations?", message: "Every paired client, including Home Assistant, will lose access until it is paired again.", confirmLabel: "Revoke", danger: true })) {
         await mutate("/api/ha/revoke", { method: "POST" }, "Pairing revoked");
