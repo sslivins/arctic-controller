@@ -176,6 +176,8 @@ typedef enum {
     STR_HA_REVOKE_CONFIRM,
     STR_HA_REVOKE_DESCRIPTION,
     STR_HA_PAIRING_FAILED,
+    STR_HA_SCOPE_CONTROL,
+    STR_HA_SCOPE_READ,
     
     // ========================================================================
     // Security Panel (Home-Assistant-independent device securing)

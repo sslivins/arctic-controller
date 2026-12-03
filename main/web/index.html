@@ -396,6 +396,11 @@
     .en-detail h3 { margin: 18px 0 8px; font-size: 16px; }
     .en-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 8px; flex: none; }
     .en-table-wrap { overflow-x: auto; }
+    .ha-clients-wrap { overflow-x: auto; }
+    .ha-clients { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .ha-clients th { text-align: left; color: var(--cp-text-muted); font-weight: 600; font-size: 13px; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
+    .ha-clients td { padding: 8px; border-bottom: 1px solid var(--cp-border); }
+    .ha-clients td:last-child { text-align: right; }
     .en-table { width: 100%; border-collapse: collapse; font-size: 14px; }
     .en-table th { text-align: left; color: var(--cp-text-muted); font-weight: 600; font-size: 13px; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
     .en-table td { padding: 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
@@ -2513,8 +2518,21 @@
         <div class="card-head"><h2>Home Assistant</h2><span class="badge ${paired ? "good" : ""}">${paired ? "Paired" : "Not paired"}</span></div>
         <div class="kv"><span>Device name</span><strong>${esc(ha.device_name || "--")}</strong></div>
         ${body}
-        ${paired ? `<div class="btn-row" style="margin-top:18px"><button class="btn danger" data-action="ha-revoke">Revoke pairing</button></div>` : ""}
+        ${haClientsTable(ha.clients || [])}
+        ${paired ? `<div class="btn-row" style="margin-top:18px"><button class="btn danger" data-action="ha-revoke">Revoke all</button></div>` : ""}
       </section></div>`;
+    }
+    function haClientTime(epoch) {
+      if (!epoch) return "--";
+      const d = new Date(epoch * 1000);
+      return isNaN(d) ? "--" : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    }
+    function haClientsTable(clients) {
+      if (!clients.length) return "";
+      const rows = clients.map(c => `<tr data-ha-client="${esc(c.id)}"><td>${esc(c.name)}</td><td>${c.scope === "read" ? "Read-only" : "Control"}</td><td>${haClientTime(c.created_at)}</td><td>${haClientTime(c.last_used_at)}</td>
+          <td><button class="btn danger" data-action="ha-revoke-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">Revoke</button></td></tr>`).join("");
+      return `<h3 style="margin-top:18px">Paired clients</h3>
+        <div class="ha-clients-wrap"><table class="ha-clients"><thead><tr><th>Name</th><th>Access</th><th>Paired</th><th>Last used</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
     const perfSlots = [["supply", "Heat Pump Supply"], ["return", "Heat Pump Return"]];
     const perfFluids = [["water", "Water"], ["propylene_glycol", "Propylene glycol"], ["ethylene_glycol", "Ethylene glycol"]];
@@ -3745,9 +3763,9 @@
       state.haTimer = setInterval(async () => {
         if (state.route !== "settings" || state.settingsPage !== "home_assistant") { stopHaPolling(); return; }
         try {
-          const before = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.device_name, state.ha.code]);
+          const before = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.device_name, state.ha.code, state.ha.clients]);
           await loadHaStatus();
-          const after = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.device_name, state.ha.code]);
+          const after = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.device_name, state.ha.code, state.ha.clients]);
           if (before !== after) { render(); return; }
           // Only the countdown changed: update it in place so an active code
           // stays selectable and the DOM isn't rebuilt every second.
@@ -4919,10 +4937,14 @@
         sessionStorage.removeItem("ha_pair_code");
         stopHaPolling(); state.ha = { ...state.ha, code: "", pairing_active: false, remaining_seconds: 0 }; render();
       }
-      if (action === "ha-revoke" && await askConfirm({ title: "Revoke Home Assistant pairing?", message: "Home Assistant will lose access until you pair again.", confirmLabel: "Revoke", danger: true })) {
+      if (action === "ha-revoke" && await askConfirm({ title: "Revoke all integrations?", message: "Every paired client, including Home Assistant, will lose access until it is paired again.", confirmLabel: "Revoke", danger: true })) {
         await mutate("/api/ha/revoke", { method: "POST" }, "Pairing revoked");
         sessionStorage.removeItem("ha_pair_code");
-        stopHaPolling(); state.ha = { ...state.ha, paired: false, code: "", pairing_active: false, remaining_seconds: 0 }; render();
+        stopHaPolling(); state.ha = { ...state.ha, paired: false, clients: [], code: "", pairing_active: false, remaining_seconds: 0 }; render();
+      }
+      if (action === "ha-revoke-client" && await askConfirm({ title: `Revoke ${el.dataset.clientName || "client"}?`, message: "This client will lose access until it is paired again. Other clients keep working.", confirmLabel: "Revoke", danger: true })) {
+        await mutate("/api/ha/revoke", jsonOptions("POST", { id: Number(el.dataset.clientId) }), "Client revoked");
+        await loadHaStatus().catch(() => {}); render();
       }
       if (action === "refresh-logs") await loadLogs(true);
       if (action === "download-report") await downloadReport();

@@ -1204,7 +1204,8 @@ paths:
         Also served on the Home Assistant integration server (port 8443); the
         integration bearer token is accepted in addition to the API key or
         session cookie. This is the endpoint the Home Assistant `update` entity
-        calls to install firmware.
+        calls to install firmware. Only `control`-scope integration tokens may
+        use it; a `read` token gets `403`.
       operationId: startGithubOtaUpdate
       security:
       - apiKey: []
@@ -1233,6 +1234,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '401':
           description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The integration token is read-only (scope `read`)
           content:
             application/json:
               schema:
@@ -1908,6 +1915,39 @@ paths:
                     type: integer
                     description: Seconds left in the active pairing window (0 when inactive)
                     example: 0
+                  max_clients:
+                    type: integer
+                    description: Number of integration client slots
+                    example: 4
+                  clients:
+                    type: array
+                    description: Paired integration clients
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: integer
+                          example: 1
+                        name:
+                          type: string
+                          example: Home Assistant
+                        scope:
+                          type: string
+                          enum: [read, control]
+                        created_at:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Unix time the client was paired; null when the
+                            clock was not set then (or for a token migrated
+                            from firmware before 3.14.0).
+                        last_used_at:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Unix time the token was last accepted; null if
+                            never (with a set clock). Persisted at most hourly,
+                            so it can trail by up to an hour after a reboot.
         '401':
           description: API key required
           content:
@@ -2000,18 +2040,33 @@ paths:
     post:
       tags:
       - HomeAssistant
-      summary: Revoke the Home Assistant integration token (web UI)
+      summary: Revoke integration clients (web UI)
       description: |
-        Revokes the Home Assistant integration token and cancels any open
-        pairing window. Home Assistant loses access until the controller is
-        paired again.
+        With a body `{"id": N}`, revokes only that paired client (an `id` from
+        `/api/ha/status`); other clients and any open pairing window are left
+        alone, and its open WebSocket closes. Without a body, revokes every
+        integration client and cancels any open pairing window. Revoked clients
+        lose access until they are paired again.
       operationId: revokeHomeAssistantToken
       security:
       - apiKey: []
       - sessionCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - id
+              properties:
+                id:
+                  type: integer
+                  minimum: 1
+                  example: 2
       responses:
         '200':
-          description: Integration token revoked
+          description: Integration client(s) revoked
           content:
             application/json:
               schema:
@@ -2022,6 +2077,12 @@ paths:
                     example: true
         '401':
           description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No integration client has that id
           content:
             application/json:
               schema:
@@ -4710,9 +4771,16 @@ paths:
         Exchanges the six-digit code displayed on the physical controller for
         a one-time plaintext integration token. The window lasts five minutes,
         closes after one successful claim, and closes after five invalid
-        attempts. A successful claim rotates any previous integration token.
-        This endpoint is available only over the dedicated TLS identity on
-        port 8443.
+        attempts. This endpoint is available only over the dedicated TLS
+        identity on port 8443.
+
+        The controller keeps up to four named integration clients. A claim
+        adds the client named in the request, or replaces (rotates) the token
+        of the existing client with that name (case-insensitive); every other
+        client keeps working. `name` defaults to "Home Assistant" and `scope`
+        to `control`, so a request carrying only `code` re-pairs Home Assistant
+        exactly as before. A `read` token can use the WebSocket and the read
+        endpoints; control endpoints answer `403` for it.
       security: []
       requestBody:
         required: true
@@ -4727,6 +4795,19 @@ paths:
                   type: string
                   pattern: '^[0-9]{6}$'
                   example: '042731'
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 32
+                  description: >-
+                    Client name, unique per controller (case-insensitive).
+                    No control characters, quotes or backslashes.
+                  default: Home Assistant
+                  example: BlackDiamondHub
+                scope:
+                  type: string
+                  enum: [read, control]
+                  default: control
       responses:
         '200':
           description: Pairing claimed and integration token issued once
@@ -4757,8 +4838,18 @@ paths:
                   token:
                     type: string
                     pattern: '^[0-9a-f]{64}$'
+                  client_id:
+                    type: integer
+                    description: Identifier of the paired client (used to revoke it)
+                    example: 2
+                  name:
+                    type: string
+                    example: BlackDiamondHub
+                  scope:
+                    type: string
+                    enum: [read, control]
         '400':
-          description: Invalid request body
+          description: Invalid request body, client name or scope
           content:
             application/json:
               schema:
@@ -4771,6 +4862,14 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: Physical pairing window is not open
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            All four client slots hold other names; revoke one first. The
+            pairing code is not consumed.
           content:
             application/json:
               schema:
@@ -4873,6 +4972,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: The integration token is read-only (scope `read`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: boot_id does not match the current boot
           content:
@@ -4917,6 +5022,12 @@ paths:
                 $ref: '#/components/schemas/HomeAssistantCommandAccepted'
         '401':
           description: Missing or invalid integration token
+        '403':
+          description: The integration token is read-only (scope `read`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: Conflicting command ID reuse
         '422':
@@ -4949,6 +5060,12 @@ paths:
                 $ref: '#/components/schemas/HomeAssistantCommandAccepted'
         '401':
           description: Missing or invalid integration token
+        '403':
+          description: The integration token is read-only (scope `read`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: Conflicting command ID reuse
         '422':
@@ -4981,6 +5098,12 @@ paths:
                 $ref: '#/components/schemas/HomeAssistantCommandAccepted'
         '401':
           description: Missing or invalid integration token
+        '403':
+          description: The integration token is read-only (scope `read`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: Conflicting command ID reuse
         '422':

@@ -427,7 +427,9 @@ static bool check_api_auth(httpd_req_t* req)
 }
 
 static bool check_integration_auth(
-    httpd_req_t* req, uint32_t* generation_out = nullptr)
+    httpd_req_t* req,
+    uint32_t* credential_id_out = nullptr,
+    auth_integration_scope_t* scope_out = nullptr)
 {
     constexpr const char* BEARER_PREFIX = "Bearer ";
     constexpr size_t BEARER_PREFIX_LEN = 7;
@@ -442,8 +444,24 @@ static bool check_integration_auth(
         return false;
     }
 
-    return auth_mgr_validate_integration_token_with_generation(
-        authorization + BEARER_PREFIX_LEN, generation_out);
+    return auth_mgr_validate_integration_token_ex(
+        authorization + BEARER_PREFIX_LEN, credential_id_out, scope_out);
+}
+
+// For endpoints that change the heat pump or the controller. Sends the error
+// itself: 401 without a valid token, 403 for a read-only one.
+static bool require_integration_control(httpd_req_t* req, uint32_t* credential_id_out)
+{
+    auth_integration_scope_t scope = AUTH_INTEGRATION_SCOPE_READ;
+    if (!check_integration_auth(req, credential_id_out, &scope)) {
+        send_json_error(req, "401 Unauthorized", "Integration token required");
+        return false;
+    }
+    if (scope != AUTH_INTEGRATION_SCOPE_CONTROL) {
+        send_json_error(req, "403 Forbidden", "Integration token is read-only");
+        return false;
+    }
+    return true;
 }
 
 // Accepts either programmatic API-key/session auth (check_api_auth) or a valid
@@ -454,6 +472,25 @@ static bool check_integration_auth(
 static bool check_api_or_integration_auth(httpd_req_t* req)
 {
     return check_api_auth(req) || check_integration_auth(req);
+}
+
+// As above for an endpoint that changes something: a read-only integration
+// token gets 403. Sends the error itself.
+static bool require_api_or_integration_control(httpd_req_t* req)
+{
+    if (check_api_auth(req)) {
+        return true;
+    }
+    auth_integration_scope_t scope = AUTH_INTEGRATION_SCOPE_READ;
+    if (!check_integration_auth(req, nullptr, &scope)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return false;
+    }
+    if (scope != AUTH_INTEGRATION_SCOPE_CONTROL) {
+        send_json_error(req, "403 Forbidden", "Integration token is read-only");
+        return false;
+    }
+    return true;
 }
 
 static void set_session_cookie(httpd_req_t* req, const char* token)
@@ -1857,7 +1894,7 @@ static bool api_server_start_locked(void)
     };
     REGISTER_URI(ha_manage_pair_cancel_uri);
 
-    // POST /api/ha/revoke - Revoke the Home Assistant integration token
+    // POST /api/ha/revoke - Revoke one integration client ({"id"}) or all
     httpd_uri_t ha_manage_revoke_uri = {
         .uri = "/api/ha/revoke",
         .method = HTTP_POST,
@@ -3445,12 +3482,15 @@ static bool read_integration_body(
 
 static esp_err_t ha_pair_post_handler(httpd_req_t* req)
 {
-    if (req->content_len <= 0 || req->content_len >= 64) {
+    // Room for the code, a 32-byte name with every byte \u-escaped and the
+    // scope.
+    constexpr int PAIR_BODY_MAX = 320;
+    if (req->content_len <= 0 || req->content_len >= PAIR_BODY_MAX) {
         send_json_error(req, "400 Bad Request", "Pairing code required");
         return ESP_OK;
     }
 
-    char body[64];
+    char body[PAIR_BODY_MAX];
     int received = 0;
     while (received < req->content_len) {
         const int result = httpd_req_recv(
@@ -3487,7 +3527,36 @@ static esp_err_t ha_pair_post_handler(httpd_req_t* req)
     memcpy(code, code_json->valuestring, SETUP_PAIRING_CODE_LEN);
     memset(
         code_json->valuestring, 0, strlen(code_json->valuestring));
+
+    // Optional, so hass-macon's {"code"} keeps pairing (and replacing) the
+    // "Home Assistant" control client as before.
+    char name[AUTH_INTEGRATION_NAME_MAX + 1] = AUTH_INTEGRATION_DEFAULT_NAME;
+    auth_integration_scope_t scope = AUTH_INTEGRATION_SCOPE_CONTROL;
+    const cJSON* name_json = cJSON_GetObjectItemCaseSensitive(root, "name");
+    const cJSON* scope_json = cJSON_GetObjectItemCaseSensitive(root, "scope");
+    const char* request_error = nullptr;
+    if (name_json != nullptr && !cJSON_IsNull(name_json)) {
+        if (!cJSON_IsString(name_json) ||
+            !auth_mgr_integration_name_valid(name_json->valuestring)) {
+            request_error =
+                "name must be 1-32 bytes without control characters, quotes "
+                "or backslashes";
+        } else {
+            snprintf(name, sizeof(name), "%s", name_json->valuestring);
+        }
+    }
+    if (request_error == nullptr && scope_json != nullptr &&
+        !cJSON_IsNull(scope_json) &&
+        (!cJSON_IsString(scope_json) ||
+         !auth_mgr_parse_integration_scope(scope_json->valuestring, &scope))) {
+        request_error = "scope must be \"read\" or \"control\"";
+    }
     cJSON_Delete(root);
+    if (request_error != nullptr) {
+        memset(code, 0, sizeof(code));
+        send_json_error(req, "400 Bad Request", request_error);
+        return ESP_OK;
+    }
 
     char fingerprint[TLS_SHA256_FINGERPRINT_HEX_LEN + 1] = {};
     if (!tls_mgr_get_identity_fingerprint(fingerprint)) {
@@ -3499,8 +3568,9 @@ static esp_err_t ha_pair_post_handler(httpd_req_t* req)
     }
 
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {};
+    uint32_t client_id = 0;
     const setup_pairing_claim_result_t result =
-        setup_pairing_claim(code, token);
+        setup_pairing_claim(code, name, scope, token, &client_id);
     memset(code, 0, sizeof(code));
 
     if (result != SETUP_PAIRING_CLAIM_OK) {
@@ -3520,6 +3590,16 @@ static esp_err_t ha_pair_post_handler(httpd_req_t* req)
                     req, "429 Too Many Requests",
                     "Pairing window closed after too many attempts");
                 break;
+            case SETUP_PAIRING_CLAIM_FULL:
+                send_json_error(
+                    req, "409 Conflict",
+                    "All integration client slots are in use; revoke one "
+                    "first");
+                break;
+            case SETUP_PAIRING_CLAIM_INVALID_NAME:
+                send_json_error(
+                    req, "400 Bad Request", "Invalid client name");
+                break;
             default:
                 send_json_error(
                     req, "500 Internal Server Error",
@@ -3529,15 +3609,20 @@ static esp_err_t ha_pair_post_handler(httpd_req_t* req)
         return ESP_OK;
     }
 
-    char response[320];
+    // The name was validated to contain nothing JSON would need escaped.
+    char response[448];
     const int response_len = snprintf(
         response,
         sizeof(response),
         "{\"protocol_version\":1,\"device_id\":\"%s\","
-        "\"sha256_fingerprint\":\"%s\",\"token\":\"%s\"}",
+        "\"sha256_fingerprint\":\"%s\",\"token\":\"%s\","
+        "\"client_id\":%lu,\"name\":\"%s\",\"scope\":\"%s\"}",
         arctic::ha::deviceId(),
         fingerprint,
-        token);
+        token,
+        (unsigned long)client_id,
+        name,
+        auth_mgr_integration_scope_name(scope));
     memset(token, 0, sizeof(token));
     memset(fingerprint, 0, sizeof(fingerprint));
     if (response_len <= 0 || response_len >= (int)sizeof(response)) {
@@ -3585,9 +3670,8 @@ static esp_err_t ha_state_get_handler(httpd_req_t* req)
 
 static esp_err_t ha_power_put_handler(httpd_req_t* req)
 {
-    uint32_t generation = 0;
-    if (!check_integration_auth(req, &generation)) {
-        send_json_error(req, "401 Unauthorized", "Integration token required");
+    uint32_t credential_id = 0;
+    if (!require_integration_control(req, &credential_id)) {
         return ESP_OK;
     }
 
@@ -3640,7 +3724,7 @@ static esp_err_t ha_power_put_handler(httpd_req_t* req)
             ha_control_unavailable_message("power"));
         return ESP_OK;
     }
-    if (!auth_mgr_begin_control_write(generation)) {
+    if (!auth_mgr_begin_control_write(credential_id)) {
         ha_command_finish(slot, false, command_id, "power", payload);
         cJSON_Delete(root);
         send_json_error(req, "401 Unauthorized", "Integration token rotated");
@@ -3661,9 +3745,8 @@ static esp_err_t ha_power_put_handler(httpd_req_t* req)
 
 static esp_err_t ha_mode_put_handler(httpd_req_t* req)
 {
-    uint32_t generation = 0;
-    if (!check_integration_auth(req, &generation)) {
-        send_json_error(req, "401 Unauthorized", "Integration token required");
+    uint32_t credential_id = 0;
+    if (!require_integration_control(req, &credential_id)) {
         return ESP_OK;
     }
 
@@ -3721,7 +3804,7 @@ static esp_err_t ha_mode_put_handler(httpd_req_t* req)
             ha_control_unavailable_message("mode"));
         return ESP_OK;
     }
-    if (!auth_mgr_begin_control_write(generation)) {
+    if (!auth_mgr_begin_control_write(credential_id)) {
         ha_command_finish(slot, false, command_id, "mode", payload);
         cJSON_Delete(root);
         send_json_error(req, "401 Unauthorized", "Integration token rotated");
@@ -3743,9 +3826,8 @@ static esp_err_t ha_mode_put_handler(httpd_req_t* req)
 
 static esp_err_t ha_setpoint_put_handler(httpd_req_t* req)
 {
-    uint32_t generation = 0;
-    if (!check_integration_auth(req, &generation)) {
-        send_json_error(req, "401 Unauthorized", "Integration token required");
+    uint32_t credential_id = 0;
+    if (!require_integration_control(req, &credential_id)) {
         return ESP_OK;
     }
 
@@ -3829,7 +3911,7 @@ static esp_err_t ha_setpoint_put_handler(httpd_req_t* req)
             ha_control_unavailable_message("setpoint", kind));
         return ESP_OK;
     }
-    if (!auth_mgr_begin_control_write(generation)) {
+    if (!auth_mgr_begin_control_write(credential_id)) {
         ha_command_finish(slot, false, command_id, "setpoint", payload);
         cJSON_Delete(root);
         send_json_error(req, "401 Unauthorized", "Integration token rotated");
@@ -3869,9 +3951,8 @@ static esp_err_t ha_diagnostics_get_handler(httpd_req_t* req)
 // of restarting the device a second time.
 static esp_err_t ha_restart_post_handler(httpd_req_t* req)
 {
-    uint32_t generation = 0;
-    if (!check_integration_auth(req, &generation)) {
-        send_json_error(req, "401 Unauthorized", "Integration token required");
+    uint32_t credential_id = 0;
+    if (!require_integration_control(req, &credential_id)) {
         return ESP_OK;
     }
 
@@ -3913,7 +3994,7 @@ static esp_err_t ha_restart_post_handler(httpd_req_t* req)
         return ESP_OK;
     }
 
-    if (!auth_mgr_begin_control_write(generation)) {
+    if (!auth_mgr_begin_control_write(credential_id)) {
         send_json_error(req, "401 Unauthorized", "Integration token rotated");
         return ESP_OK;
     }
@@ -4341,8 +4422,7 @@ static esp_err_t ota_releases_get_handler(httpd_req_t* req)
 
 static esp_err_t ota_github_update_post_handler(httpd_req_t* req)
 {
-    if (!check_api_or_integration_auth(req)) {
-        send_json_error(req, "401 Unauthorized", "API key required");
+    if (!require_api_or_integration_control(req)) {
         return ESP_OK;
     }
     
@@ -8459,6 +8539,33 @@ static esp_err_t ha_manage_status_get_handler(httpd_req_t* req)
     cJSON_AddBoolToObject(root, "pairing_active", pairing.active);
     cJSON_AddNumberToObject(
         root, "remaining_seconds", pairing.remaining_seconds);
+    cJSON_AddNumberToObject(root, "max_clients", AUTH_INTEGRATION_MAX_CLIENTS);
+    auth_integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    const int count =
+        auth_mgr_list_integration_clients(clients, AUTH_INTEGRATION_MAX_CLIENTS);
+    cJSON* list = cJSON_AddArrayToObject(root, "clients");
+    for (int i = 0; list != nullptr && i < count; ++i) {
+        cJSON* item = cJSON_CreateObject();
+        if (item == nullptr) {
+            break;
+        }
+        cJSON_AddNumberToObject(item, "id", (double)clients[i].id);
+        cJSON_AddStringToObject(item, "name", clients[i].name);
+        cJSON_AddStringToObject(
+            item, "scope", auth_mgr_integration_scope_name(clients[i].scope));
+        if (clients[i].created_at > 0) {
+            cJSON_AddNumberToObject(item, "created_at", (double)clients[i].created_at);
+        } else {
+            cJSON_AddNullToObject(item, "created_at");
+        }
+        if (clients[i].last_used_at > 0) {
+            cJSON_AddNumberToObject(
+                item, "last_used_at", (double)clients[i].last_used_at);
+        } else {
+            cJSON_AddNullToObject(item, "last_used_at");
+        }
+        cJSON_AddItemToArray(list, item);
+    }
 
     char* json_str = cJSON_PrintUnformatted(root);
     httpd_resp_sendstr(req, json_str);
@@ -8525,14 +8632,44 @@ static esp_err_t ha_manage_revoke_post_handler(httpd_req_t* req)
         return ESP_OK;
     }
 
-    const bool revoked = auth_mgr_revoke_integration_token();
-    setup_pairing_cancel();
-
-    if (!revoked) {
-        send_json_error(
-            req, "500 Internal Server Error",
-            "Could not revoke Home Assistant credential");
-        return ESP_OK;
+    // {"id": N} revokes one client; no body revokes every client (the
+    // behaviour before named clients).
+    if (req->content_len > 0) {
+        cJSON* body = perf_read_json_body(req, 64);
+        if (body == nullptr) {
+            return ESP_OK;
+        }
+        const cJSON* id_json = cJSON_GetObjectItemCaseSensitive(body, "id");
+        const bool id_ok = cJSON_IsNumber(id_json) && id_json->valuedouble >= 1 &&
+                           id_json->valuedouble <= 4294967295.0 &&
+                           id_json->valuedouble == (double)(uint32_t)id_json->valuedouble;
+        const uint32_t id = id_ok ? (uint32_t)id_json->valuedouble : 0;
+        cJSON_Delete(body);
+        if (!id_ok) {
+            send_json_error(req, "400 Bad Request", "id must be a client id");
+            return ESP_OK;
+        }
+        switch (auth_mgr_revoke_integration_client(id)) {
+            case AUTH_INTEGRATION_REVOKE_OK:
+                break;
+            case AUTH_INTEGRATION_REVOKE_NOT_FOUND:
+                send_json_error(req, "404 Not Found", "No such integration client");
+                return ESP_OK;
+            default:
+                send_json_error(
+                    req, "500 Internal Server Error",
+                    "Could not revoke integration client");
+                return ESP_OK;
+        }
+    } else {
+        const bool revoked = auth_mgr_revoke_integration_token();
+        setup_pairing_cancel();
+        if (!revoked) {
+            send_json_error(
+                req, "500 Internal Server Error",
+                "Could not revoke Home Assistant credential");
+            return ESP_OK;
+        }
     }
 
     set_json_content_type(req);

@@ -161,19 +161,41 @@ static setup_pairing_claim_result_t consume_code(const char* code)
 
 setup_pairing_claim_result_t setup_pairing_claim(
     const char* code,
-    char* token_out)
+    const char* name,
+    auth_integration_scope_t scope,
+    char* token_out,
+    uint32_t* id_out)
 {
     if (token_out == NULL) {
         return SETUP_PAIRING_CLAIM_STORAGE_ERROR;
     }
     token_out[0] = '\0';
 
+    // Checked before the code is consumed, so the user can free a slot and
+    // retry with the same code.
+    const auth_integration_issue_result_t available =
+        auth_mgr_can_issue_integration_token(name);
+    if (available == AUTH_INTEGRATION_ISSUE_INVALID_NAME) {
+        return SETUP_PAIRING_CLAIM_INVALID_NAME;
+    }
+    if (available == AUTH_INTEGRATION_ISSUE_FULL) {
+        return SETUP_PAIRING_CLAIM_FULL;
+    }
+
     const setup_pairing_claim_result_t authorization = consume_code(code);
     if (authorization != SETUP_PAIRING_CLAIM_OK) {
         return authorization;
     }
 
-    if (!auth_mgr_issue_integration_token(token_out)) {
+    switch (auth_mgr_issue_integration_token(name, scope, token_out, id_out)) {
+    case AUTH_INTEGRATION_ISSUE_OK:
+        break;
+    case AUTH_INTEGRATION_ISSUE_FULL:
+        // Another pairing took the last slot after the check above.
+        return SETUP_PAIRING_CLAIM_FULL;
+    case AUTH_INTEGRATION_ISSUE_INVALID_NAME:
+        return SETUP_PAIRING_CLAIM_INVALID_NAME;
+    default:
         ESP_LOGE(TAG, "Could not persist token for pairing claim");
         return SETUP_PAIRING_CLAIM_STORAGE_ERROR;
     }

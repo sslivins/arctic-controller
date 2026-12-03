@@ -13,6 +13,7 @@
 #include <freertos/semphr.h>
 #include <stddef.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 static const char* TAG = "auth_mgr";
@@ -24,8 +25,49 @@ static const char* NVS_KEY_API_ENABLED = "api_en";
 static const char* NVS_KEY_USERNAME = "username";
 static const char* NVS_KEY_PASS_HASH = "pass_hash";
 static const char* NVS_KEY_API_KEY = "api_key";
+// Single-token format (before named clients). Still written as a mirror of the
+// "Home Assistant" control client, see persist_integration_clients().
 static const char* NVS_KEY_INTEGRATION_HASH = "ha_hash";
+static const char* NVS_KEY_INTEGRATION_CLIENTS = "ha_clients";
 static const char* NVS_KEY_SESSIONS = "sessions";
+
+// A paired integration client. Slots keep their position, so revoking one
+// never moves the others.
+typedef struct {
+    bool active;
+    uint32_t id;
+    uint8_t scope;
+    char name[AUTH_INTEGRATION_NAME_MAX + 1];
+    int64_t created_at;
+    int64_t last_used_at;
+    uint8_t token_hash[32];
+} integration_client_t;
+
+// Blob: header, then `count` records. Only active clients are written.
+static constexpr uint8_t CLIENTS_BLOB_VERSION = 1;
+typedef struct __attribute__((packed)) {
+    uint32_t id;
+    uint8_t scope;
+    char name[AUTH_INTEGRATION_NAME_MAX + 1];
+    int64_t created_at;
+    int64_t last_used_at;
+    uint8_t token_hash[32];
+} stored_client_t;
+typedef struct __attribute__((packed)) {
+    uint8_t version;
+    uint8_t count;
+    uint16_t reserved;
+    uint32_t next_id;
+    stored_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+} stored_clients_t;
+static_assert(sizeof(stored_client_t) == 86, "stored client layout is persisted");
+static_assert(offsetof(stored_clients_t, clients) == 8, "stored clients header is persisted");
+
+// Last-used times are written back at most this often, so a busy client does
+// not wear the flash. Up to this much recency is lost on a reboot.
+static constexpr int64_t LAST_USED_PERSIST_SEC = 60 * 60;
+// Before this the wall clock has not been set (SNTP), so times are unknown.
+static constexpr int64_t MIN_PLAUSIBLE_TIME = 1704067200;  // 2024-01-01
 
 // Session structure. Only the SHA-256 of the token is held, in RAM and in
 // flash, so reading the NVS partition does not yield a usable cookie.
@@ -60,9 +102,12 @@ static struct {
     uint8_t password_hash[32];  // SHA-256
     bool password_set;
     char api_key[AUTH_API_KEY_LEN + 1];
-    uint8_t integration_token_hash[32];
-    bool integration_token_set;
-    uint32_t integration_generation;
+    integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    int64_t clients_persisted_last_used[AUTH_INTEGRATION_MAX_CLIENTS];
+    uint32_t next_client_id;
+    bool clients_table_loaded;
+    bool legacy_hash_loaded;
+    uint8_t legacy_hash[32];
     session_t sessions[AUTH_MAX_SESSIONS];
     uint32_t session_use_seq;
 } state = {};
@@ -112,6 +157,278 @@ static bool constant_time_equal(const uint8_t* lhs, const uint8_t* rhs, size_t l
         difference |= lhs[i] ^ rhs[i];
     }
     return difference == 0;
+}
+
+// ============================================================================
+// Integration client storage
+// ============================================================================
+
+static int64_t integration_now(void)
+{
+    const time_t now = time(NULL);
+    return (int64_t)now >= MIN_PLAUSIBLE_TIME ? (int64_t)now : 0;
+}
+
+static bool name_equal(const char* lhs, const char* rhs)
+{
+    return strcasecmp(lhs, rhs) == 0;
+}
+
+static bool is_default_control_client(const integration_client_t* client)
+{
+    return client->active &&
+           client->scope == AUTH_INTEGRATION_SCOPE_CONTROL &&
+           name_equal(client->name, AUTH_INTEGRATION_DEFAULT_NAME);
+}
+
+static int find_client_by_name(const integration_client_t* clients, const char* name)
+{
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        if (clients[i].active && name_equal(clients[i].name, name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int find_free_client(const integration_client_t* clients)
+{
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        if (!clients[i].active) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static uint32_t take_client_id(uint32_t* next_id)
+{
+    uint32_t id = *next_id;
+    if (id == 0) {
+        id = 1;
+    }
+    *next_id = id + 1 == 0 ? 1 : id + 1;
+    return id;
+}
+
+// Reads the stored table and the single-token hash. Reconciling the two needs
+// the mutex and a writable handle, so it happens later in
+// reconcile_integration_clients().
+static void load_integration_clients(nvs_handle_t nvs)
+{
+    memset(state.clients, 0, sizeof(state.clients));
+    state.next_client_id = 1;
+    state.clients_table_loaded = false;
+
+    stored_clients_t stored;
+    memset(&stored, 0, sizeof(stored));
+    size_t len = sizeof(stored);
+    esp_err_t err = nvs_get_blob(nvs, NVS_KEY_INTEGRATION_CLIENTS, &stored, &len);
+    if (err == ESP_OK) {
+        const size_t header = offsetof(stored_clients_t, clients);
+        bool ok = len >= header && stored.version == CLIENTS_BLOB_VERSION &&
+                  stored.count <= AUTH_INTEGRATION_MAX_CLIENTS &&
+                  len == header + stored.count * sizeof(stored_client_t);
+        for (int i = 0; ok && i < stored.count; ++i) {
+            stored_client_t* record = &stored.clients[i];
+            record->name[AUTH_INTEGRATION_NAME_MAX] = '\0';
+            ok = record->id != 0 && record->scope <= AUTH_INTEGRATION_SCOPE_CONTROL &&
+                 auth_mgr_integration_name_valid(record->name) &&
+                 find_client_by_name(state.clients, record->name) < 0;
+            if (!ok) {
+                break;
+            }
+            integration_client_t* client = &state.clients[i];
+            client->active = true;
+            client->id = record->id;
+            client->scope = record->scope;
+            memcpy(client->name, record->name, sizeof(client->name));
+            client->created_at = record->created_at;
+            client->last_used_at = record->last_used_at;
+            memcpy(client->token_hash, record->token_hash, sizeof(client->token_hash));
+            state.clients_persisted_last_used[i] = record->last_used_at;
+            if (record->id >= state.next_client_id) {
+                state.next_client_id = record->id + 1;
+            }
+        }
+        if (ok && stored.next_id > state.next_client_id) {
+            state.next_client_id = stored.next_id;
+        }
+        if (ok) {
+            state.clients_table_loaded = true;
+        } else {
+            // Fall back to the single-token hash rather than trust a damaged
+            // table. Clients other than Home Assistant have to pair again.
+            ESP_LOGE(TAG, "Ignoring unreadable integration client table (len=%d)",
+                     (int)len);
+            memset(state.clients, 0, sizeof(state.clients));
+        }
+        mbedtls_platform_zeroize(&stored, sizeof(stored));
+    } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "Failed to load integration clients: %s", esp_err_to_name(err));
+    }
+
+    len = sizeof(state.legacy_hash);
+    err = nvs_get_blob(nvs, NVS_KEY_INTEGRATION_HASH, state.legacy_hash, &len);
+    state.legacy_hash_loaded = err == ESP_OK && len == sizeof(state.legacy_hash);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "Failed to load integration token hash: %s",
+                 esp_err_to_name(err));
+    }
+}
+
+// Writes the client table, plus the single-token hash for the "Home Assistant"
+// control client. Firmware from before named clients reads only that key, so
+// after an OTA rollback Home Assistant keeps working; the hash is erased when
+// that client is revoked or re-paired read-only.
+// Caller holds integration_token_mutex.
+static bool persist_integration_clients(const integration_client_t* clients,
+                                        uint32_t next_id)
+{
+    stored_clients_t stored;
+    memset(&stored, 0, sizeof(stored));
+    stored.version = CLIENTS_BLOB_VERSION;
+    stored.next_id = next_id;
+    const integration_client_t* mirror = NULL;
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        if (!clients[i].active) {
+            continue;
+        }
+        stored_client_t* record = &stored.clients[stored.count++];
+        record->id = clients[i].id;
+        record->scope = clients[i].scope;
+        memcpy(record->name, clients[i].name, sizeof(record->name));
+        record->created_at = clients[i].created_at;
+        record->last_used_at = clients[i].last_used_at;
+        memcpy(record->token_hash, clients[i].token_hash, sizeof(record->token_hash));
+        if (mirror == NULL && is_default_control_client(&clients[i])) {
+            mirror = &clients[i];
+        }
+    }
+    const size_t len = offsetof(stored_clients_t, clients) +
+                       stored.count * sizeof(stored_client_t);
+
+    nvs_handle_t nvs = 0;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(nvs, NVS_KEY_INTEGRATION_CLIENTS, &stored, len);
+    }
+    if (err == ESP_OK) {
+        if (mirror != NULL) {
+            err = nvs_set_blob(nvs, NVS_KEY_INTEGRATION_HASH, mirror->token_hash,
+                               sizeof(mirror->token_hash));
+        } else {
+            err = nvs_erase_key(nvs, NVS_KEY_INTEGRATION_HASH);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                err = ESP_OK;
+            }
+        }
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    if (nvs != 0) {
+        nvs_close(nvs);
+    }
+    mbedtls_platform_zeroize(&stored, sizeof(stored));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to persist integration clients: %s",
+                 esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+// Caller holds integration_token_mutex. Publishes a table that has been
+// persisted.
+static void publish_integration_clients(const integration_client_t* clients,
+                                        uint32_t next_id)
+{
+    portENTER_CRITICAL(&integration_token_lock);
+    memcpy(state.clients, clients, sizeof(state.clients));
+    state.next_client_id = next_id;
+    portEXIT_CRITICAL(&integration_token_lock);
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        state.clients_persisted_last_used[i] = clients[i].last_used_at;
+    }
+}
+
+static void snapshot_integration_clients(integration_client_t* out, uint32_t* next_id)
+{
+    portENTER_CRITICAL(&integration_token_lock);
+    memcpy(out, state.clients, sizeof(state.clients));
+    *next_id = state.next_client_id;
+    portEXIT_CRITICAL(&integration_token_lock);
+}
+
+// Brings the table in line with the single-token hash at boot:
+//  - no table yet: the hash is a token from before named clients, so it
+//    becomes the "Home Assistant" control client (no re-pair needed);
+//  - the hash differs from the mirrored client: older firmware (after a
+//    rollback) re-paired Home Assistant, so adopt its token;
+//  - the hash is gone but the client is not: older firmware revoked it.
+static void reconcile_integration_clients(void)
+{
+    integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    memcpy(clients, state.clients, sizeof(clients));
+    uint32_t next_id = state.next_client_id;
+    bool changed = false;
+
+    int mirror = -1;
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        if (is_default_control_client(&clients[i])) {
+            mirror = i;
+            break;
+        }
+    }
+
+    if (state.legacy_hash_loaded) {
+        const bool matches = mirror >= 0 &&
+                             constant_time_equal(clients[mirror].token_hash,
+                                                 state.legacy_hash,
+                                                 sizeof(state.legacy_hash));
+        if (!matches) {
+            int slot = mirror;
+            if (slot < 0) {
+                slot = find_client_by_name(clients, AUTH_INTEGRATION_DEFAULT_NAME);
+            }
+            if (slot < 0) {
+                slot = find_free_client(clients);
+            }
+            if (slot >= 0) {
+                integration_client_t* client = &clients[slot];
+                memset(client, 0, sizeof(*client));
+                client->active = true;
+                client->id = take_client_id(&next_id);
+                client->scope = AUTH_INTEGRATION_SCOPE_CONTROL;
+                strncpy(client->name, AUTH_INTEGRATION_DEFAULT_NAME,
+                        sizeof(client->name) - 1);
+                memcpy(client->token_hash, state.legacy_hash,
+                       sizeof(client->token_hash));
+                changed = true;
+                ESP_LOGI(TAG, "%s integration token as client '%s'",
+                         state.clients_table_loaded ? "Adopted re-paired" : "Migrated",
+                         AUTH_INTEGRATION_DEFAULT_NAME);
+            } else {
+                ESP_LOGE(TAG, "No free integration client slot for the legacy token");
+            }
+        }
+    } else if (state.clients_table_loaded && mirror >= 0) {
+        mbedtls_platform_zeroize(&clients[mirror], sizeof(clients[mirror]));
+        changed = true;
+        ESP_LOGI(TAG, "Integration client '%s' was revoked by older firmware",
+                 AUTH_INTEGRATION_DEFAULT_NAME);
+    }
+    mbedtls_platform_zeroize(state.legacy_hash, sizeof(state.legacy_hash));
+    state.legacy_hash_loaded = false;
+
+    if (changed) {
+        // Use the result even when it cannot be saved: the next boot simply
+        // reconciles again from the same flash contents.
+        (void)persist_integration_clients(clients, next_id);
+        publish_integration_clients(clients, next_id);
+    }
+    mbedtls_platform_zeroize(clients, sizeof(clients));
 }
 
 static bool load_from_nvs(void)
@@ -164,16 +481,7 @@ static bool load_from_nvs(void)
         state.api_key[0] = '\0';
     }
 
-    len = sizeof(state.integration_token_hash);
-    err = nvs_get_blob(nvs, NVS_KEY_INTEGRATION_HASH,
-                       state.integration_token_hash, &len);
-    state.integration_token_set =
-        err == ESP_OK && len == sizeof(state.integration_token_hash);
-    state.integration_generation = state.integration_token_set ? 1 : 0;
-    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
-        ESP_LOGE(TAG, "Failed to load integration token hash: %s",
-                 esp_err_to_name(err));
-    }
+    load_integration_clients(nvs);
     
     nvs_close(nvs);
     return true;
@@ -363,6 +671,7 @@ void auth_mgr_init(void)
     
     memset(&state, 0, sizeof(state));
     bool loaded = load_from_nvs();
+    reconcile_integration_clients();
     
     // Set default credentials only if BOTH username and password are missing
     // This ensures we don't overwrite user-set credentials
@@ -661,71 +970,219 @@ bool auth_mgr_validate_api_key(const char* key)
 }
 
 // ============================================================================
-// Home Assistant Integration Authentication
+// Integration Clients
 // ============================================================================
+
+const char* auth_mgr_integration_scope_name(auth_integration_scope_t scope)
+{
+    return scope == AUTH_INTEGRATION_SCOPE_CONTROL ? "control" : "read";
+}
+
+bool auth_mgr_parse_integration_scope(const char* text,
+                                      auth_integration_scope_t* scope_out)
+{
+    if (text == NULL || scope_out == NULL) {
+        return false;
+    }
+    if (strcmp(text, "control") == 0) {
+        *scope_out = AUTH_INTEGRATION_SCOPE_CONTROL;
+        return true;
+    }
+    if (strcmp(text, "read") == 0) {
+        *scope_out = AUTH_INTEGRATION_SCOPE_READ;
+        return true;
+    }
+    return false;
+}
+
+bool auth_mgr_integration_name_valid(const char* name)
+{
+    if (name == NULL) {
+        return false;
+    }
+    const size_t len = strlen(name);
+    if (len == 0 || len > AUTH_INTEGRATION_NAME_MAX) {
+        return false;
+    }
+    bool visible = false;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || c == 0x7F || c == '"' || c == '\\') {
+            return false;
+        }
+        if (c != ' ') {
+            visible = true;
+        }
+    }
+    return visible;
+}
 
 bool auth_mgr_has_integration_token(void)
 {
+    bool configured = false;
     portENTER_CRITICAL(&integration_token_lock);
-    const bool configured = state.integration_token_set;
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        configured = configured || state.clients[i].active;
+    }
     portEXIT_CRITICAL(&integration_token_lock);
     return configured;
 }
 
-bool auth_mgr_issue_integration_token(char* buffer)
+int auth_mgr_list_integration_clients(auth_integration_client_t* out, int max)
 {
-    if (buffer == NULL || integration_token_mutex == NULL ||
+    if (out == NULL || max <= 0) {
+        return 0;
+    }
+    integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    uint32_t next_id = 0;
+    snapshot_integration_clients(clients, &next_id);
+    int count = 0;
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS && count < max; ++i) {
+        if (!clients[i].active) {
+            continue;
+        }
+        auth_integration_client_t* entry = &out[count++];
+        memset(entry, 0, sizeof(*entry));
+        entry->id = clients[i].id;
+        memcpy(entry->name, clients[i].name, sizeof(entry->name));
+        entry->scope = (auth_integration_scope_t)clients[i].scope;
+        entry->created_at = clients[i].created_at;
+        entry->last_used_at = clients[i].last_used_at;
+    }
+    mbedtls_platform_zeroize(clients, sizeof(clients));
+    return count;
+}
+
+auth_integration_issue_result_t auth_mgr_can_issue_integration_token(
+    const char* name)
+{
+    if (!auth_mgr_integration_name_valid(name)) {
+        return AUTH_INTEGRATION_ISSUE_INVALID_NAME;
+    }
+    bool available = false;
+    portENTER_CRITICAL(&integration_token_lock);
+    available = find_client_by_name(state.clients, name) >= 0 ||
+                find_free_client(state.clients) >= 0;
+    portEXIT_CRITICAL(&integration_token_lock);
+    return available ? AUTH_INTEGRATION_ISSUE_OK : AUTH_INTEGRATION_ISSUE_FULL;
+}
+
+auth_integration_issue_result_t auth_mgr_issue_integration_token(
+    const char* name,
+    auth_integration_scope_t scope,
+    char* buffer,
+    uint32_t* id_out)
+{
+    if (buffer == NULL) {
+        return AUTH_INTEGRATION_ISSUE_ERROR;
+    }
+    buffer[0] = '\0';
+    if (!auth_mgr_integration_name_valid(name)) {
+        return AUTH_INTEGRATION_ISSUE_INVALID_NAME;
+    }
+    if (scope != AUTH_INTEGRATION_SCOPE_READ &&
+        scope != AUTH_INTEGRATION_SCOPE_CONTROL) {
+        return AUTH_INTEGRATION_ISSUE_ERROR;
+    }
+    if (integration_token_mutex == NULL ||
         xSemaphoreTake(integration_token_mutex, portMAX_DELAY) != pdTRUE) {
-        return false;
+        return AUTH_INTEGRATION_ISSUE_ERROR;
+    }
+
+    integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    uint32_t next_id = 0;
+    snapshot_integration_clients(clients, &next_id);
+    int slot = find_client_by_name(clients, name);
+    const bool replacing = slot >= 0;
+    if (slot < 0) {
+        slot = find_free_client(clients);
+    }
+    if (slot < 0) {
+        mbedtls_platform_zeroize(clients, sizeof(clients));
+        xSemaphoreGive(integration_token_mutex);
+        ESP_LOGW(TAG, "Refusing to pair '%s': all %d integration client slots are in use",
+                 name, AUTH_INTEGRATION_MAX_CLIENTS);
+        return AUTH_INTEGRATION_ISSUE_FULL;
     }
 
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1];
-    uint8_t token_hash[sizeof(state.integration_token_hash)];
+    integration_client_t* client = &clients[slot];
+    memset(client, 0, sizeof(*client));
     generate_random_hex(token, AUTH_INTEGRATION_TOKEN_LEN);
-    if (!hash_password(token, token_hash)) {
+    if (!hash_password(token, client->token_hash)) {
         // Persisting a zeroed digest would both hand out a token that cannot
         // be validated and make any token match after a second failure.
         ESP_LOGE(TAG, "Refusing to issue integration token: hashing failed");
-        buffer[0] = '\0';
         mbedtls_platform_zeroize(token, sizeof(token));
-        mbedtls_platform_zeroize(token_hash, sizeof(token_hash));
+        mbedtls_platform_zeroize(clients, sizeof(clients));
         xSemaphoreGive(integration_token_mutex);
-        return false;
+        return AUTH_INTEGRATION_ISSUE_ERROR;
     }
+    client->active = true;
+    client->id = take_client_id(&next_id);
+    client->scope = (uint8_t)scope;
+    strncpy(client->name, name, sizeof(client->name) - 1);
+    client->created_at = integration_now();
+    const uint32_t id = client->id;
 
-    nvs_handle_t nvs = 0;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
-    if (err == ESP_OK) {
-        err = nvs_set_blob(nvs, NVS_KEY_INTEGRATION_HASH,
-                           token_hash, sizeof(token_hash));
-    }
-    if (err == ESP_OK) {
-        err = nvs_commit(nvs);
-    }
-    if (nvs != 0) {
-        nvs_close(nvs);
-    }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to persist integration token hash: %s",
-                 esp_err_to_name(err));
-        buffer[0] = '\0';
+    if (!persist_integration_clients(clients, next_id)) {
         mbedtls_platform_zeroize(token, sizeof(token));
-        mbedtls_platform_zeroize(token_hash, sizeof(token_hash));
+        mbedtls_platform_zeroize(clients, sizeof(clients));
         xSemaphoreGive(integration_token_mutex);
-        return false;
+        return AUTH_INTEGRATION_ISSUE_ERROR;
     }
-
-    portENTER_CRITICAL(&integration_token_lock);
-    memcpy(state.integration_token_hash, token_hash, sizeof(token_hash));
-    state.integration_token_set = true;
-    state.integration_generation++;
-    portEXIT_CRITICAL(&integration_token_lock);
+    publish_integration_clients(clients, next_id);
     memcpy(buffer, token, sizeof(token));
+    if (id_out != NULL) {
+        *id_out = id;
+    }
     mbedtls_platform_zeroize(token, sizeof(token));
-    mbedtls_platform_zeroize(token_hash, sizeof(token_hash));
+    mbedtls_platform_zeroize(clients, sizeof(clients));
     xSemaphoreGive(integration_token_mutex);
-    ESP_LOGI(TAG, "Integration token issued");
-    return true;
+    ESP_LOGI(TAG, "Integration client '%s' %s (%s, id %u)", name,
+             replacing ? "re-paired" : "paired",
+             auth_mgr_integration_scope_name(scope), (unsigned)id);
+    return AUTH_INTEGRATION_ISSUE_OK;
+}
+
+auth_integration_revoke_result_t auth_mgr_revoke_integration_client(uint32_t id)
+{
+    if (id == 0) {
+        return AUTH_INTEGRATION_REVOKE_NOT_FOUND;
+    }
+    if (integration_token_mutex == NULL ||
+        xSemaphoreTake(integration_token_mutex, portMAX_DELAY) != pdTRUE) {
+        return AUTH_INTEGRATION_REVOKE_ERROR;
+    }
+    integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    uint32_t next_id = 0;
+    snapshot_integration_clients(clients, &next_id);
+    int slot = -1;
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        if (clients[i].active && clients[i].id == id) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        mbedtls_platform_zeroize(clients, sizeof(clients));
+        xSemaphoreGive(integration_token_mutex);
+        return AUTH_INTEGRATION_REVOKE_NOT_FOUND;
+    }
+    char name[AUTH_INTEGRATION_NAME_MAX + 1];
+    memcpy(name, clients[slot].name, sizeof(name));
+    mbedtls_platform_zeroize(&clients[slot], sizeof(clients[slot]));
+    const bool saved = persist_integration_clients(clients, next_id);
+    if (saved) {
+        publish_integration_clients(clients, next_id);
+    }
+    mbedtls_platform_zeroize(clients, sizeof(clients));
+    xSemaphoreGive(integration_token_mutex);
+    if (!saved) {
+        return AUTH_INTEGRATION_REVOKE_ERROR;
+    }
+    ESP_LOGI(TAG, "Integration client '%s' revoked (id %u)", name, (unsigned)id);
+    return AUTH_INTEGRATION_REVOKE_OK;
 }
 
 bool auth_mgr_revoke_integration_token(void)
@@ -734,94 +1191,147 @@ bool auth_mgr_revoke_integration_token(void)
         xSemaphoreTake(integration_token_mutex, portMAX_DELAY) != pdTRUE) {
         return false;
     }
-
-    nvs_handle_t nvs = 0;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
-    if (err == ESP_OK) {
-        err = nvs_erase_key(nvs, NVS_KEY_INTEGRATION_HASH);
-        if (err == ESP_ERR_NVS_NOT_FOUND) {
-            err = ESP_OK;
-        }
+    integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    uint32_t next_id = 0;
+    snapshot_integration_clients(clients, &next_id);
+    mbedtls_platform_zeroize(clients, sizeof(clients));
+    // The table is kept (empty) rather than erased so next_id carries on and
+    // a revoked credential id is never handed out again.
+    const bool saved = persist_integration_clients(clients, next_id);
+    if (saved) {
+        publish_integration_clients(clients, next_id);
     }
-    if (err == ESP_OK) {
-        err = nvs_commit(nvs);
-    }
-    if (nvs != 0) {
-        nvs_close(nvs);
-    }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to revoke integration token: %s",
-                 esp_err_to_name(err));
-        xSemaphoreGive(integration_token_mutex);
+    xSemaphoreGive(integration_token_mutex);
+    if (!saved) {
+        ESP_LOGE(TAG, "Failed to revoke integration clients");
         return false;
     }
-
-    portENTER_CRITICAL(&integration_token_lock);
-    mbedtls_platform_zeroize(state.integration_token_hash,
-                             sizeof(state.integration_token_hash));
-    state.integration_token_set = false;
-    state.integration_generation++;
-    portEXIT_CRITICAL(&integration_token_lock);
-    xSemaphoreGive(integration_token_mutex);
-    ESP_LOGI(TAG, "Integration token revoked");
+    ESP_LOGI(TAG, "All integration clients revoked");
     return true;
+}
+
+// Writes last-used times back once they are LAST_USED_PERSIST_SEC newer than
+// flash. Never waits for the mutex: a pairing or control write in progress
+// just defers it to a later validation.
+static void persist_last_used_if_due(void)
+{
+    bool due = false;
+    portENTER_CRITICAL(&integration_token_lock);
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        if (state.clients[i].active &&
+            state.clients[i].last_used_at - state.clients_persisted_last_used[i] >=
+                LAST_USED_PERSIST_SEC) {
+            due = true;
+        }
+    }
+    portEXIT_CRITICAL(&integration_token_lock);
+    if (!due || integration_token_mutex == NULL ||
+        xSemaphoreTake(integration_token_mutex, 0) != pdTRUE) {
+        return;
+    }
+    integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    uint32_t next_id = 0;
+    snapshot_integration_clients(clients, &next_id);
+    if (persist_integration_clients(clients, next_id)) {
+        for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+            state.clients_persisted_last_used[i] = clients[i].last_used_at;
+        }
+    }
+    mbedtls_platform_zeroize(clients, sizeof(clients));
+    xSemaphoreGive(integration_token_mutex);
 }
 
 bool auth_mgr_validate_integration_token(const char* token)
 {
-    return auth_mgr_validate_integration_token_with_generation(token, NULL);
+    return auth_mgr_validate_integration_token_ex(token, NULL, NULL);
 }
 
-bool auth_mgr_validate_integration_token_with_generation(
-    const char* token,
-    uint32_t* generation_out)
+bool auth_mgr_validate_integration_token_ex(const char* token,
+                                            uint32_t* id_out,
+                                            auth_integration_scope_t* scope_out)
 {
     if (token == NULL || strlen(token) != AUTH_INTEGRATION_TOKEN_LEN) {
         return false;
     }
 
-    uint8_t token_hash[sizeof(state.integration_token_hash)];
-    uint8_t expected_hash[sizeof(state.integration_token_hash)];
-    portENTER_CRITICAL(&integration_token_lock);
-    const bool configured = state.integration_token_set;
-    const uint32_t generation = state.integration_generation;
-    memcpy(expected_hash, state.integration_token_hash, sizeof(expected_hash));
-    portEXIT_CRITICAL(&integration_token_lock);
-    if (!configured) {
-        mbedtls_platform_zeroize(expected_hash, sizeof(expected_hash));
+    uint8_t token_hash[32];
+    if (!hash_password(token, token_hash)) {
         return false;
     }
-
-    const bool hashed = hash_password(token, token_hash);
-    const bool valid = hashed &&
-                       constant_time_equal(
-                           token_hash, expected_hash, sizeof(token_hash));
-    mbedtls_platform_zeroize(token_hash, sizeof(token_hash));
-    mbedtls_platform_zeroize(expected_hash, sizeof(expected_hash));
-    if (valid && generation_out != NULL) {
-        *generation_out = generation;
-    }
-    return valid;
-}
-
-uint32_t auth_mgr_get_integration_generation(void)
-{
+    const int64_t now = integration_now();
+    bool valid = false;
+    uint32_t id = 0;
+    uint8_t scope = AUTH_INTEGRATION_SCOPE_READ;
     portENTER_CRITICAL(&integration_token_lock);
-    const uint32_t generation = state.integration_generation;
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        integration_client_t* client = &state.clients[i];
+        // Every slot is compared so the time taken does not reveal which one
+        // matched.
+        const bool match = client->active &&
+                           constant_time_equal(token_hash, client->token_hash,
+                                               sizeof(token_hash));
+        if (match && !valid) {
+            valid = true;
+            id = client->id;
+            scope = client->scope;
+            if (now != 0) {
+                client->last_used_at = now;
+            }
+        }
+    }
     portEXIT_CRITICAL(&integration_token_lock);
-    return generation;
+    mbedtls_platform_zeroize(token_hash, sizeof(token_hash));
+    if (!valid) {
+        return false;
+    }
+    if (id_out != NULL) {
+        *id_out = id;
+    }
+    if (scope_out != NULL) {
+        *scope_out = (auth_integration_scope_t)scope;
+    }
+    persist_last_used_if_due();
+    return true;
 }
 
-bool auth_mgr_begin_control_write(uint32_t generation)
+bool auth_mgr_integration_client_active(uint32_t id)
+{
+    if (id == 0) {
+        return false;
+    }
+    const int64_t now = integration_now();
+    bool active = false;
+    portENTER_CRITICAL(&integration_token_lock);
+    for (int i = 0; i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        integration_client_t* client = &state.clients[i];
+        if (client->active && client->id == id) {
+            active = true;
+            if (now != 0) {
+                client->last_used_at = now;
+            }
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&integration_token_lock);
+    return active;
+}
+
+bool auth_mgr_begin_control_write(uint32_t id)
 {
     if (integration_token_mutex == NULL ||
         xSemaphoreTake(integration_token_mutex, portMAX_DELAY) != pdTRUE) {
         return false;
     }
 
+    bool valid = false;
     portENTER_CRITICAL(&integration_token_lock);
-    const bool valid = state.integration_token_set &&
-                       state.integration_generation == generation;
+    for (int i = 0; id != 0 && i < AUTH_INTEGRATION_MAX_CLIENTS; ++i) {
+        const integration_client_t* client = &state.clients[i];
+        if (client->active && client->id == id) {
+            valid = client->scope == AUTH_INTEGRATION_SCOPE_CONTROL;
+            break;
+        }
+    }
     portEXIT_CRITICAL(&integration_token_lock);
     if (!valid) {
         xSemaphoreGive(integration_token_mutex);

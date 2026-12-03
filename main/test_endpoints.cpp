@@ -12,6 +12,8 @@
 #ifdef CONFIG_TEST_ENDPOINTS
 
 #include "test_endpoints.h"
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -123,19 +125,75 @@ static esp_err_t integration_token_delete_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// Decodes %XX and '+' in place.
+static void url_decode_in_place(char* text)
+{
+    char* out = text;
+    for (const char* in = text; *in != '\0'; ++in) {
+        if (*in == '+') {
+            *out++ = ' ';
+        } else if (in[0] == '%' && isxdigit((unsigned char)in[1]) &&
+                   isxdigit((unsigned char)in[2])) {
+            const char hex[3] = {in[1], in[2], '\0'};
+            *out++ = (char)strtol(hex, nullptr, 16);
+            in += 2;
+        } else {
+            *out++ = *in;
+        }
+    }
+    *out = '\0';
+}
+
+// Issues a token without a pairing window. ?name= and ?scope= choose the
+// client (default: the "Home Assistant" control client, replacing its token).
 static esp_err_t integration_token_post_handler(httpd_req_t* req)
 {
-    char token[AUTH_INTEGRATION_TOKEN_LEN + 1];
-    if (!auth_mgr_issue_integration_token(token)) {
-        send_json_error(
-            req, "500 Internal Server Error",
-            "Could not persist integration token");
+    char query[160] = {};
+    // Encoded, a 32-byte name can take three times as many characters.
+    char name[AUTH_INTEGRATION_NAME_MAX * 3 + 1] = AUTH_INTEGRATION_DEFAULT_NAME;
+    char scope_text[16] = "control";
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char value[sizeof(name)] = {};
+        if (httpd_query_key_value(query, "name", value, sizeof(value)) == ESP_OK) {
+            url_decode_in_place(value);
+            snprintf(name, sizeof(name), "%s", value);
+        }
+        if (httpd_query_key_value(query, "scope", scope_text, sizeof(scope_text)) !=
+            ESP_OK) {
+            snprintf(scope_text, sizeof(scope_text), "control");
+        }
+    }
+    auth_integration_scope_t scope = AUTH_INTEGRATION_SCOPE_CONTROL;
+    if (!auth_mgr_parse_integration_scope(scope_text, &scope)) {
+        send_json_error(req, "400 Bad Request", "scope must be read or control");
         return ESP_OK;
+    }
+
+    char token[AUTH_INTEGRATION_TOKEN_LEN + 1];
+    uint32_t id = 0;
+    switch (auth_mgr_issue_integration_token(name, scope, token, &id)) {
+        case AUTH_INTEGRATION_ISSUE_OK:
+            break;
+        case AUTH_INTEGRATION_ISSUE_INVALID_NAME:
+            send_json_error(req, "400 Bad Request", "Invalid client name");
+            return ESP_OK;
+        case AUTH_INTEGRATION_ISSUE_FULL:
+            send_json_error(
+                req, "409 Conflict", "All integration client slots are in use");
+            return ESP_OK;
+        default:
+            send_json_error(
+                req, "500 Internal Server Error",
+                "Could not persist integration token");
+            return ESP_OK;
     }
 
     set_json_content_type(req);
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "token", token);
+    cJSON_AddNumberToObject(root, "client_id", (double)id);
+    cJSON_AddStringToObject(root, "name", name);
+    cJSON_AddStringToObject(root, "scope", auth_mgr_integration_scope_name(scope));
     char* json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     memset(token, 0, sizeof(token));

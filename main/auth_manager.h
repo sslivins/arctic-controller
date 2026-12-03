@@ -151,27 +151,110 @@ bool auth_mgr_regenerate_api_key(char* buffer);
 bool auth_mgr_validate_api_key(const char* key);
 
 // ============================================================================
-// Home Assistant Integration Authentication
+// Integration Clients (Home Assistant and other local integrations)
+//
+// Up to AUTH_INTEGRATION_MAX_CLIENTS named clients, each with its own token
+// and scope. Pairing a client adds or replaces only the slot with that name
+// (names compare case-insensitively), so pairing a second consumer never
+// rotates the first one's token. Only the SHA-256 of each token is stored.
+//
+// Every issued token gets a fresh credential id. Sessions that authenticated
+// with a token (WebSocket clients, control writes) hold on to that id and stop
+// working as soon as the slot is revoked or re-paired.
 // ============================================================================
 
+#define AUTH_INTEGRATION_MAX_CLIENTS 4
+// Client name, in bytes (UTF-8), excluding the terminator.
+#define AUTH_INTEGRATION_NAME_MAX 32
+// The slot a pre-named-client controller's single token migrates into, and the
+// name a pairing request without a name gets (hass-macon does not send one).
+#define AUTH_INTEGRATION_DEFAULT_NAME "Home Assistant"
+
+typedef enum {
+    // State, capabilities, diagnostics, the WebSocket and OTA status reads.
+    AUTH_INTEGRATION_SCOPE_READ = 0,
+    // Everything read allows, plus the control endpoints and OTA installs.
+    AUTH_INTEGRATION_SCOPE_CONTROL = 1,
+} auth_integration_scope_t;
+
+typedef struct {
+    uint32_t id;
+    char name[AUTH_INTEGRATION_NAME_MAX + 1];
+    auth_integration_scope_t scope;
+    // Unix seconds; 0 when unknown (the clock was not set, or a token that
+    // predates named clients).
+    int64_t created_at;
+    int64_t last_used_at;
+} auth_integration_client_t;
+
+typedef enum {
+    AUTH_INTEGRATION_ISSUE_OK,
+    AUTH_INTEGRATION_ISSUE_INVALID_NAME,
+    // The name is new and every slot is taken.
+    AUTH_INTEGRATION_ISSUE_FULL,
+    // Hashing or NVS failed; nothing changed.
+    AUTH_INTEGRATION_ISSUE_ERROR,
+} auth_integration_issue_result_t;
+
+typedef enum {
+    AUTH_INTEGRATION_REVOKE_OK,
+    AUTH_INTEGRATION_REVOKE_NOT_FOUND,
+    AUTH_INTEGRATION_REVOKE_ERROR,
+} auth_integration_revoke_result_t;
+
+const char* auth_mgr_integration_scope_name(auth_integration_scope_t scope);
+// Parses "read" / "control". Returns false for anything else.
+bool auth_mgr_parse_integration_scope(
+    const char* text, auth_integration_scope_t* scope_out);
+// 1..AUTH_INTEGRATION_NAME_MAX bytes, not blank, no control characters, no
+// '"' or '\\'.
+bool auth_mgr_integration_name_valid(const char* name);
+
 /**
- * @brief Check whether a dedicated integration credential has been paired.
+ * @brief Check whether any integration client is paired.
  */
 bool auth_mgr_has_integration_token(void);
 
 /**
- * @brief Generate and persist a new integration credential.
- *
- * The plaintext token is returned once and only its SHA-256 hash is stored.
- * This function must only be called from a physically authorized pairing flow.
- *
- * @param buffer Buffer to receive the token (AUTH_INTEGRATION_TOKEN_LEN+1).
- * @return true when the hash was committed to NVS.
+ * @brief Copy the paired clients into @p out (oldest slot first).
+ * @return The number of clients written.
  */
-bool auth_mgr_issue_integration_token(char* buffer);
+int auth_mgr_list_integration_clients(auth_integration_client_t* out, int max);
 
 /**
- * @brief Revoke the current integration credential.
+ * @brief Whether pairing @p name would succeed: the name is valid and either
+ *        already has a slot or a slot is free. Lets a pairing claim fail
+ *        before it consumes the one-time code.
+ */
+auth_integration_issue_result_t auth_mgr_can_issue_integration_token(
+    const char* name);
+
+/**
+ * @brief Generate and persist a token for the named client.
+ *
+ * Replaces the token of an existing client with that name (its scope is
+ * replaced too), otherwise takes a free slot. Other clients are untouched.
+ * The plaintext token is returned once; only its SHA-256 hash is stored.
+ * Must only be called from a physically authorized pairing flow.
+ *
+ * @param buffer Receives the token (AUTH_INTEGRATION_TOKEN_LEN+1). Emptied on
+ *        failure.
+ * @param id_out Optional; receives the new credential id.
+ */
+auth_integration_issue_result_t auth_mgr_issue_integration_token(
+    const char* name,
+    auth_integration_scope_t scope,
+    char* buffer,
+    uint32_t* id_out);
+
+/**
+ * @brief Revoke one client by credential id.
+ */
+auth_integration_revoke_result_t auth_mgr_revoke_integration_client(
+    uint32_t id);
+
+/**
+ * @brief Revoke every integration client.
  * @return true when revocation was committed to NVS.
  */
 bool auth_mgr_revoke_integration_token(void);
@@ -185,28 +268,33 @@ bool auth_mgr_revoke_integration_token(void);
 bool auth_mgr_validate_integration_token(const char* token);
 
 /**
- * @brief Validate a token and return the credential generation atomically.
+ * @brief Validate a token and return its credential id and scope atomically.
  *
- * WebSocket sessions retain this generation and are disconnected immediately
- * when pairing rotation or revocation advances it.
+ * Also records the use (last_used_at). Either output may be NULL.
  */
-bool auth_mgr_validate_integration_token_with_generation(
+bool auth_mgr_validate_integration_token_ex(
     const char* token,
-    uint32_t* generation_out);
+    uint32_t* id_out,
+    auth_integration_scope_t* scope_out);
 
 /**
- * @brief Current in-memory integration credential generation.
+ * @brief Whether the credential id is still paired. Records a use when it is.
+ *
+ * Only touches RAM, so it is safe from tasks with PSRAM stacks (the
+ * WebSocket push task); the last-used time reaches flash on a later
+ * validation.
  */
-uint32_t auth_mgr_get_integration_generation(void);
+bool auth_mgr_integration_client_active(uint32_t id);
 
 /**
  * @brief Reserve a control write for an authenticated integration request.
  *
- * The integration-token transaction mutex remains held until
- * auth_mgr_end_control_write(), preventing token rotation or revocation from
- * racing the generation check and the bus write.
+ * Succeeds only while the credential is still paired with control scope. The
+ * integration-token transaction mutex remains held until
+ * auth_mgr_end_control_write(), preventing re-pairing or revocation from
+ * racing the check and the bus write.
  */
-bool auth_mgr_begin_control_write(uint32_t generation);
+bool auth_mgr_begin_control_write(uint32_t id);
 
 /**
  * @brief Release the reservation acquired by auth_mgr_begin_control_write().

@@ -192,7 +192,8 @@ may not have it.
 
 The allowlisted controls use versioned endpoints rather than generic register
 writes. They exist only on the dedicated HTTPS server on port `8443` and
-require the paired integration credential in the `Authorization` header.
+require a paired integration credential with the `control` scope in the
+`Authorization` header (see [Named integration clients](#named-integration-clients)).
 
 - `PUT /api/v1/control/power` — `{ "command_id": "...", "on": true }`
 - `PUT /api/v1/control/mode` — `{ "command_id": "...", "mode": "cooling" }`
@@ -211,10 +212,11 @@ never selectable. Setpoint
 values must be whole degrees and inside the advertised inclusive range.
 Responses use `202 Accepted` and acknowledge command acceptance only.
 
-`401` means the integration token is missing, invalid, or rotated; `409` means
-conflicting command-ID reuse; `422` means a malformed or out-of-range request;
-and `503` means the control is disconnected or unsupported by the active
-runtime. The device rechecks the token generation while reserving the control
+`401` means the integration token is missing, invalid, or rotated; `403` means
+the token is read-only; `409` means conflicting command-ID reuse; `422` means a
+malformed or out-of-range request; and `503` means the control is disconnected
+or unsupported by the active runtime. The device rechecks that the calling
+client still exists with the `control` scope while reserving the control
 write, so rotation or revocation prevents a raced bus write.
 
 Capabilities are dynamic. Demo mode advertises power, mode, and all three
@@ -349,7 +351,7 @@ The Home Assistant config flow supports:
 
 ### Dedicated integration credentials
 
-The Home Assistant API uses a dedicated random 256-bit token:
+The integration API uses dedicated random 256-bit tokens:
 
 - Generated only after a six-digit one-time code from the physical controller
   is claimed during a five-minute pairing window.
@@ -361,14 +363,60 @@ The Home Assistant API uses a dedicated random 256-bit token:
 - Independently revocable and rotatable.
 
 Integration endpoints use a strict authentication helper that always requires
-the dedicated token. Existing web/API authentication toggles cannot bypass it.
+a dedicated token. Existing web/API authentication toggles cannot bypass it.
 The pairing endpoint is the sole exception: it is TLS-only, accepts only the
 controller-displayed one-time code, closes after one successful claim, and
-closes after five invalid attempts. Opening a new window does not revoke the
-current token; a successful claim atomically rotates it.
+closes after five invalid attempts. Opening a new window does not revoke any
+token; a successful claim atomically rotates the token of the client it names.
 If the client disconnects after a successful claim but before receiving the
 one-time token, the user reopens pairing on the controller and claims a new
 code.
+
+### Named integration clients
+
+Since 3.14.0 the controller keeps up to four named integration clients, each
+with its own token, so Home Assistant and another consumer (for example the
+BlackDiamondHub Arctic connector) can be paired without rotating each other's
+credential. Each client has:
+
+- `name` — 1-32 bytes, unique per controller (compared case-insensitively),
+  with no control characters, quotes or backslashes.
+- `scope` — `control` (everything the integration API offers, as before) or
+  `read` (`/api/v1/capabilities`, `/api/v1/state`, `/api/v1/diagnostics` and
+  the `/api/v1/events` WebSocket). A `read` token gets `403` from every
+  `/api/v1/control/*` endpoint and from the integration-server
+  `/api/ota/github` firmware install.
+- `id`, `created_at` and `last_used_at` for management. `last_used_at` is kept
+  in RAM on every accepted request and written to flash at most hourly, so it
+  can trail by up to an hour after a reboot. Times are `null` when the clock
+  was not set.
+
+`POST /api/v1/pair` takes `{"code": "123456", "name": "...", "scope":
+"read"|"control"}`. `name` defaults to "Home Assistant" and `scope` to
+`control`, so current hass-macon requests (`{"code"}` only) keep re-pairing the
+Home Assistant client with full control. A claim replaces only the client with
+the same name; every other client keeps working. When all four slots hold
+other names the claim answers `409` and leaves the code unconsumed, so the
+user can revoke a client and retry within the same window. The response adds
+`client_id`, `name` and `scope` to the token and fingerprint.
+
+The web UI and the admin API (`X-API-Key` or session) list clients through
+`GET /api/ha/status` (`clients`, `max_clients`) and revoke one with
+`POST /api/ha/revoke {"id": N}`; a revoked client's WebSocket closes. Without a
+body `POST /api/ha/revoke` keeps its old meaning: revoke every client and
+cancel any pairing window. The controller's Home Assistant screen lists the
+clients and offers "revoke all".
+
+Storage: clients live in the NVS blob `ha_clients` (an 8-byte header — format
+version 1, count, reserved, next id — followed by one 86-byte record per client
+holding id, scope, name, created and last-used times and the SHA-256 of the
+token). Upgrading from older firmware converts the single legacy `ha_hash`
+token into a "Home Assistant" `control` client, so Home Assistant keeps working
+without re-pairing. The Home Assistant control client is also mirrored to
+`ha_hash`, so an OTA rollback to older firmware still accepts its token; if
+the older firmware then re-pairs or revokes Home Assistant, the next boot of
+newer firmware adopts that change. A corrupt `ha_clients` blob falls back to
+the `ha_hash` token.
 
 ### Transport identity
 
@@ -562,7 +610,8 @@ the runner step rather than passing it through workflow outputs.
 The gate permits Phase 8 only for operation-specific power, selected-mode, and
 setpoint endpoints on the isolated port-8443 service. Those commands must keep
 strict integration authentication, server-side allowlists and ranges,
-credential-generation rechecks immediately before bus writes, idempotent
+credential (client and `control` scope) rechecks immediately before bus
+writes, idempotent
 command IDs, and confirmation through reported state. Advanced parameters and
 generic register access remain excluded.
 

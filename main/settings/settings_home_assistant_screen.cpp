@@ -33,6 +33,7 @@ typedef struct {
     home_assistant_screen_config_t config;
     lv_obj_t* screen;
     lv_obj_t* status_label;
+    lv_obj_t* clients_label;
     lv_obj_t* description_label;
     lv_obj_t* code_title;
     lv_obj_t* code_label;
@@ -77,6 +78,37 @@ static lv_obj_t* create_button(
     return button;
 }
 
+// One line per paired client: "Name - Control". Only re-set when it changes,
+// since this runs every second.
+static void refresh_clients(void)
+{
+    auth_integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
+    const int count =
+        auth_mgr_list_integration_clients(clients, AUTH_INTEGRATION_MAX_CLIENTS);
+    char text[AUTH_INTEGRATION_MAX_CLIENTS * (AUTH_INTEGRATION_NAME_MAX + 32)] = {};
+    size_t used = 0;
+    for (int i = 0; i < count && used < sizeof(text); ++i) {
+        const int written = snprintf(
+            text + used, sizeof(text) - used, "%s%s - %s", i > 0 ? "\n" : "",
+            clients[i].name,
+            clients[i].scope == AUTH_INTEGRATION_SCOPE_CONTROL
+                ? i18n_get(STR_HA_SCOPE_CONTROL)
+                : i18n_get(STR_HA_SCOPE_READ));
+        if (written < 0) {
+            break;
+        }
+        used += (size_t)written;
+    }
+    if (strcmp(lv_label_get_text(state.clients_label), text) != 0) {
+        lv_label_set_text(state.clients_label, text);
+    }
+    if (count > 0) {
+        lv_obj_clear_flag(state.clients_label, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(state.clients_label, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void refresh_ui(void)
 {
     if (!state.visible) {
@@ -85,6 +117,7 @@ static void refresh_ui(void)
 
     const setup_pairing_status_t pairing = setup_pairing_get_status();
     const bool paired = auth_mgr_has_integration_token();
+    refresh_clients();
 
     lv_label_set_text(
         state.status_label,
@@ -298,6 +331,15 @@ void home_assistant_screen_create(
     lv_obj_set_user_data(
         state.status_label, (void*)"home_assistant_status");
     lv_obj_set_style_text_font(state.status_label, FONT_LARGE, LV_PART_MAIN);
+
+    state.clients_label = lv_label_create(card);
+    lv_obj_set_user_data(
+        state.clients_label, (void*)"home_assistant_clients");
+    lv_obj_set_width(state.clients_label, LV_PCT(100));
+    lv_label_set_long_mode(state.clients_label, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(state.clients_label, "");
+    lv_obj_set_style_text_font(state.clients_label, FONT_NORMAL, LV_PART_MAIN);
+    lv_obj_set_style_text_color(state.clients_label, COLOR_TEXT, LV_PART_MAIN);
 
     lv_obj_t* device_name_label = lv_label_create(card);
     lv_obj_set_user_data(
