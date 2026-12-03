@@ -171,11 +171,18 @@ typedef enum {
     STR_HA_PAIRING_CODE,
     STR_HA_FINGERPRINT,
     STR_HA_EXPIRES_IN,
-    STR_HA_REVOKE,
-    STR_HA_REVOKE_ACTION,
-    STR_HA_REVOKE_CONFIRM,
-    STR_HA_REVOKE_DESCRIPTION,
     STR_HA_PAIRING_FAILED,
+    STR_HA_SCOPE_CONTROL,
+    STR_HA_SCOPE_READ,
+    STR_HA_GRANTS,
+    STR_HA_REQUEST_CONTROL,
+    STR_HA_REQUEST_READ,
+    STR_HA_REQUEST_DOWNGRADED,
+    STR_HA_REQUEST_FROM,
+    STR_HA_REPLACES_EXISTING,
+    STR_HA_GRANT_READ_ONLY,
+    STR_HA_NEW_CODE,
+    STR_HA_DENY,
     
     // ========================================================================
     // Security Panel (Home-Assistant-independent device securing)

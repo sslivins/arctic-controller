@@ -12,6 +12,8 @@
 #ifdef CONFIG_TEST_ENDPOINTS
 
 #include "test_endpoints.h"
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -20,6 +22,7 @@
 #include <cJSON.h>
 #include <lvgl.h>
 #include <lwip/sockets.h>
+#include <mbedtls/platform_util.h>
 #include <bsp/m5stack_tab5.h>
 #include "settings/settings_menu.h"
 #include "settings/settings_display_screen.h"
@@ -123,19 +126,75 @@ static esp_err_t integration_token_delete_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// Decodes %XX and '+' in place.
+static void url_decode_in_place(char* text)
+{
+    char* out = text;
+    for (const char* in = text; *in != '\0'; ++in) {
+        if (*in == '+') {
+            *out++ = ' ';
+        } else if (in[0] == '%' && isxdigit((unsigned char)in[1]) &&
+                   isxdigit((unsigned char)in[2])) {
+            const char hex[3] = {in[1], in[2], '\0'};
+            *out++ = (char)strtol(hex, nullptr, 16);
+            in += 2;
+        } else {
+            *out++ = *in;
+        }
+    }
+    *out = '\0';
+}
+
+// Issues a token without a pairing window. ?name= and ?scope= choose the
+// client (default: the "Home Assistant" control client, replacing its token).
 static esp_err_t integration_token_post_handler(httpd_req_t* req)
 {
-    char token[AUTH_INTEGRATION_TOKEN_LEN + 1];
-    if (!auth_mgr_issue_integration_token(token)) {
-        send_json_error(
-            req, "500 Internal Server Error",
-            "Could not persist integration token");
+    char query[160] = {};
+    // Encoded, a 32-byte name can take three times as many characters.
+    char name[AUTH_INTEGRATION_NAME_MAX * 3 + 1] = AUTH_INTEGRATION_DEFAULT_NAME;
+    char scope_text[16] = "control";
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char value[sizeof(name)] = {};
+        if (httpd_query_key_value(query, "name", value, sizeof(value)) == ESP_OK) {
+            url_decode_in_place(value);
+            snprintf(name, sizeof(name), "%s", value);
+        }
+        if (httpd_query_key_value(query, "scope", scope_text, sizeof(scope_text)) !=
+            ESP_OK) {
+            snprintf(scope_text, sizeof(scope_text), "control");
+        }
+    }
+    auth_integration_scope_t scope = AUTH_INTEGRATION_SCOPE_CONTROL;
+    if (!auth_mgr_parse_integration_scope(scope_text, &scope)) {
+        send_json_error(req, "400 Bad Request", "scope must be read or control");
         return ESP_OK;
+    }
+
+    char token[AUTH_INTEGRATION_TOKEN_LEN + 1];
+    uint32_t id = 0;
+    switch (auth_mgr_issue_integration_token(name, scope, token, &id)) {
+        case AUTH_INTEGRATION_ISSUE_OK:
+            break;
+        case AUTH_INTEGRATION_ISSUE_INVALID_NAME:
+            send_json_error(req, "400 Bad Request", "Invalid client name");
+            return ESP_OK;
+        case AUTH_INTEGRATION_ISSUE_FULL:
+            send_json_error(
+                req, "409 Conflict", "All integration client slots are in use");
+            return ESP_OK;
+        default:
+            send_json_error(
+                req, "500 Internal Server Error",
+                "Could not persist integration token");
+            return ESP_OK;
     }
 
     set_json_content_type(req);
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "token", token);
+    cJSON_AddNumberToObject(root, "client_id", (double)id);
+    cJSON_AddStringToObject(root, "name", name);
+    cJSON_AddStringToObject(root, "scope", auth_mgr_integration_scope_name(scope));
     char* json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     memset(token, 0, sizeof(token));
@@ -182,6 +241,80 @@ static esp_err_t integration_pairing_post_handler(httpd_req_t* req)
         httpd_resp_send(req, response, response_len);
     memset(response, 0, sizeof(response));
     return send_result;
+}
+
+// The code the open window holds right now. A client request reissues it and
+// only the screen shows the new one; tests read it here instead.
+static esp_err_t integration_pairing_get_handler(httpd_req_t* req)
+{
+    char code[SETUP_PAIRING_CODE_LEN + 1] = {};
+    const bool active = setup_pairing_copy_code(code, nullptr);
+    static const char* const STATES[] = {"closed", "open", "requested"};
+    const setup_pairing_status_t status = setup_pairing_get_status();
+    char response[96];
+    snprintf(response, sizeof(response),
+             "{\"active\":%s,\"state\":\"%s\",\"code\":%s%s%s}",
+             active ? "true" : "false", STATES[status.state],
+             active ? "\"" : "", active ? code : "null", active ? "\"" : "");
+    mbedtls_platform_zeroize(code, sizeof(code));
+    set_json_content_type(req);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, response);
+    mbedtls_platform_zeroize(response, sizeof(response));
+    return ESP_OK;
+}
+
+// Files a client request as POST /api/v1/pair/request would, opening a window
+// first if none is open (no physical tap). ?name= &scope= (required) and ?ip=
+// (shown as the requester). Returns the reissued code.
+static esp_err_t integration_pairing_request_post_handler(httpd_req_t* req)
+{
+    char query[256] = {};
+    char name[AUTH_INTEGRATION_NAME_MAX * 3 + 1] = {};
+    char scope_text[16] = {};
+    char ip[SETUP_PAIRING_IP_MAX + 1] = "192.0.2.10";
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "name", name, sizeof(name)) == ESP_OK) {
+            url_decode_in_place(name);
+        }
+        httpd_query_key_value(query, "scope", scope_text, sizeof(scope_text));
+        httpd_query_key_value(query, "ip", ip, sizeof(ip));
+    }
+    auth_integration_scope_t scope = AUTH_INTEGRATION_SCOPE_CONTROL;
+    if (!auth_mgr_parse_integration_scope(scope_text, &scope)) {
+        send_json_error(req, "400 Bad Request", "scope must be read or control");
+        return ESP_OK;
+    }
+    if (setup_pairing_get_status().state == SETUP_PAIRING_STATE_CLOSED) {
+        char opened[SETUP_PAIRING_CODE_LEN + 1];
+        setup_pairing_start(opened);
+        mbedtls_platform_zeroize(opened, sizeof(opened));
+    }
+    switch (setup_pairing_request(name, scope, ip)) {
+        case SETUP_PAIRING_REQUEST_OK:
+            break;
+        case SETUP_PAIRING_REQUEST_ALREADY_REQUESTED:
+            send_json_error(req, "409 Conflict", "Already requested");
+            return ESP_OK;
+        case SETUP_PAIRING_REQUEST_FULL:
+            send_json_error(req, "409 Conflict", "All slots are in use");
+            return ESP_OK;
+        case SETUP_PAIRING_REQUEST_INVALID_NAME:
+            send_json_error(req, "400 Bad Request", "Invalid client name");
+            return ESP_OK;
+        default:
+            send_json_error(req, "403 Forbidden", "Pairing window is not open");
+            return ESP_OK;
+    }
+    char code[SETUP_PAIRING_CODE_LEN + 1] = {};
+    setup_pairing_copy_code(code, nullptr);
+    char response[64];
+    snprintf(response, sizeof(response), "{\"code\":\"%s\"}", code);
+    mbedtls_platform_zeroize(code, sizeof(code));
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, response);
+    mbedtls_platform_zeroize(response, sizeof(response));
+    return ESP_OK;
 }
 
 static esp_err_t test_credentials_post_handler(httpd_req_t* req)
@@ -3480,6 +3613,22 @@ void test_endpoints_register(httpd_handle_t server)
         .user_ctx = NULL
     };
     reg_test_uri(server, &integration_pairing_uri);
+
+    httpd_uri_t integration_pairing_get_uri = {
+        .uri = "/api/test/ha-pairing-window",
+        .method = HTTP_GET,
+        .handler = integration_pairing_get_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &integration_pairing_get_uri);
+
+    httpd_uri_t integration_pairing_request_uri = {
+        .uri = "/api/test/ha-pairing-request",
+        .method = HTTP_POST,
+        .handler = integration_pairing_request_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &integration_pairing_request_uri);
 
     httpd_uri_t test_credentials_uri = {
         .uri = "/api/test/credentials",

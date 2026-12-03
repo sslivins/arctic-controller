@@ -5,8 +5,8 @@
 // the one physical controller. It exercises the happy path only. It cannot
 // make NVS fail, so every "return false when the write fails" branch in this
 // file was unreachable; and it issues requests one at a time, so the
-// integration-token mutex and the generation guard -- whose entire purpose is
-// to serialise concurrent writers -- were never contended even once.
+// integration-token mutex and the control-write guard -- whose entire purpose
+// is to serialise concurrent writers -- were never contended even once.
 //
 // The claims under test are the ones the code makes about itself:
 //   * "a silent failure here would leave the running config and the persisted
@@ -30,6 +30,7 @@
 #include "freertos/semphr.h"
 #include "nvs_fake.h"
 #include "psa/crypto.h"
+#include "time_fake.h"
 
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -61,6 +62,15 @@ namespace {
 constexpr const char *NS = "auth";
 constexpr const char *KEY_PASS_HASH = "pass_hash";
 constexpr const char *KEY_INTEGRATION_HASH = "ha_hash";
+constexpr const char *KEY_CLIENTS = "ha_clients";
+constexpr const char *HA = AUTH_INTEGRATION_DEFAULT_NAME;
+constexpr auth_integration_scope_t READ = AUTH_INTEGRATION_SCOPE_READ;
+constexpr auth_integration_scope_t CONTROL = AUTH_INTEGRATION_SCOPE_CONTROL;
+// Stored client table: 8-byte header, then 86-byte records
+// {id u32, scope u8, name[33], created i64, last_used i64, hash[32]}.
+constexpr size_t CLIENTS_HEADER = 8;
+constexpr size_t CLIENT_RECORD = 86;
+constexpr size_t CLIENT_LAST_USED_OFFSET = 4 + 1 + 33 + 8;
 constexpr const char *KEY_SESSIONS = "sessions";
 constexpr const char *USER = "arctic";
 constexpr const char *GOOD_PASS = "correct horse";
@@ -82,6 +92,33 @@ std::string login_or_empty(const char *password) {
         return std::string();
     }
     return std::string(token);
+}
+
+bool issue(char *token, const char *name = HA,
+           auth_integration_scope_t scope = CONTROL, uint32_t *id = nullptr) {
+    return auth_mgr_issue_integration_token(name, scope, token, id) ==
+           AUTH_INTEGRATION_ISSUE_OK;
+}
+
+// The id of the client a token belongs to, or 0 when it does not validate.
+uint32_t id_of(const char *token) {
+    uint32_t id = 0;
+    return auth_mgr_validate_integration_token_ex(token, &id, nullptr) ? id : 0;
+}
+
+std::vector<auth_integration_client_t> clients() {
+    std::vector<auth_integration_client_t> out(AUTH_INTEGRATION_MAX_CLIENTS);
+    out.resize(auth_mgr_list_integration_clients(out.data(), (int)out.size()));
+    return out;
+}
+
+std::vector<uint8_t> sha256(const std::string &text) {
+    std::vector<uint8_t> out(32);
+    size_t len = 0;
+    CHECK(psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)text.data(),
+                           text.size(), out.data(), out.size(),
+                           &len) == PSA_SUCCESS);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,27 +196,25 @@ void a_failed_credential_write_leaves_ram_ahead_of_flash() {
 // which is the worst possible failure mode to debug.
 void a_token_that_could_not_be_persisted_is_not_accepted() {
     boot_with_credentials();
-    const uint32_t generation_before = auth_mgr_get_integration_generation();
 
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1];
     std::memset(token, 'x', sizeof(token));
     nvs_fake::fail_next(nvs_fake::Op::SetBlob, ESP_FAIL);
-    CHECK(!auth_mgr_issue_integration_token(token));
+    CHECK(!issue(token));
 
     CHECK(token[0] == '\0');
     CHECK(!auth_mgr_has_integration_token());
     CHECK(!auth_mgr_validate_integration_token(token));
-    // A bumped generation would invalidate live control writes for a token
-    // that was never issued.
-    CHECK(auth_mgr_get_integration_generation() == generation_before);
+    CHECK(clients().empty());
     CHECK(!nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, nullptr));
+    CHECK(!nvs_fake::peek_blob(NS, KEY_CLIENTS, nullptr));
 }
 
 void a_commit_failure_also_rejects_the_token() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
     nvs_fake::fail_next(nvs_fake::Op::Commit, ESP_FAIL);
-    CHECK(!auth_mgr_issue_integration_token(token));
+    CHECK(!issue(token));
     CHECK(!auth_mgr_has_integration_token());
 }
 
@@ -189,27 +224,32 @@ void a_commit_failure_also_rejects_the_token() {
 void a_revoke_that_could_not_be_persisted_reports_failure() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(token));
+    uint32_t id = 0;
+    CHECK(issue(token, HA, CONTROL, &id));
 
     nvs_fake::fail_next(nvs_fake::Op::Commit, ESP_FAIL);
     CHECK(!auth_mgr_revoke_integration_token());
+    nvs_fake::fail_next(nvs_fake::Op::Commit, ESP_FAIL);
+    CHECK(auth_mgr_revoke_integration_client(id) == AUTH_INTEGRATION_REVOKE_ERROR);
     nvs_fake::clear_failures();
 
-    // Still armed, and still the same generation: nothing changed.
+    // Still armed: nothing changed.
     CHECK(auth_mgr_has_integration_token());
-    CHECK(auth_mgr_validate_integration_token(token));
+    CHECK(id_of(token) == id);
 }
 
 void a_revoke_that_succeeds_invalidates_the_token() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(token));
-    const uint32_t gen = auth_mgr_get_integration_generation();
+    CHECK(issue(token));
+    char reader[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    CHECK(issue(reader, "Hub", READ));
 
     CHECK(auth_mgr_revoke_integration_token());
     CHECK(!auth_mgr_has_integration_token());
     CHECK(!auth_mgr_validate_integration_token(token));
-    CHECK(auth_mgr_get_integration_generation() == gen + 1);
+    CHECK(!auth_mgr_validate_integration_token(reader));
+    CHECK(clients().empty());
     CHECK(!nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, nullptr));
 }
 
@@ -265,7 +305,7 @@ void a_hash_failure_while_issuing_a_token_is_not_accepted() {
     psa_fake::fail_next_hash(1);
     // Issuing anyway would hand out a token that is dead on arrival, and would
     // store a zeroed digest that a later hash failure makes universally valid.
-    CHECK(!auth_mgr_issue_integration_token(token));
+    CHECK(!issue(token));
     psa_fake::reset();
     CHECK(token[0] == '\0');
     CHECK(!auth_mgr_has_integration_token());
@@ -277,7 +317,7 @@ void a_hash_failure_while_issuing_a_token_is_not_accepted() {
 void a_hash_failure_while_validating_rejects_the_token() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(token));
+    CHECK(issue(token));
     CHECK(auth_mgr_validate_integration_token(token));
 
     psa_fake::fail_next_hash(1);
@@ -455,13 +495,23 @@ struct PreviousBoot {
     bool has_sessions;
     size_t sessions_len;
     uint8_t sessions[512];
+    char integration[3][AUTH_INTEGRATION_TOKEN_LEN + 1];
+    uint32_t ids[3];
+    bool has_ha_hash;
+    uint8_t ha_hash[32];
+    bool has_clients;
+    size_t clients_len;
+    uint8_t clients[512];
 };
 
 void copy_token(char *dst, const std::string &token) {
     std::snprintf(dst, AUTH_SESSION_TOKEN_LEN + 1, "%s", token.c_str());
 }
 
-PreviousBoot reboot_after(void (*previous_boot)(PreviousBoot *)) {
+// `between` edits what survived in flash before the next boot -- e.g. what
+// older firmware would leave behind after an OTA rollback.
+PreviousBoot reboot_after(void (*previous_boot)(PreviousBoot *),
+                          void (*between)(PreviousBoot *) = nullptr) {
     auto *shared = static_cast<PreviousBoot *>(
         mmap(nullptr, sizeof(PreviousBoot), PROT_READ | PROT_WRITE,
              MAP_SHARED | MAP_ANONYMOUS, -1, 0));
@@ -487,6 +537,16 @@ PreviousBoot reboot_after(void (*previous_boot)(PreviousBoot *)) {
             shared->sessions_len = b.size();
             std::memcpy(shared->sessions, b.data(), b.size());
         }
+        if (nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, &b) && b.size() == 32) {
+            shared->has_ha_hash = true;
+            std::memcpy(shared->ha_hash, b.data(), 32);
+        }
+        if (nvs_fake::peek_blob(NS, KEY_CLIENTS, &b) &&
+            b.size() <= sizeof(shared->clients)) {
+            shared->has_clients = true;
+            shared->clients_len = b.size();
+            std::memcpy(shared->clients, b.data(), b.size());
+        }
         shared->ok = g_failures == 0;
         std::fflush(stdout);
         _exit(0);
@@ -496,6 +556,9 @@ PreviousBoot reboot_after(void (*previous_boot)(PreviousBoot *)) {
     PreviousBoot snap = *shared;
     munmap(shared, sizeof(PreviousBoot));
     CHECK(snap.ok);
+    if (between != nullptr) {
+        between(&snap);
+    }
 
     nvs_fake::reset();
     psa_fake::reset();
@@ -507,6 +570,15 @@ PreviousBoot reboot_after(void (*previous_boot)(PreviousBoot *)) {
         nvs_fake::seed_blob(NS, KEY_SESSIONS,
                             std::vector<uint8_t>(snap.sessions,
                                                  snap.sessions + snap.sessions_len));
+    }
+    if (snap.has_ha_hash) {
+        nvs_fake::seed_blob(NS, KEY_INTEGRATION_HASH,
+                            std::vector<uint8_t>(snap.ha_hash, snap.ha_hash + 32));
+    }
+    if (snap.has_clients) {
+        nvs_fake::seed_blob(NS, KEY_CLIENTS,
+                            std::vector<uint8_t>(snap.clients,
+                                                 snap.clients + snap.clients_len));
     }
     auth_mgr_init();
     return snap;
@@ -587,23 +659,23 @@ void a_repeating_rng_produces_a_repeating_token() {
     char second[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
 
     random_fake::force_next(7, AUTH_INTEGRATION_TOKEN_LEN);
-    CHECK(auth_mgr_issue_integration_token(first));
+    CHECK(issue(first));
     random_fake::force_next(7, AUTH_INTEGRATION_TOKEN_LEN);
-    CHECK(auth_mgr_issue_integration_token(second));
+    CHECK(issue(second));
     CHECK(std::strcmp(first, second) == 0);
 
     // And the ordinary sequence does not repeat.
     char third[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
     char fourth[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(third));
-    CHECK(auth_mgr_issue_integration_token(fourth));
+    CHECK(issue(third));
+    CHECK(issue(fourth));
     CHECK(std::strcmp(third, fourth) != 0);
 }
 
 void a_token_of_the_wrong_length_is_rejected_before_hashing() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(token));
+    CHECK(issue(token));
 
     const int hashes = psa_fake::hash_calls();
     CHECK(!auth_mgr_validate_integration_token(nullptr));
@@ -622,8 +694,8 @@ constexpr int THREADS = 8;
 constexpr int ROUNDS = 40;
 
 // N threads issuing tokens at once. The invariant is that the module is never
-// observed half-updated: whatever token is armed at the end must validate, and
-// the generation must have advanced exactly once per successful issue.
+// observed half-updated: the one client left must carry the id of the last
+// issue, so every issue took exactly one id under the lock.
 void concurrent_issues_leave_a_consistent_state() {
     boot_with_credentials();
     sem_fake::reset_totals();
@@ -634,7 +706,7 @@ void concurrent_issues_leave_a_consistent_state() {
         threads.emplace_back([&issued]() {
             for (int i = 0; i < ROUNDS; ++i) {
                 char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-                if (auth_mgr_issue_integration_token(token)) {
+                if (issue(token)) {
                     issued.fetch_add(1);
                     // The token this thread was handed must be a real one:
                     // 64 hex chars, never a partially-written buffer.
@@ -650,7 +722,9 @@ void concurrent_issues_leave_a_consistent_state() {
     }
 
     CHECK(issued.load() == THREADS * ROUNDS);
-    CHECK(auth_mgr_get_integration_generation() == (uint32_t)issued.load());
+    const auto listed = clients();
+    CHECK(listed.size() == 1);
+    CHECK(!listed.empty() && listed[0].id == (uint32_t)issued.load());
     CHECK(auth_mgr_has_integration_token());
     // A test that never contended is not a concurrency test.
     CHECK(sem_fake::total_contended().load() > 0);
@@ -659,11 +733,11 @@ void concurrent_issues_leave_a_consistent_state() {
 }
 
 // Readers racing writers. validate() takes the spinlock, not the mutex, so it
-// must never see a hash from one generation with the flag from another.
+// must never see a half-published client table.
 void validation_races_issue_without_tearing() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(token));
+    CHECK(issue(token));
 
     std::atomic<bool> stop{false};
     std::atomic<int> reads{0};
@@ -671,17 +745,16 @@ void validation_races_issue_without_tearing() {
     for (int t = 0; t < 4; ++t) {
         readers.emplace_back([&stop, &reads]() {
             while (!stop.load()) {
-                uint32_t gen = 0;
+                uint32_t id = 0;
                 // A stale token must simply fail; it must never crash, and it
-                // must never come back valid with a generation of zero.
+                // must never come back valid.
                 char stale[AUTH_INTEGRATION_TOKEN_LEN + 1];
                 std::memset(stale, 'a', AUTH_INTEGRATION_TOKEN_LEN);
                 stale[AUTH_INTEGRATION_TOKEN_LEN] = '\0';
-                if (auth_mgr_validate_integration_token_with_generation(stale,
-                                                                       &gen)) {
+                if (auth_mgr_validate_integration_token_ex(stale, &id, nullptr)) {
                     std::abort();
                 }
-                (void)auth_mgr_get_integration_generation();
+                (void)auth_mgr_has_integration_token();
                 reads.fetch_add(1);
             }
         });
@@ -689,7 +762,7 @@ void validation_races_issue_without_tearing() {
 
     for (int i = 0; i < 200; ++i) {
         char fresh[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-        CHECK(auth_mgr_issue_integration_token(fresh));
+        CHECK(issue(fresh, (i % 2) ? HA : "Hub", (i % 2) ? CONTROL : READ));
         CHECK(auth_mgr_validate_integration_token(fresh));
     }
     stop.store(true);
@@ -699,16 +772,17 @@ void validation_races_issue_without_tearing() {
     CHECK(reads.load() > 0);
 }
 
-// The generation guard's whole job: a control write authorised against a token
-// that has since been replaced must be refused.
-void a_stale_generation_cannot_begin_a_control_write() {
+// The control-write guard's whole job: a control write authorised against a
+// token that has since been replaced must be refused.
+void a_replaced_client_cannot_begin_a_control_write() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(token));
-    const uint32_t stale = auth_mgr_get_integration_generation();
+    uint32_t stale = 0;
+    CHECK(issue(token, HA, CONTROL, &stale));
 
-    CHECK(auth_mgr_issue_integration_token(token));
-    CHECK(auth_mgr_get_integration_generation() != stale);
+    uint32_t current = 0;
+    CHECK(issue(token, HA, CONTROL, &current));
+    CHECK(current != stale);
 
     sem_fake::reset_totals();
     CHECK(!auth_mgr_begin_control_write(stale));
@@ -717,7 +791,7 @@ void a_stale_generation_cannot_begin_a_control_write() {
     // need a power cycle to clear, and that no HTTP test could ever see.
     CHECK(sem_fake::total_takes().load() == sem_fake::total_gives().load());
 
-    CHECK(auth_mgr_begin_control_write(auth_mgr_get_integration_generation()));
+    CHECK(auth_mgr_begin_control_write(current));
     auth_mgr_end_control_write();
     CHECK(sem_fake::total_takes().load() == sem_fake::total_gives().load());
 }
@@ -725,12 +799,12 @@ void a_stale_generation_cannot_begin_a_control_write() {
 void a_control_write_is_refused_once_the_token_is_revoked() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(token));
-    const uint32_t gen = auth_mgr_get_integration_generation();
+    uint32_t id = 0;
+    CHECK(issue(token, HA, CONTROL, &id));
 
     CHECK(auth_mgr_revoke_integration_token());
     sem_fake::reset_totals();
-    CHECK(!auth_mgr_begin_control_write(gen));
+    CHECK(!auth_mgr_begin_control_write(id));
     CHECK(sem_fake::total_takes().load() == sem_fake::total_gives().load());
 }
 
@@ -739,9 +813,9 @@ void a_control_write_is_refused_once_the_token_is_revoked() {
 void a_token_change_waits_for_an_in_flight_control_write() {
     boot_with_credentials();
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
-    CHECK(auth_mgr_issue_integration_token(token));
+    CHECK(issue(token));
 
-    CHECK(auth_mgr_begin_control_write(auth_mgr_get_integration_generation()));
+    CHECK(auth_mgr_begin_control_write(id_of(token)));
 
     std::atomic<bool> revoked{false};
     std::thread revoker([&revoked]() {
@@ -799,6 +873,376 @@ void a_login_storm_leaves_the_session_table_usable() {
     CHECK(!fresh.empty());
     CHECK(auth_mgr_validate_session(fresh.c_str()));
     CHECK(login_or_empty(OTHER_PASS).empty());
+}
+
+// ---------------------------------------------------------------------------
+// Named, scoped integration clients.
+// ---------------------------------------------------------------------------
+
+// The reason for named clients: pairing a second consumer must not rotate the
+// first one's token.
+void pairing_a_second_client_keeps_the_first() {
+    boot_with_credentials();
+    char ha[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    char hub[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    uint32_t ha_id = 0;
+    uint32_t hub_id = 0;
+    CHECK(issue(ha, HA, CONTROL, &ha_id));
+    CHECK(issue(hub, "BlackDiamondHub", READ, &hub_id));
+    CHECK(ha_id != 0 && hub_id != 0 && ha_id != hub_id);
+
+    uint32_t id = 0;
+    auth_integration_scope_t scope = READ;
+    CHECK(auth_mgr_validate_integration_token_ex(ha, &id, &scope));
+    CHECK(id == ha_id && scope == CONTROL);
+    CHECK(auth_mgr_validate_integration_token_ex(hub, &id, &scope));
+    CHECK(id == hub_id && scope == READ);
+
+    const auto listed = clients();
+    CHECK(listed.size() == 2);
+    CHECK(listed.size() == 2 && std::strcmp(listed[0].name, HA) == 0 &&
+          listed[0].scope == CONTROL && listed[0].id == ha_id);
+    CHECK(listed.size() == 2 &&
+          std::strcmp(listed[1].name, "BlackDiamondHub") == 0 &&
+          listed[1].scope == READ && listed[1].id == hub_id);
+}
+
+// Re-pairing a name (case-insensitively) rotates only that client, and may
+// change its scope.
+void re_pairing_a_name_replaces_only_that_client() {
+    boot_with_credentials();
+    char ha[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    char hub[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    char hub2[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    uint32_t hub_id = 0;
+    uint32_t hub2_id = 0;
+    CHECK(issue(ha));
+    CHECK(issue(hub, "Hub", READ, &hub_id));
+    CHECK(issue(hub2, "HUB", CONTROL, &hub2_id));
+
+    CHECK(!auth_mgr_validate_integration_token(hub));
+    CHECK(!auth_mgr_integration_client_active(hub_id));
+    CHECK(auth_mgr_integration_client_active(hub2_id));
+    CHECK(id_of(hub2) == hub2_id && hub2_id > hub_id);
+    CHECK(auth_mgr_validate_integration_token(ha));
+    const auto listed = clients();
+    CHECK(listed.size() == 2);
+    CHECK(listed.size() == 2 && std::strcmp(listed[1].name, "HUB") == 0 &&
+          listed[1].scope == CONTROL);
+}
+
+// Full means full: a fifth name is refused without disturbing anyone, while
+// the existing names can still re-pair.
+void a_fifth_name_is_refused_when_every_slot_is_taken() {
+    boot_with_credentials();
+    const char *names[] = {HA, "Hub", "Logger", "Spare"};
+    char tokens[4][AUTH_INTEGRATION_TOKEN_LEN + 1] = {};
+    for (int i = 0; i < 4; ++i) {
+        CHECK(issue(tokens[i], names[i], i == 0 ? CONTROL : READ));
+    }
+    CHECK(auth_mgr_can_issue_integration_token("Fifth") ==
+          AUTH_INTEGRATION_ISSUE_FULL);
+    CHECK(auth_mgr_can_issue_integration_token("logger") ==
+          AUTH_INTEGRATION_ISSUE_OK);
+
+    char fifth[AUTH_INTEGRATION_TOKEN_LEN + 1];
+    std::memset(fifth, 'x', sizeof(fifth));
+    const int commits = nvs_fake::call_count(nvs_fake::Op::Commit);
+    CHECK(auth_mgr_issue_integration_token("Fifth", READ, fifth, nullptr) ==
+          AUTH_INTEGRATION_ISSUE_FULL);
+    CHECK(fifth[0] == '\0');
+    CHECK(nvs_fake::call_count(nvs_fake::Op::Commit) == commits);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(auth_mgr_validate_integration_token(tokens[i]));
+    }
+
+    CHECK(issue(tokens[2], "Logger", READ));
+    CHECK(clients().size() == 4);
+    CHECK(auth_mgr_validate_integration_token(tokens[2]));
+}
+
+void client_names_and_scopes_are_validated() {
+    boot_with_credentials();
+    const std::string longest(AUTH_INTEGRATION_NAME_MAX, 'n');
+    const std::string too_long(AUTH_INTEGRATION_NAME_MAX + 1, 'n');
+    CHECK(auth_mgr_integration_name_valid(longest.c_str()));
+    CHECK(auth_mgr_integration_name_valid("Hub (garage) - 2"));
+    CHECK(!auth_mgr_integration_name_valid(nullptr));
+    CHECK(!auth_mgr_integration_name_valid(""));
+    CHECK(!auth_mgr_integration_name_valid(too_long.c_str()));
+    CHECK(!auth_mgr_integration_name_valid("a\"b"));
+    CHECK(!auth_mgr_integration_name_valid("a\\b"));
+    CHECK(!auth_mgr_integration_name_valid("a\nb"));
+    CHECK(!auth_mgr_integration_name_valid("a\x7f"));
+
+    char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    CHECK(auth_mgr_issue_integration_token("", READ, token, nullptr) ==
+          AUTH_INTEGRATION_ISSUE_INVALID_NAME);
+    CHECK(auth_mgr_issue_integration_token(too_long.c_str(), READ, token,
+                                           nullptr) ==
+          AUTH_INTEGRATION_ISSUE_INVALID_NAME);
+    CHECK(auth_mgr_can_issue_integration_token("a\"b") ==
+          AUTH_INTEGRATION_ISSUE_INVALID_NAME);
+    CHECK(clients().empty());
+
+    auth_integration_scope_t scope = CONTROL;
+    CHECK(auth_mgr_parse_integration_scope("read", &scope) && scope == READ);
+    CHECK(auth_mgr_parse_integration_scope("control", &scope) && scope == CONTROL);
+    CHECK(!auth_mgr_parse_integration_scope("admin", &scope));
+    CHECK(!auth_mgr_parse_integration_scope("READ", &scope));
+    CHECK(!auth_mgr_parse_integration_scope(nullptr, &scope));
+    CHECK(std::strcmp(auth_mgr_integration_scope_name(READ), "read") == 0);
+    CHECK(std::strcmp(auth_mgr_integration_scope_name(CONTROL), "control") == 0);
+}
+
+// Scope enforcement at the last line: even a validated read token's id can
+// never reserve a control write, and the refusal gives the lock back.
+void a_read_client_cannot_begin_a_control_write() {
+    boot_with_credentials();
+    char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    uint32_t id = 0;
+    CHECK(issue(token, "Hub", READ, &id));
+    CHECK(id_of(token) == id);
+
+    sem_fake::reset_totals();
+    CHECK(!auth_mgr_begin_control_write(id));
+    CHECK(!auth_mgr_begin_control_write(0));
+    CHECK(sem_fake::total_takes().load() == sem_fake::total_gives().load());
+}
+
+void revoking_one_client_leaves_the_others() {
+    boot_with_credentials();
+    char ha[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    char hub[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    uint32_t ha_id = 0;
+    uint32_t hub_id = 0;
+    CHECK(issue(ha, HA, CONTROL, &ha_id));
+    CHECK(issue(hub, "Hub", READ, &hub_id));
+
+    CHECK(auth_mgr_revoke_integration_client(hub_id) == AUTH_INTEGRATION_REVOKE_OK);
+    CHECK(!auth_mgr_validate_integration_token(hub));
+    CHECK(!auth_mgr_integration_client_active(hub_id));
+    CHECK(auth_mgr_integration_client_active(ha_id));
+    CHECK(id_of(ha) == ha_id);
+    CHECK(clients().size() == 1);
+
+    CHECK(auth_mgr_revoke_integration_client(hub_id) ==
+          AUTH_INTEGRATION_REVOKE_NOT_FOUND);
+    CHECK(auth_mgr_revoke_integration_client(0) ==
+          AUTH_INTEGRATION_REVOKE_NOT_FOUND);
+    CHECK(auth_mgr_revoke_integration_client(9999) ==
+          AUTH_INTEGRATION_REVOKE_NOT_FOUND);
+
+    // A freed slot is reused, but its id never is.
+    char again[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    uint32_t again_id = 0;
+    CHECK(issue(again, "Hub", READ, &again_id));
+    CHECK(again_id > hub_id);
+}
+
+// Older firmware reads only ha_hash, so it must always hold the Home Assistant
+// control client's digest -- and nothing else.
+void the_home_assistant_control_client_is_mirrored_for_rollback() {
+    boot_with_credentials();
+    char ha[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    char hub[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    std::vector<uint8_t> mirror;
+
+    CHECK(issue(hub, "Hub", CONTROL));
+    CHECK(!nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, nullptr));
+
+    uint32_t ha_id = 0;
+    CHECK(issue(ha, HA, CONTROL, &ha_id));
+    CHECK(nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, &mirror));
+    CHECK(mirror == sha256(ha));
+    // Flash holds digests only.
+    std::vector<uint8_t> table;
+    CHECK(nvs_fake::peek_blob(NS, KEY_CLIENTS, &table));
+    CHECK(table.size() == CLIENTS_HEADER + 2 * CLIENT_RECORD);
+    const std::string raw(table.begin(), table.end());
+    CHECK(raw.find(std::string(ha, 16)) == std::string::npos);
+    CHECK(raw.find(std::string(hub, 16)) == std::string::npos);
+
+    CHECK(auth_mgr_revoke_integration_client(ha_id) == AUTH_INTEGRATION_REVOKE_OK);
+    CHECK(!nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, nullptr));
+
+    // A read-only "Home Assistant" is not what older firmware would grant.
+    CHECK(issue(ha, "home assistant", READ));
+    CHECK(!nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, nullptr));
+}
+
+// A controller paired before named clients upgrades without a re-pair: its
+// token becomes the "Home Assistant" control client.
+void a_token_from_before_named_clients_migrates() {
+    nvs_fake::reset();
+    psa_fake::reset();
+    random_fake::reset();
+    const std::string legacy(AUTH_INTEGRATION_TOKEN_LEN, 'c');
+    nvs_fake::seed_blob(NS, KEY_INTEGRATION_HASH, sha256(legacy));
+    auth_mgr_init();
+
+    uint32_t id = 0;
+    auth_integration_scope_t scope = READ;
+    CHECK(auth_mgr_validate_integration_token_ex(legacy.c_str(), &id, &scope));
+    CHECK(scope == CONTROL && id != 0);
+    const auto listed = clients();
+    CHECK(listed.size() == 1);
+    CHECK(listed.size() == 1 && std::strcmp(listed[0].name, HA) == 0 &&
+          listed[0].created_at == 0);
+
+    std::vector<uint8_t> table;
+    CHECK(nvs_fake::peek_blob(NS, KEY_CLIENTS, &table));
+    CHECK(table.size() == CLIENTS_HEADER + CLIENT_RECORD);
+    CHECK(table.size() > 1 && table[0] == 1 && table[1] == 1);
+    std::vector<uint8_t> mirror;
+    CHECK(nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, &mirror));
+    CHECK(mirror == sha256(legacy));
+
+    // Pairing another client afterwards leaves the migrated one alone.
+    char hub[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    CHECK(issue(hub, "Hub", READ));
+    CHECK(id_of(legacy.c_str()) == id);
+}
+
+void clients_survive_a_reboot() {
+    PreviousBoot before = reboot_after([](PreviousBoot *out) {
+        boot_with_credentials();
+        CHECK(issue(out->integration[0], HA, CONTROL, &out->ids[0]));
+        CHECK(issue(out->integration[1], "Hub", READ, &out->ids[1]));
+        char gone[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+        CHECK(issue(gone, "Gone", READ, &out->ids[2]));
+        CHECK(auth_mgr_revoke_integration_client(out->ids[2]) ==
+              AUTH_INTEGRATION_REVOKE_OK);
+    });
+
+    uint32_t id = 0;
+    auth_integration_scope_t scope = READ;
+    CHECK(auth_mgr_validate_integration_token_ex(before.integration[0], &id, &scope));
+    CHECK(id == before.ids[0] && scope == CONTROL);
+    CHECK(auth_mgr_validate_integration_token_ex(before.integration[1], &id, &scope));
+    CHECK(id == before.ids[1] && scope == READ);
+    const auto listed = clients();
+    CHECK(listed.size() == 2);
+    CHECK(listed.size() == 2 && std::strcmp(listed[1].name, "Hub") == 0 &&
+          listed[1].created_at == time_fake::DEFAULT_NOW);
+
+    // Ids keep counting past the revoked one rather than reusing it.
+    char next[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    uint32_t next_id = 0;
+    CHECK(issue(next, "Other", READ, &next_id));
+    CHECK(next_id > before.ids[2]);
+}
+
+// OTA rollback to firmware without named clients, which then re-pairs Home
+// Assistant: it rewrites only ha_hash. The next boot adopts that token and
+// keeps every other client.
+void a_re_pair_by_older_firmware_is_adopted() {
+    PreviousBoot before = reboot_after(
+        [](PreviousBoot *out) {
+            boot_with_credentials();
+            CHECK(issue(out->integration[0], HA, CONTROL, &out->ids[0]));
+            CHECK(issue(out->integration[1], "Hub", READ, &out->ids[1]));
+        },
+        [](PreviousBoot *snap) {
+            const auto digest = sha256(std::string(AUTH_INTEGRATION_TOKEN_LEN, 'b'));
+            std::memcpy(snap->ha_hash, digest.data(), 32);
+        });
+
+    const std::string repaired(AUTH_INTEGRATION_TOKEN_LEN, 'b');
+    CHECK(!auth_mgr_validate_integration_token(before.integration[0]));
+    uint32_t id = 0;
+    auth_integration_scope_t scope = READ;
+    CHECK(auth_mgr_validate_integration_token_ex(repaired.c_str(), &id, &scope));
+    CHECK(scope == CONTROL && id > before.ids[1]);
+    CHECK(id_of(before.integration[1]) == before.ids[1]);
+    CHECK(clients().size() == 2);
+    std::vector<uint8_t> table;
+    CHECK(nvs_fake::peek_blob(NS, KEY_CLIENTS, &table));
+    CHECK(table.size() == CLIENTS_HEADER + 2 * CLIENT_RECORD);
+}
+
+// ...or revokes it, which erases ha_hash: the client goes too.
+void a_revoke_by_older_firmware_is_adopted() {
+    PreviousBoot before = reboot_after(
+        [](PreviousBoot *out) {
+            boot_with_credentials();
+            CHECK(issue(out->integration[0], HA, CONTROL, &out->ids[0]));
+            CHECK(issue(out->integration[1], "Hub", READ, &out->ids[1]));
+        },
+        [](PreviousBoot *snap) { snap->has_ha_hash = false; });
+
+    CHECK(!auth_mgr_validate_integration_token(before.integration[0]));
+    CHECK(!auth_mgr_integration_client_active(before.ids[0]));
+    CHECK(id_of(before.integration[1]) == before.ids[1]);
+    CHECK(clients().size() == 1);
+}
+
+// A damaged table is not trusted; Home Assistant still gets in through the
+// mirrored single-token hash.
+void an_unreadable_client_table_falls_back_to_the_legacy_token() {
+    nvs_fake::reset();
+    psa_fake::reset();
+    const std::string legacy(AUTH_INTEGRATION_TOKEN_LEN, 'd');
+    nvs_fake::seed_blob(NS, KEY_INTEGRATION_HASH, sha256(legacy));
+    nvs_fake::seed_blob(NS, KEY_CLIENTS, std::vector<uint8_t>(7, 0xFF));
+    auth_mgr_init();
+
+    uint32_t id = 0;
+    auth_integration_scope_t scope = READ;
+    CHECK(auth_mgr_validate_integration_token_ex(legacy.c_str(), &id, &scope));
+    CHECK(scope == CONTROL);
+    CHECK(clients().size() == 1);
+    std::vector<uint8_t> table;
+    CHECK(nvs_fake::peek_blob(NS, KEY_CLIENTS, &table));
+    CHECK(table.size() == CLIENTS_HEADER + CLIENT_RECORD);
+}
+
+int64_t stored_last_used(int record) {
+    std::vector<uint8_t> table;
+    int64_t value = -1;
+    const size_t at = CLIENTS_HEADER + record * CLIENT_RECORD + CLIENT_LAST_USED_OFFSET;
+    if (nvs_fake::peek_blob(NS, KEY_CLIENTS, &table) && table.size() >= at + 8) {
+        std::memcpy(&value, table.data() + at, 8);
+    }
+    return value;
+}
+
+// Last use is tracked in RAM on every request but written to flash at most
+// hourly; times are unknown (0) while the clock is unset.
+void last_used_is_tracked_and_persisted_at_most_hourly() {
+    boot_with_credentials();
+    const time_t t0 = time_fake::DEFAULT_NOW;
+    char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    CHECK(issue(token));
+    auto listed = clients();
+    CHECK(listed.size() == 1 && listed[0].created_at == t0 &&
+          listed[0].last_used_at == 0);
+
+    time_fake::set(t0 + 10);
+    CHECK(auth_mgr_validate_integration_token(token));
+    CHECK(clients()[0].last_used_at == t0 + 10);
+    CHECK(stored_last_used(0) == t0 + 10);
+
+    time_fake::set(t0 + 20);
+    CHECK(auth_mgr_validate_integration_token(token));
+    CHECK(clients()[0].last_used_at == t0 + 20);
+    CHECK(stored_last_used(0) == t0 + 10);
+
+    time_fake::set(t0 + 10 + 3600);
+    CHECK(auth_mgr_integration_client_active(clients()[0].id));
+    CHECK(clients()[0].last_used_at == t0 + 10 + 3600);
+    CHECK(auth_mgr_validate_integration_token(token));
+    CHECK(stored_last_used(0) == t0 + 10 + 3600);
+
+    // Clock not set: nothing is stamped.
+    time_fake::set(1000);
+    char hub[AUTH_INTEGRATION_TOKEN_LEN + 1] = {0};
+    CHECK(issue(hub, "Hub", READ));
+    CHECK(auth_mgr_validate_integration_token(hub));
+    listed = clients();
+    CHECK(listed.size() == 2 && listed[1].created_at == 0 &&
+          listed[1].last_used_at == 0);
+    time_fake::reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -955,14 +1399,40 @@ int main() {
          concurrent_issues_leave_a_consistent_state);
     TEST("validation races issue without tearing",
          validation_races_issue_without_tearing);
-    TEST("a stale generation cannot begin a control write",
-         a_stale_generation_cannot_begin_a_control_write);
+    TEST("a replaced client cannot begin a control write",
+         a_replaced_client_cannot_begin_a_control_write);
     TEST("a control write is refused once the token is revoked",
          a_control_write_is_refused_once_the_token_is_revoked);
     TEST("a token change waits for an in flight control write",
          a_token_change_waits_for_an_in_flight_control_write);
     TEST("a login storm leaves the session table usable",
          a_login_storm_leaves_the_session_table_usable);
+
+    TEST("pairing a second client keeps the first",
+         pairing_a_second_client_keeps_the_first);
+    TEST("re-pairing a name replaces only that client",
+         re_pairing_a_name_replaces_only_that_client);
+    TEST("a fifth name is refused when every slot is taken",
+         a_fifth_name_is_refused_when_every_slot_is_taken);
+    TEST("client names and scopes are validated",
+         client_names_and_scopes_are_validated);
+    TEST("a read client cannot begin a control write",
+         a_read_client_cannot_begin_a_control_write);
+    TEST("revoking one client leaves the others",
+         revoking_one_client_leaves_the_others);
+    TEST("the home assistant control client is mirrored for rollback",
+         the_home_assistant_control_client_is_mirrored_for_rollback);
+    TEST("a token from before named clients migrates",
+         a_token_from_before_named_clients_migrates);
+    TEST("clients survive a reboot", clients_survive_a_reboot);
+    TEST("a re-pair by older firmware is adopted",
+         a_re_pair_by_older_firmware_is_adopted);
+    TEST("a revoke by older firmware is adopted",
+         a_revoke_by_older_firmware_is_adopted);
+    TEST("an unreadable client table falls back to the legacy token",
+         an_unreadable_client_table_falls_back_to_the_legacy_token);
+    TEST("last used is tracked and persisted at most hourly",
+         last_used_is_tracked_and_persisted_at_most_hourly);
 
     TEST("authentication cannot be turned off", authentication_cannot_be_turned_off);
     TEST("factory credentials are flagged for change",

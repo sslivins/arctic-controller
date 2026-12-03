@@ -35,7 +35,7 @@ struct Client {
     bool initial_pending = false;
     int fd = -1;
     uint32_t connection_id = 0;
-    uint32_t auth_generation = 0;
+    uint32_t credential_id = 0;
     uint64_t last_revision = 0;
     int64_t last_pong_us = 0;
     int64_t last_ping_us = 0;
@@ -230,13 +230,13 @@ void pushTask(void* argument)
 
         if (count > 0) {
             const int64_t now_us = esp_timer_get_time();
-            const uint32_t auth_generation =
-                auth_mgr_get_integration_generation();
             bool eligible[MAX_CLIENTS] = {};
 
             for (size_t i = 0; i < count; ++i) {
                 Client& client = clients[i];
-                if (client.auth_generation != auth_generation) {
+                // Revoking or re-pairing this client ends its session; other
+                // clients' changes do not.
+                if (!auth_mgr_integration_client_active(client.credential_id)) {
                     closeClient(
                         client.fd,
                         client.connection_id,
@@ -382,7 +382,7 @@ size_t activeClientCount()
     return count;
 }
 
-bool registerClient(int fd, uint32_t auth_generation)
+bool registerClient(int fd, uint32_t credential_id)
 {
     const int64_t now_us = esp_timer_get_time();
     if (xSemaphoreTake(s_clients_mutex, pdMS_TO_TICKS(250)) != pdTRUE) {
@@ -394,7 +394,7 @@ bool registerClient(int fd, uint32_t auth_generation)
             client.initial_pending = true;
             client.fd = fd;
             client.connection_id = s_next_connection_id++;
-            client.auth_generation = auth_generation;
+            client.credential_id = credential_id;
             client.last_pong_us = now_us;
             client.last_ping_us = now_us;
             client.last_snapshot_us = 0;
@@ -503,11 +503,10 @@ void ha_websocket_stop(void)
 esp_err_t ha_websocket_pre_handshake(httpd_req_t* req)
 {
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {};
-    uint32_t generation = 0;
+    uint32_t credential_id = 0;
     const bool valid =
         extractBearerToken(req, token) &&
-        auth_mgr_validate_integration_token_with_generation(
-            token, &generation);
+        auth_mgr_validate_integration_token_ex(token, &credential_id, nullptr);
     memset(token, 0, sizeof(token));
     if (!valid) {
         httpd_resp_set_status(req, "401 Unauthorized");
@@ -540,11 +539,10 @@ esp_err_t ha_websocket_post_handshake(httpd_req_t* req)
 {
     const int fd = httpd_req_to_sockfd(req);
     char token[AUTH_INTEGRATION_TOKEN_LEN + 1] = {};
-    uint32_t generation = 0;
+    uint32_t credential_id = 0;
     const bool valid =
         extractBearerToken(req, token) &&
-        auth_mgr_validate_integration_token_with_generation(
-            token, &generation);
+        auth_mgr_validate_integration_token_ex(token, &credential_id, nullptr);
     memset(token, 0, sizeof(token));
     if (!valid) {
         return ESP_FAIL;
@@ -563,7 +561,7 @@ esp_err_t ha_websocket_post_handshake(httpd_req_t* req)
         ESP_LOGE(TAG, "Unable to set send timeout fd=%d", fd);
         return ESP_FAIL;
     }
-    return registerClient(fd, generation) ? ESP_OK : ESP_FAIL;
+    return registerClient(fd, credential_id) ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t ha_websocket_handler(httpd_req_t* req)

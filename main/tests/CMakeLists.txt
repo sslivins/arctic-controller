@@ -36,6 +36,7 @@ set(MAIN_HOST_SRCS
   ${MAIN_DIR}/i18n/i18n.cpp
   ${MAIN_DIR}/history_storage.cpp
   ${MAIN_DIR}/auth_manager.cpp
+  ${MAIN_DIR}/setup_pairing.cpp
   ${MAIN_DIR}/log_buffer.cpp
   ${MAIN_DIR}/event_log.cpp
   ${MAIN_DIR}/log_persist.cpp
@@ -117,9 +118,13 @@ add_test(NAME history_storage COMMAND test_history_storage)
 # auth_manager spawns threads: its whole point is contending the integration-
 # token mutex, which a single-threaded test cannot do.
 find_package(Threads REQUIRED)
-add_executable(test_auth_manager test_auth_manager.cpp)
+add_executable(test_auth_manager test_auth_manager.cpp host_stubs/time_fake.cpp)
 target_link_libraries(test_auth_manager PRIVATE arctic_main_host Threads::Threads)
 add_test(NAME auth_manager COMMAND test_auth_manager)
+
+add_executable(test_setup_pairing test_setup_pairing.cpp host_stubs/time_fake.cpp)
+target_link_libraries(test_setup_pairing PRIVATE arctic_main_host)
+add_test(NAME setup_pairing COMMAND test_setup_pairing)
 
 add_executable(test_log_buffer test_log_buffer.cpp)
 target_link_libraries(test_log_buffer PRIVATE arctic_main_host)

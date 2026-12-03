@@ -396,6 +396,11 @@
     .en-detail h3 { margin: 18px 0 8px; font-size: 16px; }
     .en-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 8px; flex: none; }
     .en-table-wrap { overflow-x: auto; }
+    .ha-clients-wrap { overflow-x: auto; }
+    .ha-clients { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .ha-clients th { text-align: left; color: var(--cp-text-muted); font-weight: 600; font-size: 13px; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
+    .ha-clients td { padding: 8px; border-bottom: 1px solid var(--cp-border); }
+    .ha-clients td:last-child { text-align: right; }
     .en-table { width: 100%; border-collapse: collapse; font-size: 14px; }
     .en-table th { text-align: left; color: var(--cp-text-muted); font-weight: 600; font-size: 13px; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
     .en-table td { padding: 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
@@ -1022,7 +1027,7 @@
         ["performance", "Heat output & COP", "#f97316", slIcon('<path d="M3 12h4l3-8 4 16 3-8h4"/>')]]],
       ["Connection", [
         ["wifi", "WiFi", "#3b82f6", slIcon('<path d="M2 9a15 15 0 0 1 20 0M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r=".8" fill="currentColor"/>')],
-        ["home_assistant", "Home Assistant", "#06b6d4", slIcon('<path d="M3 11l9-7 9 7v9H3z"/><path d="M9 20v-6h6v6"/>')]]],
+        ["home_assistant", "Integrations", "#06b6d4", slIcon('<path d="M3 11l9-7 9 7v9H3z"/><path d="M9 20v-6h6v6"/>')]]],
       ["Controller", [
         ["preferences", "Preferences", "#14b8a6", slIcon('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>')],
         ["time", "Time & Location", "#22c55e", slIcon('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>')],
@@ -2492,29 +2497,58 @@
       const code = ha.code || "";
       const remaining = Math.max(0, ha.remaining_seconds || 0);
       const clock = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
+      const grant = ha.pairing_request || null;
+      const scopeLabel = scope => scope === "read" ? "Read-only" : "Control";
       let body;
-      if (active && code) {
-        body = `<div class="notice">Pairing is active. Enter this code in Home Assistant to finish.</div>
+      if (ha.pairing_state === "requested" && grant) {
+        // The client's request reissued the code; only the controller's
+        // screen shows it, so approving needs someone at the unit.
+        const downgraded = grant.scope !== grant.requested_scope;
+        const replaced = grant.replaces_existing
+          ? ((ha.clients || []).find(c => String(c.name).toLowerCase() === String(grant.name).toLowerCase()) || { name: grant.name, scope: "control" })
+          : null;
+        body = `<div class="ha-request" data-ha-request>
+          <div class="notice"><strong>${esc(grant.name)}</strong> is asking for ${grant.requested_scope === "read" ? "read-only" : "control"} access${grant.requester_ip ? ` from ${esc(grant.requester_ip)}` : ""}.
+          ${downgraded ? ` It will get read-only access.` : ""}
+          ${replaced ? `<br>Replaces ${esc(replaced.name)} (${scopeLabel(replaced.scope)}).` : ""}</div>
+          <p class="metric-sub">To approve, read the code shown on the controller's screen into the client. Deny closes the pairing window.</p>
+          <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
+          <div class="btn-row" style="margin-top:14px"><button class="btn danger" data-action="ha-deny">Deny</button></div></div>`;
+      } else if (active && code) {
+        body = `<div class="notice">Pairing is active. Enter this code in ${esc(grant ? grant.name : "Home Assistant")} to finish.${grant ? ` This code grants <strong>${esc(grant.name)}</strong>: ${scopeLabel(grant.scope)}.` : ""}</div>
           <div style="font-size:44px;letter-spacing:12px;text-align:center;color:var(--cp-accent);font-weight:700;margin:14px 0">${esc(code)}</div>
           <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
           <div class="btn-row" style="margin-top:14px"><button class="btn" data-action="copy-ha-code">Copy code</button><button class="btn danger" data-action="ha-cancel">Cancel pairing</button></div>`;
       } else if (active) {
-        body = `<div class="notice">A pairing window is already open. Enter the code shown where it was started (this page or the controller's screen) into Home Assistant, or cancel to start a new one.</div>
+        body = `<div class="notice">A pairing window is already open. Enter the code shown where it was started (this page or the controller's screen) into the client, or cancel to start a new one.</div>
           <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
           <div class="btn-row" style="margin-top:14px"><button class="btn danger" data-action="ha-cancel">Cancel pairing</button></div>`;
       } else {
         const pairIntro = paired
-          ? "This controller is paired with Home Assistant. Re-pair to connect a different Home Assistant or refresh the credential — the current connection keeps working until you finish."
-          : "Start pairing to connect this controller to Home Assistant. A six-digit code will be shown here; enter it in Home Assistant to finish.";
+          ? "Pair again to add an integration client, such as Home Assistant, or to refresh one's credential. Clients that are already paired keep working."
+          : "Start pairing to connect an integration client, such as Home Assistant. A six-digit code will be shown here; enter it in the client to finish.";
         body = `<p class="metric-sub">${pairIntro}</p>
           <div class="btn-row"><button class="btn ${paired ? "" : "primary"}" data-action="ha-pair">${paired ? "Re-pair" : "Start pairing"}</button></div>`;
       }
       return `<div class="grid"><section class="card">
-        <div class="card-head"><h2>Home Assistant</h2><span class="badge ${paired ? "good" : ""}">${paired ? "Paired" : "Not paired"}</span></div>
+        <div class="card-head"><h2>Integrations</h2><span class="badge ${paired ? "good" : ""}">${paired ? "Paired" : "Not paired"}</span></div>
         <div class="kv"><span>Device name</span><strong>${esc(ha.device_name || "--")}</strong></div>
         ${body}
-        ${paired ? `<div class="btn-row" style="margin-top:18px"><button class="btn danger" data-action="ha-revoke">Revoke pairing</button></div>` : ""}
+        ${haClientsTable(ha.clients || [])}
+        ${paired ? `<div class="btn-row" style="margin-top:18px"><button class="btn danger" data-action="ha-revoke">Revoke all</button></div>` : ""}
       </section></div>`;
+    }
+    function haClientTime(epoch) {
+      if (!epoch) return "--";
+      const d = new Date(epoch * 1000);
+      return isNaN(d) ? "--" : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    }
+    function haClientsTable(clients) {
+      if (!clients.length) return "";
+      const rows = clients.map(c => `<tr data-ha-client="${esc(c.id)}"><td>${esc(c.name)}</td><td>${c.scope === "read" ? "Read-only" : "Control"}</td><td>${haClientTime(c.created_at)}</td><td>${haClientTime(c.last_used_at)}</td>
+          <td><button class="btn danger" data-action="ha-revoke-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">Revoke</button></td></tr>`).join("");
+      return `<h3 style="margin-top:18px">Paired clients</h3>
+        <div class="ha-clients-wrap"><table class="ha-clients"><thead><tr><th>Name</th><th>Access</th><th>Paired</th><th>Last used</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
     const perfSlots = [["supply", "Heat Pump Supply"], ["return", "Heat Pump Return"]];
     const perfFluids = [["water", "Water"], ["propylene_glycol", "Propylene glycol"], ["ethylene_glycol", "Ethylene glycol"]];
@@ -3732,7 +3766,7 @@
     function stopLogPolling() { if (state.logTimer) clearInterval(state.logTimer); state.logTimer = null; }
     async function loadHaStatus() {
       const data = await api("/api/ha/status");
-      if (data.pairing_active) {
+      if (data.pairing_active && data.pairing_state !== "requested") {
         const code = (state.ha && state.ha.code) || sessionStorage.getItem("ha_pair_code") || "";
         state.ha = { ...data, code };
       } else {
@@ -3745,9 +3779,9 @@
       state.haTimer = setInterval(async () => {
         if (state.route !== "settings" || state.settingsPage !== "home_assistant") { stopHaPolling(); return; }
         try {
-          const before = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.device_name, state.ha.code]);
+          const before = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.pairing_state, state.ha.pairing_request, state.ha.device_name, state.ha.code, state.ha.clients]);
           await loadHaStatus();
-          const after = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.device_name, state.ha.code]);
+          const after = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.pairing_state, state.ha.pairing_request, state.ha.device_name, state.ha.code, state.ha.clients]);
           if (before !== after) { render(); return; }
           // Only the countdown changed: update it in place so an active code
           // stays selectable and the DOM isn't rebuilt every second.
@@ -4919,10 +4953,19 @@
         sessionStorage.removeItem("ha_pair_code");
         stopHaPolling(); state.ha = { ...state.ha, code: "", pairing_active: false, remaining_seconds: 0 }; render();
       }
-      if (action === "ha-revoke" && await askConfirm({ title: "Revoke Home Assistant pairing?", message: "Home Assistant will lose access until you pair again.", confirmLabel: "Revoke", danger: true })) {
+      if (action === "ha-deny") {
+        await mutate("/api/ha/pair/deny", { method: "POST" }, "Pairing request denied");
+        sessionStorage.removeItem("ha_pair_code");
+        await loadHaStatus().catch(() => {}); render();
+      }
+      if (action === "ha-revoke" && await askConfirm({ title: "Revoke all integrations?", message: "Every paired client, including Home Assistant, will lose access until it is paired again.", confirmLabel: "Revoke", danger: true })) {
         await mutate("/api/ha/revoke", { method: "POST" }, "Pairing revoked");
         sessionStorage.removeItem("ha_pair_code");
-        stopHaPolling(); state.ha = { ...state.ha, paired: false, code: "", pairing_active: false, remaining_seconds: 0 }; render();
+        stopHaPolling(); state.ha = { ...state.ha, paired: false, clients: [], code: "", pairing_active: false, remaining_seconds: 0 }; render();
+      }
+      if (action === "ha-revoke-client" && await askConfirm({ title: `Revoke ${el.dataset.clientName || "client"}?`, message: "This client will lose access until it is paired again. Other clients keep working.", confirmLabel: "Revoke", danger: true })) {
+        await mutate("/api/ha/revoke", jsonOptions("POST", { id: Number(el.dataset.clientId) }), "Client revoked");
+        await loadHaStatus().catch(() => {}); render();
       }
       if (action === "refresh-logs") await loadLogs(true);
       if (action === "download-report") await downloadReport();

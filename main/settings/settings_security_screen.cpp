@@ -147,7 +147,7 @@ static void code_btn_cb(lv_event_t* event)
         setup_pairing_cancel();
         state.code_shown = false;
         mbedtls_platform_zeroize(state.setup_code, sizeof(state.setup_code));
-    } else if (!setup_pairing_start(state.setup_code)) {
+    } else if (!setup_pairing_start_admin(state.setup_code)) {
         lv_label_set_text(
             state.description_label, i18n_get(STR_SECURITY_FAILED));
         return;

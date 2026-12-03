@@ -45,17 +45,25 @@ def test_integration_credential_changes_use_transaction_mutex() -> None:
     )
 
     assert "integration_token_mutex" in source
+    persist = source[
+        source.index("static bool persist_integration_clients"):
+    ]
+    assert "nvs_commit" in persist[:persist.index("\n}\n")]
     issue = source[
-        source.index("bool auth_mgr_issue_integration_token"):
+        source.index("auth_integration_issue_result_t auth_mgr_issue_integration_token"):
+        source.index("auth_integration_revoke_result_t auth_mgr_revoke_integration_client")
+    ]
+    revoke_one = source[
+        source.index("auth_integration_revoke_result_t auth_mgr_revoke_integration_client"):
         source.index("bool auth_mgr_revoke_integration_token")
     ]
-    revoke = source[
+    revoke_all = source[
         source.index("bool auth_mgr_revoke_integration_token"):
         source.index("bool auth_mgr_validate_integration_token")
     ]
-    for operation in (issue, revoke):
+    for operation in (issue, revoke_one, revoke_all):
         assert "xSemaphoreTake(integration_token_mutex" in operation
-        assert "nvs_commit" in operation
+        assert "persist_integration_clients(" in operation
         assert "xSemaphoreGive(integration_token_mutex)" in operation
 
 
@@ -200,7 +208,7 @@ def test_device_test_build_explicitly_overrides_production_config() -> None:
     assert "Verify test instrumentation was compiled" in workflow
 
 
-def test_home_assistant_controls_are_allowlisted_and_generation_guarded() -> None:
+def test_home_assistant_controls_are_allowlisted_and_scope_guarded() -> None:
     api = (ROOT / "main" / "api_server.cpp").read_text(encoding="utf-8")
     auth = (ROOT / "main" / "auth_manager.cpp").read_text(encoding="utf-8")
     capabilities = (
@@ -214,7 +222,8 @@ def test_home_assistant_controls_are_allowlisted_and_generation_guarded() -> Non
     assert api.count("auth_mgr_begin_control_write") >= 3
     assert "auth_mgr_end_control_write" in api
     assert "auth_mgr_begin_control_write" in auth
-    assert "state.integration_generation == generation" in auth
+    assert "valid = client->scope == AUTH_INTEGRATION_SCOPE_CONTROL;" in auth
+    assert api.count("require_integration_control(req, &credential_id)") >= 4
     assert "return state.connected && arctic::isDemoMode();" in api
     assert "macon_master::is_active()" in api
     assert "supported_modes" in capabilities

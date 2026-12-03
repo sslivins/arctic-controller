@@ -192,7 +192,7 @@ Home Assistant is unaffected either way: it always uses the dedicated, pinned TL
 Install the [`hass-macon`](https://github.com/sslivins/hass-macon) custom integration,
 which uses the [`pymacon`](https://github.com/sslivins/pymacon) client library. Then:
 
-1. On the controller, open **Settings → Home Assistant** and tap **Start Pairing**.
+1. On the controller, open **Settings → Integrations** and tap **Start Pairing**.
 2. Add the integration in Home Assistant and enter the one-time code shown on the
    device. Controllers are discovered automatically over mDNS.
 
@@ -200,7 +200,7 @@ Home Assistant gets its own credentials, separate from your web login and API ke
 connects on a dedicated HTTPS/WebSocket port (8443). State is pushed the moment it
 changes, with periodic REST reconciliation as a fallback. Controls are limited to an
 allowlist (working mode and setpoints); Home Assistant never gets register-level or
-technician access. Re-pairing or revoking from the device cuts off the old credentials.
+technician access. Re-pairing a client cuts off its old credentials; the web dashboard (Settings → Integrations) revokes clients.
 
 The design and threat model are in
 [docs/home-assistant-integration.md](docs/home-assistant-integration.md).
