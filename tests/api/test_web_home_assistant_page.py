@@ -31,7 +31,8 @@ def test_web_ui_has_home_assistant_settings_page() -> None:
 
 def test_web_ui_exposes_pairing_actions() -> None:
     html = _index_html()
-    for action in ("ha-pair", "ha-cancel", "ha-revoke", "ha-deny", "ha-new-code", "ha-downgrade"):
+    for action in ("ha-pair", "ha-cancel", "ha-revoke", "ha-deny", "ha-new-code", "ha-downgrade",
+                   "ha-revoke-client", "copy-ha-code"):
         assert f'data-action="{action}"' in html, action
     assert '/api/ha/pair' in html
     assert '/api/ha/pair/new-code' in html

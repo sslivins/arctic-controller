@@ -401,6 +401,19 @@
     .ha-clients th { text-align: left; color: var(--cp-text-muted); font-weight: 600; font-size: 13px; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
     .ha-clients td { padding: 8px; border-bottom: 1px solid var(--cp-border); }
     .ha-clients td:last-child { text-align: right; }
+    .ha-code-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 14px 0; position: relative; }
+    .ha-code { font: inherit; font-size: 44px; letter-spacing: 12px; color: var(--cp-accent); font-weight: 700; background: none; border: 2px dashed transparent; border-radius: 10px; padding: 2px 4px 2px 16px; cursor: pointer; user-select: all; }
+    .ha-code:hover, .ha-code:focus-visible { border-color: color-mix(in srgb, var(--cp-accent) 60%, transparent); outline: none; }
+    .ha-copy { cursor: pointer; color: var(--cp-link); }
+    .ha-copied { position: absolute; top: -26px; right: 0; background: var(--cp-success, #2ea043); color: #fff; font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 6px; opacity: 0; transition: opacity .15s; pointer-events: none; }
+    .ha-copied.show { opacity: 1; }
+    .ha-expiry { text-align: center; }
+    .link-btn { background: none; border: 0; padding: 0; font: inherit; color: var(--cp-link); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+    .link-btn.danger { color: var(--cp-danger); }
+    .ha-replaces { color: color-mix(in srgb, var(--cp-warning) 65%, var(--cp-text)); }
+    .ha-remove { width: 36px; min-width: 36px; height: 36px; border-radius: 10px; color: var(--cp-danger); cursor: pointer; margin-left: auto; }
+    .ha-remove .icon-svg { width: 20px; height: 20px; }
+    .ha-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 18px; }
     .en-table { width: 100%; border-collapse: collapse; font-size: 14px; }
     .en-table th { text-align: left; color: var(--cp-text-muted); font-weight: 600; font-size: 13px; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
     .en-table td { padding: 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
@@ -2499,10 +2512,16 @@
       const clock = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
       const grant = ha.pairing_request || null;
       const scopeLabel = scope => scope === "read" ? "Read-only" : "Control";
+      // Click the code (or the icon) to copy it.
+      const codeRow = `<div class="ha-code-row"><button type="button" class="ha-code" data-action="copy-ha-code" data-ha-code title="Click to copy" aria-label="Pairing code ${esc(code.split("").join(" "))}, click to copy">${esc(code)}</button>
+          <button type="button" class="icon-btn ha-copy" data-action="copy-ha-code" data-ha-copy aria-label="Copy code" title="Copy code"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18q-.825 0-1.412-.587T7 16V4q0-.825.588-1.412T9 2h9q.825 0 1.413.588T20 4v12q0 .825-.587 1.413T18 18zm0-2h9V4H9zm-4 6q-.825 0-1.412-.587T3 20V6h2v14h11v2z"/></svg></button>
+          <span class="ha-copied" data-ha-copied role="status" aria-live="polite"></span></div>`;
+      const requesting = ha.pairing_state === "requested" && grant;
       let body;
-      if (ha.pairing_state === "requested" && grant) {
-        // Same panel as the controller's screen: the request, the reissued
-        // code and the same three choices. Both act on the same window.
+      if (requesting) {
+        // Same panel, same order as the controller's screen: who is asking,
+        // from where, what it replaces, the hint, the code. Both act on the
+        // same window.
         const downgraded = grant.scope !== grant.requested_scope;
         const replaced = grant.replaces_existing
           ? ((ha.clients || []).find(c => String(c.name).toLowerCase() === String(grant.name).toLowerCase()) || { name: grant.name, scope: "control" })
@@ -2513,37 +2532,41 @@
         body = `<div class="ha-request" data-ha-request>
           <div class="notice"><span data-ha-request-grant>${asking}</span>
           ${grant.requester_ip ? `<br><span data-ha-request-from>From ${esc(grant.requester_ip)}</span>` : ""}
-          ${replaced ? `<br><span data-ha-request-replaces>Replaces ${esc(replaced.name)} (${scopeLabel(replaced.scope)})</span>` : ""}</div>
+          ${replaced ? `<br><span class="ha-replaces" data-ha-request-replaces>Replaces ${esc(replaced.name)} (${scopeLabel(replaced.scope)})</span>` : ""}</div>
           <p class="metric-sub" data-ha-request-hint>Enter this code in ${esc(grant.name)}. Pairing closes after one successful claim.</p>
-          <div data-ha-code style="font-size:44px;letter-spacing:12px;text-align:center;color:var(--cp-accent);font-weight:700;margin:14px 0">${code ? esc(code) : "------"}</div>
-          <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
+          ${code ? codeRow : `<div class="ha-code-row" style="font-size:44px;letter-spacing:12px;color:var(--cp-accent);font-weight:700">------</div>`}
+          <div class="metric-sub ha-expiry">Expires in <span id="ha-clock">${clock}</span> · <button type="button" class="link-btn" data-action="ha-new-code" title="Issue a new code; the current one stops working">↻ New code</button></div>
           <div class="btn-row" style="margin-top:14px">
-            ${code ? `<button class="btn" data-action="copy-ha-code">Copy code</button>` : ""}
-            <button class="btn" data-action="ha-new-code">New Code</button>
             ${grant.scope === "control" ? `<button class="btn" data-action="ha-downgrade">Grant Read-only Instead</button>` : ""}
             <button class="btn danger" data-action="ha-deny">Deny</button></div></div>`;
       } else if (active && code) {
         body = `<div class="notice">Pairing is active. Enter this code in ${esc(grant ? grant.name : "Home Assistant")} to finish.${grant ? ` This code grants <strong>${esc(grant.name)}</strong>: ${scopeLabel(grant.scope)}.` : ""}</div>
-          <div style="font-size:44px;letter-spacing:12px;text-align:center;color:var(--cp-accent);font-weight:700;margin:14px 0">${esc(code)}</div>
-          <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
-          <div class="btn-row" style="margin-top:14px"><button class="btn" data-action="copy-ha-code">Copy code</button><button class="btn danger" data-action="ha-cancel">Cancel pairing</button></div>`;
+          ${codeRow}
+          <div class="metric-sub ha-expiry">Expires in <span id="ha-clock">${clock}</span></div>
+          <div class="btn-row" style="margin-top:14px"><button class="btn danger" data-action="ha-cancel">Cancel pairing</button></div>`;
       } else if (active) {
         body = `<div class="notice">A pairing window is already open. Enter the code shown where it was started (this page or the controller's screen) into the client, or cancel to start a new one.</div>
-          <div class="metric-sub" style="text-align:center">Expires in <span id="ha-clock">${clock}</span></div>
+          <div class="metric-sub ha-expiry">Expires in <span id="ha-clock">${clock}</span></div>
           <div class="btn-row" style="margin-top:14px"><button class="btn danger" data-action="ha-cancel">Cancel pairing</button></div>`;
+      } else if (state.haExpired) {
+        // The window this page watched timed out. A new window gets a new
+        // code; a client that had asked has to ask again.
+        body = `<div class="notice" data-ha-expired><strong>Code expired</strong><br>The pairing window closed before the code was used.</div>
+          <div class="ha-actions"><button class="btn primary" data-action="ha-pair">Get a new code</button>
+          ${paired ? `<button type="button" class="link-btn danger" data-action="ha-revoke">Remove all…</button>` : ""}</div>`;
       } else {
         const pairIntro = paired
-          ? "Pair again to add an integration client, such as Home Assistant, or to refresh one's credential. Clients that are already paired keep working."
+          ? "Pair a new integration client, such as Home Assistant, or pair one again to refresh its credential. Clients that are already paired keep working."
           : "Start pairing to connect an integration client, such as Home Assistant. A six-digit code will be shown here; enter it in the client to finish.";
         body = `<p class="metric-sub">${pairIntro}</p>
-          <div class="btn-row"><button class="btn ${paired ? "" : "primary"}" data-action="ha-pair">${paired ? "Re-pair" : "Start pairing"}</button></div>`;
+          <div class="ha-actions"><button class="btn ${paired ? "" : "primary"}" data-action="ha-pair">${paired ? "Pair a new integration" : "Start pairing"}</button>
+          ${paired ? `<button type="button" class="link-btn danger" data-action="ha-revoke">Remove all…</button>` : ""}</div>`;
       }
       return `<div class="grid"><section class="card">
         <div class="card-head"><h2>Integrations</h2><span class="badge ${paired ? "good" : ""}">${paired ? "Paired" : "Not paired"}</span></div>
         <div class="kv"><span>Device name</span><strong>${esc(ha.device_name || "--")}</strong></div>
         ${body}
-        ${haClientsTable(ha.clients || [])}
-        ${paired ? `<div class="btn-row" style="margin-top:18px"><button class="btn danger" data-action="ha-revoke">Revoke all</button></div>` : ""}
+        ${requesting ? "" : haClientsTable(ha.clients || [])}
       </section></div>`;
     }
     function haClientTime(epoch) {
@@ -2551,10 +2574,19 @@
       const d = new Date(epoch * 1000);
       return isNaN(d) ? "--" : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
     }
+    // Same steps as the controller's list: "12 s ago", "3 min ago", "2 h ago", "4 d ago".
+    function haRelativeTime(epoch) {
+      if (!epoch) return "Never";
+      const age = Math.max(0, Math.floor(Date.now() / 1000) - epoch);
+      if (age < 60) return `${age} s ago`;
+      if (age < 3600) return `${Math.floor(age / 60)} min ago`;
+      if (age < 86400) return `${Math.floor(age / 3600)} h ago`;
+      return `${Math.floor(age / 86400)} d ago`;
+    }
     function haClientsTable(clients) {
       if (!clients.length) return "";
-      const rows = clients.map(c => `<tr data-ha-client="${esc(c.id)}"><td>${esc(c.name)}</td><td>${c.scope === "read" ? "Read-only" : "Control"}</td><td>${haClientTime(c.created_at)}</td><td>${haClientTime(c.last_used_at)}</td>
-          <td><button class="btn danger" data-action="ha-revoke-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}">Revoke</button></td></tr>`).join("");
+      const rows = clients.map(c => `<tr data-ha-client="${esc(c.id)}"><td><strong>${esc(c.name)}</strong></td><td>${c.scope === "read" ? "Read-only" : "Control"}</td><td>${haClientTime(c.created_at)}</td><td data-ha-last-used="${Number(c.last_used_at) || 0}" title="${esc(haClientTime(c.last_used_at))}">${haRelativeTime(c.last_used_at)}</td>
+          <td><button type="button" class="icon-btn ha-remove" data-action="ha-revoke-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" aria-label="Remove ${esc(c.name)}" title="Remove"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21q-.825 0-1.412-.587T5 19V6H4V4h5V3h6v1h5v2h-1v13q0 .825-.587 1.413T17 21zM17 6H7v13h10zM9 17h2V8H9zm4 0h2V8h-2z"/></svg></button></td></tr>`).join("");
       return `<h3 style="margin-top:18px">Paired clients</h3>
         <div class="ha-clients-wrap"><table class="ha-clients"><thead><tr><th>Name</th><th>Access</th><th>Paired</th><th>Last used</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
@@ -3788,6 +3820,10 @@
           } catch (_) {}
         }
       }
+      // "Code expired" only for a window this page saw open.
+      if (data.pairing_state === "open" || data.pairing_state === "requested") state.haExpired = false;
+      else if (prev.pairing_active && data.pairing_expired) state.haExpired = true;
+      else if (!data.pairing_expired) state.haExpired = false;
       state.ha = { ...data, code, code_generation: codeGeneration };
     }
     function startHaPolling() {
@@ -3795,9 +3831,10 @@
       state.haTimer = setInterval(async () => {
         if (state.route !== "settings" || state.settingsPage !== "home_assistant") { stopHaPolling(); return; }
         try {
-          const before = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.pairing_state, state.ha.pairing_request, state.ha.device_name, state.ha.code, state.ha.clients]);
+          const key = () => JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.pairing_state, state.ha.pairing_request, state.ha.device_name, state.ha.code, state.ha.clients, !!state.haExpired]);
+          const before = key();
           await loadHaStatus();
-          const after = JSON.stringify([state.ha.paired, state.ha.pairing_active, state.ha.pairing_state, state.ha.pairing_request, state.ha.device_name, state.ha.code, state.ha.clients]);
+          const after = key();
           if (before !== after) { render(); return; }
           // Only the countdown changed: update it in place so an active code
           // stays selectable and the DOM isn't rebuilt every second.
@@ -3806,6 +3843,10 @@
             const remaining = Math.max(0, state.ha.remaining_seconds || 0);
             clockEl.textContent = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
           }
+          document.querySelectorAll("[data-ha-last-used]").forEach(td => {
+            const text = haRelativeTime(Number(td.dataset.haLastUsed));
+            if (td.textContent !== text) td.textContent = text;
+          });
         } catch (_) {}
       }, 1000);
     }
@@ -4425,7 +4466,7 @@
     }
     // navigator.clipboard only exists in secure contexts, and the dashboard is usually served over
     // plain HTTP, so fall back to a hidden textarea and execCommand("copy").
-    async function copyText(text, success) {
+    async function writeClipboard(text) {
       let ok = false;
       if (navigator.clipboard && window.isSecureContext) {
         ok = await navigator.clipboard.writeText(text).then(() => true, () => false);
@@ -4439,7 +4480,34 @@
         try { ok = document.execCommand("copy"); } catch { ok = false; }
         ta.remove();
       }
+      return ok;
+    }
+    async function copyText(text, success) {
+      const ok = await writeClipboard(text);
       toast(ok ? success : "Couldn't copy. Select the text and copy it manually.", ok ? "good" : "bad");
+    }
+    // The pairing code copies in place: a short "Copied" beside it, or, if
+    // the browser refuses, the code is selected for Ctrl+C.
+    async function copyHaCode() {
+      const codeEl = document.querySelector("[data-ha-code]");
+      const tip = document.querySelector("[data-ha-copied]");
+      const ok = await writeClipboard(state.ha.code || "");
+      if (ok) {
+        if (tip) {
+          tip.textContent = "Copied";
+          tip.classList.add("show");
+          clearTimeout(state.haCopiedTimer);
+          state.haCopiedTimer = setTimeout(() => tip.classList.remove("show"), 1500);
+        }
+        return;
+      }
+      if (codeEl) {
+        const range = document.createRange();
+        range.selectNodeContents(codeEl);
+        const sel = window.getSelection();
+        sel.removeAllRanges(); sel.addRange(range);
+      }
+      toast("Press Ctrl+C to copy the selected code", "bad");
     }
     // An install this page started. It survives the reload that follows the restart (the new
     // firmware brings a new dashboard), so the result can be shown afterwards.
@@ -4770,7 +4838,7 @@
         restartToScheme("http", before.uptime_ms);
       }
       if (action === "logout") { await api("/logout", { method: "POST" }).catch(() => {}); location.reload(); return; }
-      if (action === "copy-ha-code") await copyText(state.ha.code || "", "Pairing code copied");
+      if (action === "copy-ha-code") await copyHaCode();
       if (action === "perf-test") {
         const slot = el.dataset.slot;
         const form = el.closest("form");
@@ -4958,6 +5026,7 @@
         return;
       }
       if (action === "ha-pair") {
+        state.haExpired = false;
         const data = await mutate("/api/ha/pair", { method: "POST" }, "Pairing started");
         state.ha = { ...state.ha, code: data.code || "", code_generation: null, pairing_active: true, remaining_seconds: data.expires_in_seconds || 0 };
         await loadHaStatus().catch(() => {});
@@ -4965,7 +5034,9 @@
       }
       if (action === "ha-cancel") {
         await mutate("/api/ha/pair", { method: "DELETE" }, "Pairing cancelled");
-        stopHaPolling(); state.ha = { ...state.ha, code: "", code_generation: null, pairing_active: false, remaining_seconds: 0 }; render();
+        state.haExpired = false;
+        state.ha = { ...state.ha, code: "", code_generation: null, pairing_active: false, remaining_seconds: 0 };
+        await loadHaStatus().catch(() => {}); render();
       }
       if (action === "ha-deny") {
         await mutate("/api/ha/pair/deny", { method: "POST" }, "Pairing request denied");
@@ -4978,12 +5049,13 @@
         state.ha = { ...state.ha, code: pair.code || "", code_generation: pair.generation };
         await loadHaStatus().catch(() => {}); render();
       }
-      if (action === "ha-revoke" && await askConfirm({ title: "Revoke all integrations?", message: "Every paired client, including Home Assistant, will lose access until it is paired again.", confirmLabel: "Revoke", danger: true })) {
-        await mutate("/api/ha/revoke", { method: "POST" }, "Pairing revoked");
-        stopHaPolling(); state.ha = { ...state.ha, paired: false, clients: [], code: "", code_generation: null, pairing_active: false, remaining_seconds: 0 }; render();
+      if (action === "ha-revoke" && await askConfirm({ title: "Remove all integrations?", message: "Every paired client, including Home Assistant, stops working until it is paired again.", confirmLabel: "Remove all", danger: true })) {
+        await mutate("/api/ha/revoke", { method: "POST" }, "All integrations removed");
+        state.ha = { ...state.ha, paired: false, clients: [], code: "", code_generation: null, pairing_active: false, remaining_seconds: 0 };
+        await loadHaStatus().catch(() => {}); render();
       }
-      if (action === "ha-revoke-client" && await askConfirm({ title: `Revoke ${el.dataset.clientName || "client"}?`, message: "This client will lose access until it is paired again. Other clients keep working.", confirmLabel: "Revoke", danger: true })) {
-        await mutate("/api/ha/revoke", jsonOptions("POST", { id: Number(el.dataset.clientId) }), "Client revoked");
+      if (action === "ha-revoke-client" && await askConfirm({ title: `Remove ${el.dataset.clientName || "client"}?`, message: "It stops working until it is paired again.", confirmLabel: "Remove", danger: true })) {
+        await mutate("/api/ha/revoke", jsonOptions("POST", { id: Number(el.dataset.clientId) }), `${el.dataset.clientName || "Client"} removed`);
         await loadHaStatus().catch(() => {}); render();
       }
       if (action === "refresh-logs") await loadLogs(true);

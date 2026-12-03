@@ -57,6 +57,9 @@ typedef struct {
     auth_integration_scope_t requested_scope;
     // Address of the requesting client; empty for the default grant.
     char requester_ip[SETUP_PAIRING_IP_MAX + 1];
+    // No window is open and the last integration window closed because its
+    // time ran out (not a claim, cancel or deny), so its code expired.
+    bool expired;
 } setup_pairing_status_t;
 
 typedef enum {
@@ -188,6 +191,11 @@ setup_pairing_claim_result_t setup_pairing_claim(
     uint32_t* id_out,
     char* name_out,
     auth_integration_scope_t* scope_out);
+
+/**
+ * @brief Test firmware only: end the open window as if its time ran out.
+ */
+void setup_pairing_expire_for_test(void);
 
 /**
  * @brief Consume the physical pairing code without issuing an HA token.

@@ -1931,6 +1931,13 @@ paths:
                       response never carries the code; fetch
                       `GET /api/ha/pair` when this moves.
                     example: 7
+                  pairing_expired:
+                    type: boolean
+                    description: >-
+                      True while no window is open and the last integration
+                      window closed because its time ran out (not cancelled,
+                      denied or claimed). Lets the pages say "Code expired".
+                    example: false
                   pairing_request:
                     type: object
                     nullable: true

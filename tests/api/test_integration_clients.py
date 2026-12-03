@@ -424,3 +424,22 @@ def test_setup_window_code_is_not_exposed():
         assert _pair_action(action).status_code == 404, action
     assert _window_code() == code
     assert _pair({"code": code}).status_code == 403
+
+
+def test_status_says_when_a_code_expired():
+    assert _status()["pairing_expired"] is False
+    _request_code("Hub", "control")
+    response = _session.post(
+        f"{BASE_URL}/api/test/ha-pairing-window", params={"expire": "1"}, timeout=10
+    )
+    response.raise_for_status()
+    assert response.json() == {"expired": True}
+    status = _status()
+    assert (status["pairing_state"], status["pairing_expired"]) == ("closed", True)
+    assert _pair_window().status_code == 404
+
+    # A new window clears it, and so does one that is cancelled.
+    _open_window()
+    assert _status()["pairing_expired"] is False
+    _close_window()
+    assert _status()["pairing_expired"] is False

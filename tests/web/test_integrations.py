@@ -1,12 +1,15 @@
-"""Web UI Integrations page: approving a client's pairing request.
+"""Web UI Integrations page: pairing requests, the code and paired clients.
 
 An administrator gets the same panel as the controller's screen: who is
-asking, for what, from where, which client it replaces, the reissued code and
-the New Code / Grant Read-only Instead / Deny choices. Both act on the same
-pairing window, so a change made on one shows up on the other.
+asking, for what, from where, which client it replaces, the reissued code (click
+to copy), "Expires in" with a New code link and the Grant Read-only Instead /
+Deny choices. Both act on the same pairing window, so a change made on one
+shows up on the other. Paired clients are removed one at a time from their row
+(with a confirmation), or all at once from the "Remove all…" link.
 """
 
 import os
+import re
 
 import pytest
 import requests
@@ -73,13 +76,18 @@ def test_pending_request_panel_matches_the_device(dashboard_page: Page, base_url
         f"Enter this code in {CLIENT}.")
     code = panel.locator("[data-ha-code]")
     expect(code).to_have_text(_screen_code(api, base_url))
-    for label in ("New Code", "Grant Read-only Instead", "Deny"):
-        expect(panel.get_by_role("button", name=label)).to_be_visible()
+    for label in ("Grant Read-only Instead", "Deny"):
+        expect(panel.get_by_role("button", name=label, exact=True)).to_be_visible()
+    for gone in ("New Code", "Copy code"):
+        expect(panel.get_by_role("button", name=gone, exact=True)).to_have_count(0)
+    # The client list steps aside while a request is pending.
+    expect(dashboard_page.locator(".ha-clients")).to_have_count(0)
 
-    # New Code: the page shows the code the controller's screen now shows.
+    # New code (beside the expiry): the page shows the code the controller's
+    # screen now shows.
     old = code.inner_text()
     with dashboard_page.expect_response("**/api/ha/pair/new-code"):
-        panel.get_by_role("button", name="New Code").click()
+        panel.locator(".ha-expiry").get_by_role("button", name="↻ New code").click()
     fresh = _screen_code(api, base_url)
     assert fresh != old
     expect(code).to_have_text(fresh)
@@ -114,3 +122,150 @@ def test_window_opened_on_the_controller_shows_its_code(dashboard_page: Page, ba
     open_settings(dashboard_page, "Integrations")
     expect(dashboard_page.get_by_text("Pairing is active.")).to_be_visible(timeout=10000)
     expect(dashboard_page.get_by_text(opened.json()["code"], exact=True)).to_be_visible()
+
+
+# Records what the page copies, whichever path it takes: the Clipboard API
+# (secure contexts only) or the textarea + execCommand("copy") fallback that a
+# plain-HTTP dashboard uses. With ``works`` false both refuse.
+_STUB_CLIPBOARD = """works => {
+  window.__copied = [];
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+    writeText: text => works ? (window.__copied.push(text), Promise.resolve())
+                             : Promise.reject(new Error("denied")) } });
+  document.execCommand = command => {
+    if (!works || command !== "copy") return false;
+    const area = document.querySelector("body > textarea[readonly]");
+    window.__copied.push(area ? area.value : "");
+    return true;
+  };
+}"""
+
+
+def _open_window_on_page(page: Page, api, base_url: str) -> str:
+    opened = api.post(f"{base_url}/api/test/ha-pairing-window", timeout=10)
+    if opened.status_code == 404:
+        pytest.skip("Device firmware does not expose test instrumentation")
+    opened.raise_for_status()
+    open_settings(page, "Integrations")
+    code = opened.json()["code"]
+    expect(page.locator("[data-ha-code]")).to_have_text(code, timeout=10000)
+    return code
+
+
+def test_clicking_the_code_copies_it(dashboard_page: Page, base_url: str, api):
+    code = _open_window_on_page(dashboard_page, api, base_url)
+    dashboard_page.evaluate(_STUB_CLIPBOARD, True)
+    code_button = dashboard_page.locator("[data-ha-code]")
+    expect(code_button).to_have_attribute("title", "Click to copy")
+    assert code_button.evaluate("el => getComputedStyle(el).cursor") == "pointer"
+
+    code_button.click()
+    tip = dashboard_page.locator("[data-ha-copied]")
+    expect(tip).to_have_text("Copied")
+    expect(tip).to_have_class(re.compile(r"\bshow\b"))
+    assert dashboard_page.evaluate("window.__copied") == [code]
+
+    # The icon beside it, from the keyboard.
+    copy_icon = dashboard_page.get_by_role("button", name="Copy code", exact=True)
+    copy_icon.focus()
+    dashboard_page.keyboard.press("Enter")
+    dashboard_page.wait_for_function("window.__copied.length === 2")
+    assert dashboard_page.evaluate("window.__copied") == [code, code]
+
+
+def test_code_is_selected_when_copying_is_refused(dashboard_page: Page, base_url: str, api):
+    code = _open_window_on_page(dashboard_page, api, base_url)
+    dashboard_page.evaluate(_STUB_CLIPBOARD, False)
+    dashboard_page.locator("[data-ha-code]").click()
+    dashboard_page.wait_for_function(
+        "code => window.getSelection().toString().trim() === code", arg=code)
+    expect(dashboard_page.locator("[data-ha-copied]")).not_to_have_class(re.compile(r"\bshow\b"))
+    expect(dashboard_page.get_by_text("Press Ctrl+C to copy the selected code")).to_be_visible()
+
+
+def test_expired_code_offers_a_new_one(dashboard_page: Page, base_url: str, api):
+    old = _open_window_on_page(dashboard_page, api, base_url)
+    api.post(f"{base_url}/api/test/ha-pairing-window", params={"expire": "1"},
+             timeout=10).raise_for_status()
+    expired = dashboard_page.locator("[data-ha-expired]")
+    expect(expired).to_contain_text("Code expired", timeout=10000)
+    expect(dashboard_page.locator("[data-ha-code]")).to_have_count(0)
+    with dashboard_page.expect_response(
+            lambda r: r.url.endswith("/api/ha/pair") and r.request.method == "POST"):
+        dashboard_page.get_by_role("button", name="Get a new code", exact=True).click()
+    code = dashboard_page.locator("[data-ha-code]")
+    expect(code).to_have_text(re.compile(r"^\d{6}$"))
+    assert code.inner_text() != old
+    expect(expired).to_have_count(0)
+
+
+def _confirm_dialog(page: Page):
+    dialog = page.locator("#overlay .confirm-dialog")
+    page.wait_for_function(
+        "() => document.querySelector('#overlay .confirm-dialog')?.checkVisibility() === true")
+    return dialog
+
+
+def test_remove_one_client_from_its_row(dashboard_page: Page, base_url: str, api):
+    issued = api.post(f"{base_url}/api/test/ha-token",
+                      params={"name": CLIENT, "scope": "read"}, timeout=10)
+    if issued.status_code == 404:
+        pytest.skip("Device firmware does not expose test instrumentation")
+    issued.raise_for_status()
+    api.post(f"{base_url}/api/test/ha-token",
+             params={"name": "Other Hub", "scope": "control"}, timeout=10).raise_for_status()
+    try:
+        open_settings(dashboard_page, "Integrations")
+        rows = dashboard_page.locator(".ha-clients tbody tr")
+        expect(rows).to_have_count(2, timeout=10000)
+        row = rows.filter(has_text=CLIENT)
+        expect(row.locator("[data-ha-last-used]")).to_have_text("Never")
+        expect(dashboard_page.get_by_role("button", name="Pair a new integration")).to_be_visible()
+        remove = row.get_by_role("button", name=f"Remove {CLIENT}")
+
+        # Cancel keeps it.
+        remove.click()
+        dialog = _confirm_dialog(dashboard_page)
+        expect(dialog.locator("#ask-title")).to_have_text(f"Remove {CLIENT}?")
+        expect(dialog.locator("#ask-msg")).to_have_text("It stops working until it is paired again.")
+        dialog.get_by_role("button", name="Cancel").click()
+        expect(dashboard_page.locator("#overlay")).to_have_count(0)
+        expect(rows).to_have_count(2)
+
+        remove.click()
+        dialog = _confirm_dialog(dashboard_page)
+        with dashboard_page.expect_response("**/api/ha/revoke"):
+            dialog.get_by_role("button", name="Remove", exact=True).click()
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text("Other Hub")
+        names = [c["name"] for c in api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"]]
+        assert names == ["Other Hub"]
+
+        # A client removed elsewhere (the controller's screen) leaves the page.
+        other = api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"][0]
+        api.post(f"{base_url}/api/ha/revoke", json={"id": other["id"]}, timeout=10).raise_for_status()
+        expect(dashboard_page.locator(".ha-clients")).to_have_count(0, timeout=10000)
+    finally:
+        api.delete(f"{base_url}/api/test/ha-token", timeout=10)
+
+
+def test_remove_all_link(dashboard_page: Page, base_url: str, api):
+    issued = api.post(f"{base_url}/api/test/ha-token",
+                      params={"name": CLIENT, "scope": "read"}, timeout=10)
+    if issued.status_code == 404:
+        pytest.skip("Device firmware does not expose test instrumentation")
+    issued.raise_for_status()
+    try:
+        open_settings(dashboard_page, "Integrations")
+        link = dashboard_page.locator(".link-btn.danger", has_text="Remove all…")
+        expect(link).to_be_visible(timeout=10000)
+        link.click()
+        dialog = _confirm_dialog(dashboard_page)
+        expect(dialog.locator("#ask-title")).to_have_text("Remove all integrations?")
+        with dashboard_page.expect_response("**/api/ha/revoke"):
+            dialog.get_by_role("button", name="Remove all", exact=True).click()
+        expect(dashboard_page.locator(".ha-clients")).to_have_count(0)
+        expect(link).to_have_count(0)
+        assert api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"] == []
+    finally:
+        api.delete(f"{base_url}/api/test/ha-token", timeout=10)

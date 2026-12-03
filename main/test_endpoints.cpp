@@ -212,11 +212,25 @@ static esp_err_t integration_token_post_handler(httpd_req_t* req)
 static esp_err_t integration_pairing_post_handler(httpd_req_t* req)
 {
     // ?purpose=setup opens a credential-reset window (as the Security screen
-    // does) instead of an integration one.
-    char query[32] = {};
+    // does) instead of an integration one. ?expire=1 instead ends the open
+    // window as if its time ran out.
+    char query[48] = {};
     char purpose[16] = {};
+    char expire[4] = {};
+    const bool have_query =
+        httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK;
+    if (have_query &&
+        httpd_query_key_value(query, "expire", expire, sizeof(expire)) == ESP_OK &&
+        strcmp(expire, "1") == 0) {
+        setup_pairing_expire_for_test();
+        const setup_pairing_status_t status = setup_pairing_get_status();
+        set_json_content_type(req);
+        httpd_resp_sendstr(req, status.expired ? "{\"expired\":true}"
+                                               : "{\"expired\":false}");
+        return ESP_OK;
+    }
     const bool setup =
-        httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        have_query &&
         httpd_query_key_value(query, "purpose", purpose, sizeof(purpose)) == ESP_OK &&
         strcmp(purpose, "setup") == 0;
     char code[SETUP_PAIRING_CODE_LEN + 1] = {};

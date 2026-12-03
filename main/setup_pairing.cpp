@@ -37,6 +37,8 @@ static struct {
     auth_integration_scope_t scope;
     auth_integration_scope_t requested_scope;
     char requester_ip[SETUP_PAIRING_IP_MAX + 1];
+    // The last integration window timed out; see setup_pairing_status_t.
+    bool expired;
 } state = {};
 
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -53,13 +55,17 @@ static void clear_locked(void)
     state.scope = AUTH_INTEGRATION_SCOPE_CONTROL;
     state.requested_scope = AUTH_INTEGRATION_SCOPE_CONTROL;
     state.requester_ip[0] = '\0';
+    state.expired = false;
     state.generation++;
 }
 
 static bool expired_locked(int64_t now_us)
 {
     if (state.active && now_us >= state.deadline_us) {
+        const bool integration =
+            state.purpose == SETUP_PAIRING_PURPOSE_INTEGRATION;
         clear_locked();
+        state.expired = integration;
         return true;
     }
     return false;
@@ -176,6 +182,7 @@ static setup_pairing_status_t status_locked(int64_t now_us)
     result.failed_attempts = state.failed_attempts;
     result.purpose = state.purpose;
     result.generation = state.generation;
+    result.expired = !state.active && state.expired;
     if (state.active) {
         const int64_t remaining_us = state.deadline_us - now_us;
         result.remaining_seconds =
@@ -202,6 +209,15 @@ setup_pairing_status_t setup_pairing_get_status(void)
     const setup_pairing_status_t result = status_locked(now_us);
     portEXIT_CRITICAL(&state_lock);
     return result;
+}
+
+void setup_pairing_expire_for_test(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    if (state.active) {
+        state.deadline_us = esp_timer_get_time();
+    }
+    portEXIT_CRITICAL(&state_lock);
 }
 
 bool setup_pairing_copy_integration_code(

@@ -282,9 +282,34 @@ void test_request_window_expires() {
     const std::string code = current_code();
     timer_fake::advance_ms((SETUP_PAIRING_WINDOW_SECONDS - 1) * 1000LL);
     CHECK(setup_pairing_get_status().state == SETUP_PAIRING_STATE_REQUESTED);
+    CHECK(!setup_pairing_get_status().expired);
     timer_fake::advance_ms(1000);
     CHECK(setup_pairing_get_status().state == SETUP_PAIRING_STATE_CLOSED);
+    CHECK(setup_pairing_get_status().expired);
     CHECK(claim(code) == SETUP_PAIRING_CLAIM_NOT_OPEN);
+    // A new window clears it.
+    open_window();
+    CHECK(!setup_pairing_get_status().expired);
+}
+
+// Only a timeout counts as expired: a cancel (deny) does not, and neither
+// does a credential-reset window running out.
+void test_expired_only_after_timeout() {
+    boot();
+    open_window();
+    setup_pairing_cancel();
+    CHECK(!setup_pairing_get_status().expired);
+
+    char code[SETUP_PAIRING_CODE_LEN + 1] = {};
+    CHECK(setup_pairing_start_admin(code));
+    timer_fake::advance_ms(SETUP_PAIRING_WINDOW_SECONDS * 1000LL);
+    CHECK(!setup_pairing_get_status().active);
+    CHECK(!setup_pairing_get_status().expired);
+
+    open_window();
+    setup_pairing_expire_for_test();
+    CHECK(setup_pairing_get_status().state == SETUP_PAIRING_STATE_CLOSED);
+    CHECK(setup_pairing_get_status().expired);
 }
 
 // The admin (credential reset) window shares the code machinery but can
@@ -407,6 +432,7 @@ int main() {
     TEST(test_regenerate_keeps_grant);
     TEST(test_cancel_clears_request);
     TEST(test_request_window_expires);
+    TEST(test_expired_only_after_timeout);
     TEST(test_admin_window_cannot_pair);
     TEST(test_second_client_keeps_first);
     TEST(test_integration_code_copy_skips_admin_window);

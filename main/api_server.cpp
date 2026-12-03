@@ -8769,6 +8769,8 @@ static esp_err_t ha_manage_status_get_handler(httpd_req_t* req)
         root, "pairing_state", ha_manage_pairing_state_name(pairing));
     cJSON_AddNumberToObject(
         root, "pairing_generation", (double)pairing.generation);
+    // The last window timed out, so the pages can say the code expired.
+    cJSON_AddBoolToObject(root, "pairing_expired", pairing.expired);
     ha_manage_add_grant(root, pairing);
     cJSON_AddNumberToObject(root, "max_clients", AUTH_INTEGRATION_MAX_CLIENTS);
     auth_integration_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
