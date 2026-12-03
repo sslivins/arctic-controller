@@ -4,6 +4,7 @@ Each pairing claims one named slot with a ``read`` or ``control`` scope. These
 tests cover pairing with a name and scope, read-only enforcement on every
 mutating integration endpoint, independent tokens per client, revoking one
 client from the admin API and the legacy pairing request (no name or scope).
+The request-then-code flow itself is in test_pairing_requests.py.
 """
 
 import os
@@ -48,10 +49,16 @@ def _revoke_all() -> None:
     response.raise_for_status()
 
 
+def _close_window() -> None:
+    _session.delete(f"{BASE_URL}/api/ha/pair", headers=_admin(), timeout=10)
+
+
 @pytest.fixture(autouse=True)
 def _clean_clients():
+    _close_window()
     _revoke_all()
     yield
+    _close_window()
     _revoke_all()
     _session.close()
 
@@ -73,6 +80,26 @@ def _open_window() -> str:
     response = _session.post(f"{BASE_URL}/api/test/ha-pairing-window", timeout=10)
     response.raise_for_status()
     return response.json()["code"]
+
+
+def _request(name: str, scope: str) -> requests.Response:
+    return _session.post(
+        f"{HA_URL}/api/v1/pair/request", json={"name": name, "scope": scope}, timeout=10
+    )
+
+
+def _window_code() -> str:
+    """The code the device screen shows now (reissued by a request)."""
+    response = _session.get(f"{BASE_URL}/api/test/ha-pairing-window", timeout=10)
+    response.raise_for_status()
+    return response.json()["code"]
+
+
+def _request_code(name: str, scope: str) -> str:
+    """Open a window, file a request for name/scope, and read the new code."""
+    _open_window()
+    assert _request(name, scope).status_code == 202
+    return _window_code()
 
 
 def _pair(body: dict) -> requests.Response:
@@ -111,7 +138,7 @@ def _mutations(token: str) -> list[tuple[str, requests.Response]]:
 
 
 def test_pairing_with_a_name_and_scope_creates_that_client():
-    code = _open_window()
+    code = _request_code("BlackDiamondHub", "read")
     response = _pair({"code": code, "name": "BlackDiamondHub", "scope": "read"})
     response.raise_for_status()
     data = response.json()
@@ -188,7 +215,7 @@ def test_control_client_is_not_refused_for_scope():
 
 def test_pairing_a_second_client_keeps_the_first():
     home_assistant = _issue()["token"]
-    code = _open_window()
+    code = _request_code("Hub", "read")
     hub = _pair({"code": code, "name": "Hub", "scope": "read"})
     hub.raise_for_status()
     assert _state(home_assistant).status_code == 200
@@ -227,18 +254,20 @@ def test_revoking_one_client_leaves_the_others():
     assert unknown.status_code == 404
 
 
-def test_full_slots_refuse_a_new_name_without_using_the_code():
+def test_full_slots_refuse_a_new_name_at_request_time():
     issued = [_issue()] + [_issue(f"Client {n}", "read") for n in range(1, MAX_CLIENTS)]
-    code = _open_window()
-    refused = _pair({"code": code, "name": "One too many", "scope": "read"})
+    _open_window()
+    refused = _request("One too many", "read")
     assert refused.status_code == 409
+    assert _status()["pairing_state"] == "open"
 
     response = _session.post(
         f"{BASE_URL}/api/ha/revoke", headers=_admin(),
         json={"id": issued[-1]["client_id"]}, timeout=10,
     )
     assert response.status_code == 200
-    accepted = _pair({"code": code, "name": "One too many", "scope": "read"})
+    assert _request("One too many", "read").status_code == 202
+    accepted = _pair({"code": _window_code(), "name": "One too many", "scope": "read"})
     assert accepted.status_code == 200
     assert _state(issued[0]["token"]).status_code == 200
 

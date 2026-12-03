@@ -391,14 +391,48 @@ credential. Each client has:
   can trail by up to an hour after a reboot. Times are `null` when the clock
   was not set.
 
-`POST /api/v1/pair` takes `{"code": "123456", "name": "...", "scope":
-"read"|"control"}`. `name` defaults to "Home Assistant" and `scope` to
-`control`, so current hass-macon requests (`{"code"}` only) keep re-pairing the
-Home Assistant client with full control. A claim replaces only the client with
-the same name; every other client keeps working. When all four slots hold
-other names the claim answers `409` and leaves the code unconsumed, so the
-user can revoke a client and retry within the same window. The response adds
-`client_id`, `name` and `scope` to the token and fingerprint.
+#### Pairing: request first, then code
+
+The person at the controller must see what a code grants before reading it
+out, so the grant belongs to the pairing window, not to the claim:
+
+1. The user opens a pairing window (the controller's Home Assistant screen, or
+   the web UI). With no request it grants "Home Assistant" with `control`, and
+   the screen says so next to the code.
+2. A client that wants its own name or scope calls
+   `POST /api/v1/pair/request {"name": "...", "scope": "read"|"control"}`
+   (port 8443, no credential). The window accepts one request; outside a window
+   the answer is `403`, a second request gets `409`. The name and a free slot
+   are checked here (`400` / `409`), so the user is never shown a code that
+   cannot work. The answer is `202` and never contains a code.
+3. The screen then shows "<name> is asking for <scope> access", the caller's
+   address, a warning when the name is already paired (the claim replaces that
+   client), and a **new** code; the old one stops working and the five minutes
+   restart. The user can Deny (closes the window), ask for a New Code, or
+   Grant Read-only Instead.
+4. The user types the code into the client, which calls `POST /api/v1/pair`
+   `{"code": "123456"}`. The response's `name` and `scope` are what was
+   granted. The body may repeat `name` and `scope`; if they differ from the
+   grant (`scope` is compared with what was requested, so a downgraded client
+   still matches) the claim gets `403` and counts as one of the five invalid
+   attempts.
+
+hass-macon today sends only `{"code"}` with no request, so it keeps re-pairing
+the Home Assistant client with full control. A claim replaces only the client
+with the same name; every other client keeps working. If the slots fill up
+between request and claim, the claim answers `409` and leaves the code
+unconsumed. The response adds `client_id`, `name` and `scope` to the token and
+fingerprint. Changing a client's scope means pairing the same name again.
+
+The web UI shows the window's grant and, once a client files a request, a
+pending-request panel (name, scope, address) with Deny
+(`POST /api/ha/pair/deny`). It never shows the reissued code: approving a
+request needs someone at the controller. The window state is in
+`GET /api/ha/status` (`pairing_state`: `closed`, `open`, `requested`, or
+`setup` while the window authorizes a credential reset; `pairing_request`:
+name, scope, requested scope, requester address, `replaces_existing`). A
+window opened from the Security screen to reset credentials cannot pair a
+client.
 
 The web UI and the admin API (`X-API-Key` or session) list clients through
 `GET /api/ha/status` (`clients`, `max_clients`) and revoke one with

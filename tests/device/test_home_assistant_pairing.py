@@ -17,6 +17,7 @@ def _revoke_integration_token(device: DeviceClient):
     """
     yield
     try:
+        device.session.delete(f"{device.base_url}/api/ha/pair", timeout=10)
         device.session.delete(f"{device.base_url}/api/test/ha-token", timeout=10)
     except Exception:
         pass
@@ -115,3 +116,100 @@ def test_screen_lists_paired_clients_without_revoke(device: DeviceClient):
         timeout=5.0,
     )
     assert device.find_widget(tag="home_assistant_revoke") is None
+
+
+def _text(device: DeviceClient, tag: str) -> str | None:
+    widget = device.find_widget(tag=tag)
+    return widget.text if widget is not None else None
+
+
+def _wait_text(device: DeviceClient, tag: str, text: str) -> None:
+    device.wait_until(
+        f"{tag} reads {text!r}", lambda: _text(device, tag) == text, timeout=5.0
+    )
+
+
+def _file_request(device: DeviceClient, name: str, scope: str) -> str:
+    """Files a client request as POST /api/v1/pair/request would and returns
+    the code the screen must now show."""
+    response = device.session.post(
+        f"{device.base_url}/api/test/ha-pairing-request",
+        params={"name": name, "scope": scope, "ip": "192.0.2.44"},
+        timeout=10,
+    )
+    response.raise_for_status()
+    return response.json()["code"]
+
+
+def test_open_window_shows_what_the_code_grants(device: DeviceClient):
+    _open_pairing_screen(device)
+    device.click(tag="home_assistant_pair")
+    assert _text(device, "home_assistant_grant") == (
+        "This code grants Home Assistant: Control"
+    )
+    assert device.find_widget(tag="home_assistant_requester") is None
+    assert device.find_widget(tag="home_assistant_read_only") is None
+    assert device.find_widget(tag="home_assistant_new_code") is None
+
+
+def test_request_shows_requester_and_a_new_code(device: DeviceClient):
+    device.session.delete(f"{device.base_url}/api/test/ha-token", timeout=10)
+    device.session.post(
+        f"{device.base_url}/api/test/ha-token",
+        params={"name": "Hub", "scope": "read"},
+        timeout=10,
+    ).raise_for_status()
+    _open_pairing_screen(device)
+    device.click(tag="home_assistant_pair")
+    first = _text(device, "home_assistant_code")
+
+    code = _file_request(device, "Hub", "control")
+    assert code != first
+    _wait_text(device, "home_assistant_grant", "Hub is asking for control access")
+    _wait_text(device, "home_assistant_code", code)
+    assert _text(device, "home_assistant_requester") == "From 192.0.2.44"
+    assert _text(device, "home_assistant_replaces") == (
+        "Replaces the paired client with this name"
+    )
+    assert device.find_widget(text="Deny") is not None
+
+    device.click(tag="home_assistant_new_code")
+    fresh = _text(device, "home_assistant_code")
+    assert fresh and fresh != code
+
+    device.click(tag="home_assistant_read_only")
+    _wait_text(
+        device,
+        "home_assistant_grant",
+        "Hub asked for control. It will get read-only access.",
+    )
+    assert device.find_widget(tag="home_assistant_read_only") is None
+
+    host = urlsplit(device.base_url).hostname
+    response = device.session.post(
+        f"https://{host}:8443/api/v1/pair",
+        json={"code": fresh, "name": "Hub", "scope": "control"},
+        timeout=10,
+    )
+    response.raise_for_status()
+    assert (response.json()["name"], response.json()["scope"]) == ("Hub", "read")
+
+
+def test_deny_closes_the_window(device: DeviceClient):
+    _open_pairing_screen(device)
+    code = _file_request(device, "Hub", "read")
+    # The request opened the window; the screen picks it up on its own.
+    _wait_text(device, "home_assistant_code", code)
+    _wait_text(device, "home_assistant_grant", "Hub is asking for read-only access")
+
+    device.click(tag="home_assistant_pair")
+    device.wait_until(
+        "pairing code hidden",
+        lambda: device.find_widget(tag="home_assistant_code") is None,
+        timeout=5.0,
+    )
+    host = urlsplit(device.base_url).hostname
+    response = device.session.post(
+        f"https://{host}:8443/api/v1/pair", json={"code": code}, timeout=10
+    )
+    assert response.status_code == 403
