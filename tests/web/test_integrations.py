@@ -78,8 +78,12 @@ def test_pending_request_panel_matches_the_device(dashboard_page: Page, base_url
     expect(code).to_have_text(_screen_code(api, base_url))
     for label in ("Grant Read-only Instead", "Deny"):
         expect(panel.get_by_role("button", name=label, exact=True)).to_be_visible()
-    for gone in ("New Code", "Copy code"):
-        expect(panel.get_by_role("button", name=gone, exact=True)).to_have_count(0)
+    # No full-width New Code / text "Copy code" buttons: only the small copy
+    # icon beside the code remains.
+    expect(panel.get_by_role("button", name="New Code", exact=True)).to_have_count(0)
+    expect(panel.locator(".btn-row button")).to_have_count(2)
+    copy_icon = panel.locator(".ha-code-row .ha-copy")
+    expect(copy_icon).to_have_attribute("aria-label", "Copy code")
     # The client list steps aside while a request is pending.
     expect(dashboard_page.locator(".ha-clients")).to_have_count(0)
 
