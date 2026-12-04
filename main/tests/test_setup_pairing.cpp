@@ -282,9 +282,34 @@ void test_request_window_expires() {
     const std::string code = current_code();
     timer_fake::advance_ms((SETUP_PAIRING_WINDOW_SECONDS - 1) * 1000LL);
     CHECK(setup_pairing_get_status().state == SETUP_PAIRING_STATE_REQUESTED);
+    CHECK(!setup_pairing_get_status().expired);
     timer_fake::advance_ms(1000);
     CHECK(setup_pairing_get_status().state == SETUP_PAIRING_STATE_CLOSED);
+    CHECK(setup_pairing_get_status().expired);
     CHECK(claim(code) == SETUP_PAIRING_CLAIM_NOT_OPEN);
+    // A new window clears it.
+    open_window();
+    CHECK(!setup_pairing_get_status().expired);
+}
+
+// Only a timeout counts as expired: a cancel (deny) does not, and neither
+// does a credential-reset window running out.
+void test_expired_only_after_timeout() {
+    boot();
+    open_window();
+    setup_pairing_cancel();
+    CHECK(!setup_pairing_get_status().expired);
+
+    char code[SETUP_PAIRING_CODE_LEN + 1] = {};
+    CHECK(setup_pairing_start_admin(code));
+    timer_fake::advance_ms(SETUP_PAIRING_WINDOW_SECONDS * 1000LL);
+    CHECK(!setup_pairing_get_status().active);
+    CHECK(!setup_pairing_get_status().expired);
+
+    open_window();
+    setup_pairing_expire_for_test();
+    CHECK(setup_pairing_get_status().state == SETUP_PAIRING_STATE_CLOSED);
+    CHECK(setup_pairing_get_status().expired);
 }
 
 // The admin (credential reset) window shares the code machinery but can
@@ -314,6 +339,52 @@ void test_second_client_keeps_first() {
     const auth_integration_client_t *ha =
         find_client(list, count, AUTH_INTEGRATION_DEFAULT_NAME);
     CHECK(ha != nullptr && ha->scope == CONTROL);
+}
+
+// The admin API reads the code through copy_integration_code: it follows the
+// integration window (open or requested) and never returns the code of a
+// credential-reset window.
+void test_integration_code_copy_skips_admin_window() {
+    boot();
+    char code[SETUP_PAIRING_CODE_LEN + 1] = {};
+    setup_pairing_status_t status = {};
+    CHECK(!setup_pairing_copy_integration_code(code, &status));
+    CHECK(code[0] == '\0');
+
+    const std::string opened = open_window();
+    CHECK(setup_pairing_copy_integration_code(code, &status));
+    CHECK(opened == code);
+    CHECK(status.state == SETUP_PAIRING_STATE_OPEN);
+
+    CHECK(setup_pairing_request(HUB, CONTROL, IP) == SETUP_PAIRING_REQUEST_OK);
+    CHECK(setup_pairing_copy_integration_code(code, &status));
+    CHECK(current_code() == code);
+    CHECK(status.state == SETUP_PAIRING_STATE_REQUESTED);
+    CHECK(std::strcmp(status.name, HUB) == 0);
+    CHECK(status.generation == setup_pairing_get_status().generation);
+
+    char admin[SETUP_PAIRING_CODE_LEN + 1] = {};
+    CHECK(setup_pairing_start_admin(admin));
+    CHECK(!setup_pairing_copy_integration_code(code, &status));
+    CHECK(code[0] == '\0');
+    CHECK(status.state == SETUP_PAIRING_STATE_CLOSED);
+}
+
+// Read-only and New Code act on a pending request only (the device screen and
+// the admin API offer them only then), and never on a credential-reset window.
+void test_downgrade_and_regenerate_need_request() {
+    boot();
+    const std::string code = open_window();
+    char fresh[SETUP_PAIRING_CODE_LEN + 1] = {};
+    CHECK(!setup_pairing_downgrade());
+    CHECK(!setup_pairing_regenerate(fresh));
+    CHECK(setup_pairing_get_status().scope == CONTROL);
+    CHECK(current_code() == code);
+
+    char admin[SETUP_PAIRING_CODE_LEN + 1] = {};
+    CHECK(setup_pairing_start_admin(admin));
+    CHECK(!setup_pairing_regenerate(fresh));
+    CHECK(current_code() == admin);
 }
 
 using Test = void (*)();
@@ -361,8 +432,11 @@ int main() {
     TEST(test_regenerate_keeps_grant);
     TEST(test_cancel_clears_request);
     TEST(test_request_window_expires);
+    TEST(test_expired_only_after_timeout);
     TEST(test_admin_window_cannot_pair);
     TEST(test_second_client_keeps_first);
+    TEST(test_integration_code_copy_skips_admin_window);
+    TEST(test_downgrade_and_regenerate_need_request);
     std::printf("%d/%d setup_pairing tests passed\n", total - failed, total);
     return failed == 0 ? 0 : 1;
 }

@@ -1,26 +1,31 @@
 """Physical Home Assistant pairing-screen tests."""
 
 import re
+import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
 from device_client import DeviceClient
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ha_clients import empty_client_table  # noqa: E402
+
 
 @pytest.fixture(autouse=True)
-def _revoke_integration_token(device: DeviceClient):
-    """Leave the controller unpaired after each test.
+def _no_paired_clients(device: DeviceClient):
+    """Run each test with no paired clients, then put back the ones found.
 
-    Several tests pair the controller (issuing an integration token). Without
-    cleanup the device is left in a "Paired" state, which misrepresents a fresh device on the next boot/CI run.
+    Tests pair, replace and remove clients and assert exact client lists, so
+    they start from an empty table. A shared controller may already have
+    clients (the Home Assistant E2E suite's); those come back afterwards with
+    their original tokens, and the device is never left with test clients.
     """
-    yield
-    try:
+    device.session.delete(f"{device.base_url}/api/ha/pair", timeout=10)
+    with empty_client_table(device.session, device.base_url):
+        yield
         device.session.delete(f"{device.base_url}/api/ha/pair", timeout=10)
-        device.session.delete(f"{device.base_url}/api/test/ha-token", timeout=10)
-    except Exception:
-        pass
 
 
 def _open_pairing_screen(device: DeviceClient) -> None:
@@ -99,24 +104,127 @@ def test_controller_code_completes_pairing(device: DeviceClient):
     assert status.text == "Paired"
 
 
-def test_screen_lists_paired_clients_without_revoke(device: DeviceClient):
-    """The screen lists each paired client and its scope but offers no revoke:
-    one tap must not cut Home Assistant off (revoke lives in the web UI)."""
+def _pair_two_clients(device: DeviceClient) -> None:
     device.session.delete(f"{device.base_url}/api/test/ha-token", timeout=10)
-    device.session.post(f"{device.base_url}/api/test/ha-token", timeout=10)
+    device.session.post(f"{device.base_url}/api/test/ha-token", timeout=10).raise_for_status()
     device.session.post(
         f"{device.base_url}/api/test/ha-token",
         params={"name": "Hub", "scope": "read"},
         timeout=10,
-    )
+    ).raise_for_status()
+
+
+def _client_names(device: DeviceClient) -> list[str]:
+    names = []
+    for index in range(4):
+        widget = device.find_widget(tag=f"home_assistant_client_name_{index}")
+        if widget is not None:
+            names.append(widget.text)
+    return names
+
+
+def _api_client_names(device: DeviceClient) -> list[str]:
+    status = device.session.get(f"{device.base_url}/api/ha/status", timeout=10).json()
+    return [client["name"] for client in status["clients"]]
+
+
+def test_screen_lists_paired_clients(device: DeviceClient):
+    _pair_two_clients(device)
     _open_pairing_screen(device)
     device.wait_until(
-        "home_assistant_clients lists both clients",
-        lambda: (w := device.find_widget(tag="home_assistant_clients")) is not None
-        and w.text == "Home Assistant - Control\nHub - Read-only",
+        "both clients listed",
+        lambda: _client_names(device) == ["Home Assistant", "Hub"],
         timeout=5.0,
     )
-    assert device.find_widget(tag="home_assistant_revoke") is None
+    assert device.find_widget(text="PAIRED CLIENTS") is not None
+    # Never used yet: the scope and "never used".
+    assert _text(device, "home_assistant_client_detail_0") == "Control \u00b7 never used"
+    assert _text(device, "home_assistant_client_detail_1") == "Read-only \u00b7 never used"
+    for index in range(2):
+        assert device.find_widget(tag=f"home_assistant_client_remove_{index}") is not None
+    assert device.find_widget(tag="home_assistant_client_remove_2") is None
+    assert device.find_widget(text="Pair a new integration") is not None
+    # Once paired, the list says it all.
+    assert device.find_widget(tag="home_assistant_description") is None
+
+
+def test_remove_client_asks_first(device: DeviceClient):
+    _pair_two_clients(device)
+    _open_pairing_screen(device)
+    device.wait_until(
+        "both clients listed",
+        lambda: _client_names(device) == ["Home Assistant", "Hub"],
+        timeout=5.0,
+    )
+
+    device.click(tag="home_assistant_client_remove_1")
+    assert device.wait_for_widget(tag="home_assistant_remove_panel", timeout=5.0)
+    assert device.find_widget(text="Remove Hub?") is not None
+    assert device.find_widget(text="It stops working until it is paired again.") is not None
+    device.click(tag="home_assistant_remove_cancel")
+    device.wait_until(
+        "confirmation dismissed",
+        lambda: device.find_widget(tag="home_assistant_remove_panel") is None,
+        timeout=5.0,
+    )
+    assert _api_client_names(device) == ["Home Assistant", "Hub"]
+
+    device.click(tag="home_assistant_client_remove_1")
+    assert device.wait_for_widget(tag="home_assistant_remove_confirm", timeout=5.0)
+    device.click(tag="home_assistant_remove_confirm")
+    device.wait_until(
+        "Hub removed from the list",
+        lambda: _client_names(device) == ["Home Assistant"],
+        timeout=5.0,
+    )
+    assert device.find_widget(tag="home_assistant_remove_panel") is None
+    assert _api_client_names(device) == ["Home Assistant"]
+
+
+def test_client_removed_on_the_web_leaves_the_screen(device: DeviceClient):
+    """The web's remove (POST /api/ha/revoke {"id"}) reaches the screen, and
+    takes down a confirmation open for that client."""
+    _pair_two_clients(device)
+    _open_pairing_screen(device)
+    device.wait_until(
+        "both clients listed",
+        lambda: _client_names(device) == ["Home Assistant", "Hub"],
+        timeout=5.0,
+    )
+    device.click(tag="home_assistant_client_remove_1")
+    assert device.wait_for_widget(tag="home_assistant_remove_panel", timeout=5.0)
+
+    status = device.session.get(f"{device.base_url}/api/ha/status", timeout=10).json()
+    hub = next(client for client in status["clients"] if client["name"] == "Hub")
+    device.session.post(
+        f"{device.base_url}/api/ha/revoke", json={"id": hub["id"]}, timeout=10
+    ).raise_for_status()
+    device.wait_until(
+        "screen follows the web",
+        lambda: _client_names(device) == ["Home Assistant"]
+        and device.find_widget(tag="home_assistant_remove_panel") is None,
+        timeout=5.0,
+    )
+
+
+def test_expired_code_offers_a_new_one(device: DeviceClient):
+    _open_pairing_screen(device)
+    device.click(tag="home_assistant_pair")
+    old = _text(device, "home_assistant_code")
+    assert old
+    device.session.post(
+        f"{device.base_url}/api/test/ha-pairing-window",
+        params={"expire": "1"},
+        timeout=10,
+    ).raise_for_status()
+    _wait_text(device, "home_assistant_expired", "Code expired")
+    assert device.find_widget(tag="home_assistant_code") is None
+    assert device.find_widget(text="Get a new code") is not None
+
+    device.click(tag="home_assistant_pair")
+    fresh = _text(device, "home_assistant_code")
+    assert fresh and fresh != old
+    assert device.find_widget(tag="home_assistant_expired") is None
 
 
 def _text(device: DeviceClient, tag: str) -> str | None:
@@ -154,6 +262,10 @@ def test_open_window_shows_what_the_code_grants(device: DeviceClient):
     assert device.find_widget(tag="home_assistant_requester") is None
     assert device.find_widget(tag="home_assistant_read_only") is None
     assert device.find_widget(tag="home_assistant_new_code") is None
+    # Without a request the status lines and code label stay.
+    assert device.find_widget(tag="home_assistant_status") is not None
+    assert device.find_widget(tag="home_assistant_device_name") is not None
+    assert device.find_widget(text="One-time pairing code") is not None
 
 
 def test_request_shows_requester_and_a_new_code(device: DeviceClient):
@@ -180,6 +292,34 @@ def test_request_shows_requester_and_a_new_code(device: DeviceClient):
     )
     assert device.find_widget(text="Deny") is not None
 
+    # Reads like the web panel: request, from, replaces, hint, code, expiry.
+    # The paired status, client list and device name step aside for it.
+    for tag in ("home_assistant_status", "home_assistant_clients",
+                "home_assistant_clients_header", "home_assistant_client_name_0",
+                "home_assistant_device_name"):
+        assert device.find_widget(tag=tag) is None, tag
+    assert device.find_widget(text="One-time pairing code") is None
+    order = ("home_assistant_grant", "home_assistant_requester",
+             "home_assistant_replaces", "home_assistant_description",
+             "home_assistant_code", "home_assistant_countdown")
+
+    def in_order() -> bool:
+        widgets = [device.find_widget(tag=tag) for tag in order]
+        if any(widget is None for widget in widgets):
+            return False
+        tops = [widget.y for widget in widgets]
+        return tops == sorted(tops) and len(set(tops)) == len(tops)
+
+    device.wait_until("request card in web-panel order", in_order, timeout=5.0)
+
+    # The new-code button sits beside the countdown, not on a row of its own.
+    countdown = device.find_widget(tag="home_assistant_countdown")
+    new_code = device.find_widget(tag="home_assistant_new_code")
+    assert countdown is not None and new_code is not None
+    assert new_code.x > countdown.x + countdown.w - 1
+    assert new_code.y < countdown.y + countdown.h and countdown.y < new_code.y + new_code.h
+    assert new_code.w >= 44 and new_code.h >= 44
+
     device.click(tag="home_assistant_new_code")
     fresh = _text(device, "home_assistant_code")
     assert fresh and fresh != code
@@ -193,6 +333,12 @@ def test_request_shows_requester_and_a_new_code(device: DeviceClient):
     assert device.find_widget(tag="home_assistant_read_only") is None
 
     host = urlsplit(device.base_url).hostname
+    # The code it replaced no longer pairs.
+    assert device.session.post(
+        f"https://{host}:8443/api/v1/pair",
+        json={"code": code, "name": "Hub", "scope": "control"},
+        timeout=10,
+    ).status_code == 401
     response = device.session.post(
         f"https://{host}:8443/api/v1/pair",
         json={"code": fresh, "name": "Hub", "scope": "control"},
@@ -215,8 +361,38 @@ def test_deny_closes_the_window(device: DeviceClient):
         lambda: device.find_widget(tag="home_assistant_code") is None,
         timeout=5.0,
     )
+    assert device.find_widget(tag="home_assistant_status") is not None
+    assert device.find_widget(tag="home_assistant_device_name") is not None
     host = urlsplit(device.base_url).hostname
     response = device.session.post(
         f"https://{host}:8443/api/v1/pair", json={"code": code}, timeout=10
     )
     assert response.status_code == 403
+
+def test_admin_actions_update_the_screen(device: DeviceClient):
+    """New Code and Grant Read-only Instead from the web UI (admin API) act on
+    the same window the screen shows, so the screen follows them."""
+    device.session.delete(f"{device.base_url}/api/test/ha-token", timeout=10)
+    _open_pairing_screen(device)
+    code = _file_request(device, "Hub", "control")
+    _wait_text(device, "home_assistant_code", code)
+
+    response = device.session.post(f"{device.base_url}/api/ha/pair/new-code", timeout=10)
+    response.raise_for_status()
+    fresh = response.json()["code"]
+    assert fresh != code
+    _wait_text(device, "home_assistant_code", fresh)
+
+    response = device.session.post(f"{device.base_url}/api/ha/pair/downgrade", timeout=10)
+    response.raise_for_status()
+    assert response.json()["code"] == fresh
+    _wait_text(
+        device,
+        "home_assistant_grant",
+        "Hub asked for control. It will get read-only access.",
+    )
+    device.wait_until(
+        "read-only button hidden",
+        lambda: device.find_widget(tag="home_assistant_read_only") is None,
+        timeout=5.0,
+    )

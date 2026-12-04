@@ -405,11 +405,13 @@ out, so the grant belongs to the pairing window, not to the claim:
    the answer is `403`, a second request gets `409`. The name and a free slot
    are checked here (`400` / `409`), so the user is never shown a code that
    cannot work. The answer is `202` and never contains a code.
-3. The screen then shows "<name> is asking for <scope> access", the caller's
+3. The screen and the web UI's Integrations page then show "<name> is asking for <scope> access", the caller's
    address, "Replaces <name> (<scope>)" when the name is already paired, the
    hint "Enter this code in <name>", and a **new** code; the old one stops working and the five minutes
-   restart. The user can Deny (closes the window), ask for a New Code, or
-   Grant Read-only Instead.
+   restart. The user can Deny (closes the window), ask for a new code (the ↻
+   button beside "Expires in" on the screen, the "↻ New code" link on the
+   page), or Grant Read-only Instead (offered only when control was asked
+   for), on either.
 4. The user types the code into the client, which calls `POST /api/v1/pair`
    `{"code": "123456"}`. The response's `name` and `scope` are what was
    granted. The body may repeat `name` and `scope`; if they differ from the
@@ -424,22 +426,60 @@ between request and claim, the claim answers `409` and leaves the code
 unconsumed. The response adds `client_id`, `name` and `scope` to the token and
 fingerprint. Changing a client's scope means pairing the same name again.
 
-The web UI shows the window's grant and, once a client files a request, a
-pending-request panel (name, scope, address) with Deny
-(`POST /api/ha/pair/deny`). It never shows the reissued code: approving a
-request needs someone at the controller. The window state is in
-`GET /api/ha/status` (`pairing_state`: `closed`, `open`, `requested`, or
-`setup` while the window authorizes a credential reset; `pairing_request`:
-name, scope, requested scope, requester address, `replaces_existing`). A
-window opened from the Security screen to reset credentials cannot pair a
-client.
+The web UI shows the window's grant and, once a client files a request, the
+same pending-request panel as the controller's screen, in the same order: name
+and scope, the requester's address, "Replaces <name> (<scope>)", "Enter this
+code in <name>", the reissued code, then "Expires in m:ss" with the new-code
+action beside it, and Grant Read-only Instead and Deny. While a request is
+pending both hide the client list. On the page, clicking the code (or the copy
+icon beside it) copies it and shows "Copied"; the dashboard usually runs over
+plain HTTP, where the Clipboard API is unavailable, so it falls back to
+`execCommand("copy")` and, failing that, selects the code for Ctrl+C. When a
+window this page or screen was showing times out, both say "Code expired" and
+offer "Get a new code", which opens a fresh window with the default grant (a
+client that had filed a request has to file it again).
+An administrator (session or `X-API-Key`) already has full control of the
+controller, so seeing the code adds nothing a person at the unit has that an
+admin does not. Both act on the same window and stay in sync: the screen
+re-reads the code whenever the window's generation changes, and the web UI
+does the same.
+
+Admin API (all `check_api_auth`, never on port 8443; integration tokens get
+`401`):
+
+- `GET /api/ha/pair` — the open integration window: `code`, `generation`,
+  `pairing_state`, `expires_in_seconds` and `pairing_request`, with
+  `Cache-Control: no-store`. `404` when no integration window is open.
+- `POST /api/ha/pair/new-code` — New Code: the old code stops working, the
+  grant and timer stay. Answers like `GET /api/ha/pair`.
+- `POST /api/ha/pair/downgrade` — Grant Read-only Instead: same code, grant
+  becomes `read`. Answers like `GET /api/ha/pair`.
+- `POST /api/ha/pair/deny` — Deny: closes the window.
+
+New Code, Read-only and Deny answer `404` unless a request is pending, as the
+screen only offers them then. The window state is in `GET /api/ha/status`
+(`pairing_state`: `closed`, `open`, `requested`, or `setup` while the window
+authorizes a credential reset; `pairing_generation`, which changes whenever
+the code or grant does; `pairing_request`: name, scope, requested scope,
+requester address, `replaces_existing`; `pairing_expired`, true while no
+window is open and the last integration window ran out of time). The status is polled every second, so
+it never carries the code; the web UI fetches `GET /api/ha/pair` only when
+`pairing_generation` moves. A window opened from the Security screen to reset
+credentials cannot pair a client, and none of these endpoints returns or
+changes its code. The unauthenticated `POST /api/v1/pair/request` never
+returns a code.
 
 The web UI (Settings → Integrations) and the admin API (`X-API-Key` or session) list clients through
 `GET /api/ha/status` (`clients`, `max_clients`) and revoke one with
 `POST /api/ha/revoke {"id": N}`; a revoked client's WebSocket closes. Without a
 body `POST /api/ha/revoke` keeps its old meaning: revoke every client and
-cancel any pairing window. The controller's Integrations screen lists the
-clients read-only; it has no revoke, so one tap can't cut Home Assistant off.
+cancel any pairing window. Both UIs list the clients under "Paired clients"
+with their access and when each was last used ("used 3 min ago", "never
+used"), and a trash button per client that asks "Remove <name>?" / "It stops
+working until it is paired again." before calling the same revoke. The page
+also has a "Remove all…" link (with its own confirmation). The UIs say
+"Remove"; the API keeps the `revoke` names. A client removed on one disappears
+from the other within a second.
 
 Storage: clients live in the NVS blob `ha_clients` (an 8-byte header — format
 version 1, count, reserved, next id — followed by one 86-byte record per client

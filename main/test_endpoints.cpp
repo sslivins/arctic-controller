@@ -126,6 +126,37 @@ static esp_err_t integration_token_delete_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// ?action=save keeps a copy of the paired clients (tokens included);
+// ?action=restore puts that copy back. Lets tests on a shared controller
+// start from an empty table without losing clients they did not create.
+static esp_err_t integration_clients_post_handler(httpd_req_t* req)
+{
+    char query[32] = {};
+    char action[16] = {};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "action", action, sizeof(action)) != ESP_OK) {
+        send_json_error(req, "400 Bad Request", "action must be save or restore");
+        return ESP_OK;
+    }
+    if (strcmp(action, "save") == 0) {
+        if (!auth_mgr_save_integration_clients_for_test()) {
+            send_json_error(req, "500 Internal Server Error", "Could not save the clients");
+            return ESP_OK;
+        }
+    } else if (strcmp(action, "restore") == 0) {
+        if (!auth_mgr_restore_integration_clients_for_test()) {
+            send_json_error(req, "409 Conflict", "No saved clients to restore");
+            return ESP_OK;
+        }
+    } else {
+        send_json_error(req, "400 Bad Request", "action must be save or restore");
+        return ESP_OK;
+    }
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, "{\"ok\":true}");
+    return ESP_OK;
+}
+
 // Decodes %XX and '+' in place.
 static void url_decode_in_place(char* text)
 {
@@ -211,8 +242,30 @@ static esp_err_t integration_token_post_handler(httpd_req_t* req)
 
 static esp_err_t integration_pairing_post_handler(httpd_req_t* req)
 {
+    // ?purpose=setup opens a credential-reset window (as the Security screen
+    // does) instead of an integration one. ?expire=1 instead ends the open
+    // window as if its time ran out.
+    char query[48] = {};
+    char purpose[16] = {};
+    char expire[4] = {};
+    const bool have_query =
+        httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK;
+    if (have_query &&
+        httpd_query_key_value(query, "expire", expire, sizeof(expire)) == ESP_OK &&
+        strcmp(expire, "1") == 0) {
+        setup_pairing_expire_for_test();
+        const setup_pairing_status_t status = setup_pairing_get_status();
+        set_json_content_type(req);
+        httpd_resp_sendstr(req, status.expired ? "{\"expired\":true}"
+                                               : "{\"expired\":false}");
+        return ESP_OK;
+    }
+    const bool setup =
+        have_query &&
+        httpd_query_key_value(query, "purpose", purpose, sizeof(purpose)) == ESP_OK &&
+        strcmp(purpose, "setup") == 0;
     char code[SETUP_PAIRING_CODE_LEN + 1] = {};
-    if (!setup_pairing_start(code)) {
+    if (!(setup ? setup_pairing_start_admin(code) : setup_pairing_start(code))) {
         send_json_error(
             req, "500 Internal Server Error",
             "Could not open integration pairing window");
@@ -3605,6 +3658,14 @@ void test_endpoints_register(httpd_handle_t server)
         .user_ctx = NULL
     };
     reg_test_uri(server, &integration_token_delete_uri);
+
+    httpd_uri_t integration_clients_uri = {
+        .uri = "/api/test/ha-clients",
+        .method = HTTP_POST,
+        .handler = integration_clients_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &integration_clients_uri);
 
     httpd_uri_t integration_pairing_uri = {
         .uri = "/api/test/ha-pairing-window",

@@ -165,8 +165,6 @@ typedef enum {
     STR_HA_PAIRING_DESCRIPTION,
     STR_HA_PAIRING_ACTIVE,
     STR_HA_START_PAIRING,
-    STR_HA_REPAIR,
-    STR_HA_PAIRED_DESCRIPTION,
     STR_HA_CANCEL_PAIRING,
     STR_HA_PAIRING_CODE,
     STR_HA_FINGERPRINT,
@@ -181,9 +179,20 @@ typedef enum {
     STR_HA_REQUEST_FROM,
     STR_HA_REPLACES_EXISTING,
     STR_HA_GRANT_READ_ONLY,
-    STR_HA_NEW_CODE,
     STR_HA_DENY,
     
+    STR_HA_PAIR_NEW,
+    STR_HA_PAIRED_CLIENTS,
+    STR_HA_USED_SECONDS,
+    STR_HA_USED_MINUTES,
+    STR_HA_USED_HOURS,
+    STR_HA_USED_DAYS,
+    STR_HA_NEVER_USED,
+    STR_HA_REMOVE_TITLE,
+    STR_HA_REMOVE_BODY,
+    STR_HA_REMOVE,
+    STR_HA_CODE_EXPIRED,
+    STR_HA_GET_NEW_CODE,
     // ========================================================================
     // Security Panel (Home-Assistant-independent device securing)
     // ========================================================================

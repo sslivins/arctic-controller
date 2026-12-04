@@ -8,7 +8,9 @@ The request-then-code flow itself is in test_pairing_requests.py.
 """
 
 import os
+import sys
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -17,6 +19,9 @@ import requests
 import urllib3
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ha_clients import empty_client_table  # noqa: E402
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -42,13 +47,6 @@ def _bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _revoke_all() -> None:
-    response = _session.delete(f"{BASE_URL}/api/test/ha-token", timeout=10)
-    if response.status_code == 404:
-        pytest.skip("Device firmware does not expose test instrumentation")
-    response.raise_for_status()
-
-
 def _close_window() -> None:
     _session.delete(f"{BASE_URL}/api/ha/pair", headers=_admin(), timeout=10)
 
@@ -56,10 +54,9 @@ def _close_window() -> None:
 @pytest.fixture(autouse=True)
 def _clean_clients():
     _close_window()
-    _revoke_all()
-    yield
-    _close_window()
-    _revoke_all()
+    with empty_client_table(_session, BASE_URL):
+        yield
+        _close_window()
     _session.close()
 
 
@@ -297,3 +294,149 @@ def test_admin_client_list_requires_authentication():
     assert _session.get(f"{BASE_URL}/api/ha/status", timeout=10).status_code == 401
     response = _session.post(f"{BASE_URL}/api/ha/revoke", json={"id": 1}, timeout=10)
     assert response.status_code == 401
+
+
+# --- Approving a request from the web UI / admin API -------------------------
+# An administrator already has full control, so the admin API shows the code a
+# request reissued and offers the device screen's choices (Read-only, New Code,
+# Deny). Unauthenticated callers and integration tokens never see the code.
+
+
+def _pair_window(headers: dict | None = None) -> requests.Response:
+    return _session.get(
+        f"{BASE_URL}/api/ha/pair", headers=_admin() if headers is None else headers,
+        timeout=10,
+    )
+
+
+def _pair_action(action: str, headers: dict | None = None) -> requests.Response:
+    return _session.post(
+        f"{BASE_URL}/api/ha/pair/{action}",
+        headers=_admin() if headers is None else headers, timeout=10,
+    )
+
+
+def test_admin_sees_the_code_a_request_reissued():
+    assert _pair_window().status_code == 404
+    opened = _open_window()
+    window = _pair_window()
+    assert window.status_code == 200
+    assert window.headers.get("Cache-Control") == "no-store"
+    assert window.json()["code"] == opened
+    assert window.json()["pairing_state"] == "open"
+
+    assert _request("BlackDiamondHub", "control").status_code == 202
+    window = _pair_window()
+    assert window.status_code == 200
+    body = window.json()
+    assert body["code"] == _window_code() != opened
+    assert body["pairing_state"] == "requested"
+    assert body["generation"] == _status()["pairing_generation"]
+    grant = body["pairing_request"]
+    assert (grant["name"], grant["scope"], grant["requested_scope"]) == (
+        "BlackDiamondHub", "control", "control")
+    assert grant["requester_ip"]
+    assert "code" not in _status()
+
+    granted = _pair({"code": body["code"], "name": "BlackDiamondHub", "scope": "control"})
+    assert granted.status_code == 200
+    assert granted.json()["scope"] == "control"
+
+
+def test_admin_can_grant_read_only_instead():
+    code = _request_code("Hub", "control")
+    response = _pair_action("downgrade")
+    assert response.status_code == 200
+    assert response.headers.get("Cache-Control") == "no-store"
+    body = response.json()
+    assert body["code"] == code
+    assert (body["pairing_request"]["scope"], body["pairing_request"]["requested_scope"]) == (
+        "read", "control")
+    assert _status()["pairing_request"]["scope"] == "read"
+
+    # The client still names the scope it asked for, and gets read-only.
+    granted = _pair({"code": code, "name": "Hub", "scope": "control"})
+    assert granted.status_code == 200
+    assert granted.json()["scope"] == "read"
+    token = granted.json()["token"]
+    assert _session.put(
+        f"{HA_URL}/api/v1/control/power", headers=_bearer(token),
+        json={"command_id": uuid.uuid4().hex, "on": True}, timeout=10,
+    ).status_code == 403
+
+
+def test_admin_new_code_retires_the_old_one():
+    old = _request_code("Hub", "read")
+    generation = _status()["pairing_generation"]
+    response = _pair_action("new-code")
+    assert response.status_code == 200
+    assert response.headers.get("Cache-Control") == "no-store"
+    fresh = response.json()["code"]
+    assert fresh != old
+    assert fresh == _window_code()
+    assert _status()["pairing_generation"] != generation
+    assert _status()["pairing_request"]["name"] == "Hub"
+
+    assert _pair({"code": old}).status_code == 401
+    granted = _pair({"code": fresh, "name": "Hub", "scope": "read"})
+    assert granted.status_code == 200
+    assert (granted.json()["name"], granted.json()["scope"]) == ("Hub", "read")
+
+
+def test_downgrade_and_new_code_need_a_pending_request():
+    for action in ("downgrade", "new-code"):
+        assert _pair_action(action).status_code == 404, action
+    code = _open_window()
+    for action in ("downgrade", "new-code"):
+        assert _pair_action(action).status_code == 404, action
+    # The default grant is untouched.
+    assert _status()["pairing_request"]["scope"] == "control"
+    assert _window_code() == code
+
+
+def test_pairing_code_is_admin_only():
+    hub = _issue("Hub", "control")["token"]
+    _request_code("Client", "read")
+    for headers in ({}, _bearer(hub), {"X-API-Key": "0" * 64}):
+        assert _pair_window(headers).status_code == 401
+        for action in ("downgrade", "new-code"):
+            assert _pair_action(action, headers).status_code == 401, action
+    # The integration server carries no admin routes.
+    for headers in ({}, _bearer(hub)):
+        response = _session.get(f"{HA_URL}/api/ha/pair", headers=headers, timeout=10)
+        assert response.status_code in (401, 403, 404, 405)
+        assert '"code"' not in response.text
+    assert _status()["pairing_request"]["scope"] == "read"
+
+
+def test_setup_window_code_is_not_exposed():
+    response = _session.post(
+        f"{BASE_URL}/api/test/ha-pairing-window", params={"purpose": "setup"}, timeout=10
+    )
+    response.raise_for_status()
+    code = response.json()["code"]
+    assert _status()["pairing_state"] == "setup"
+    assert _pair_window().status_code == 404
+    for action in ("downgrade", "new-code"):
+        assert _pair_action(action).status_code == 404, action
+    assert _window_code() == code
+    assert _pair({"code": code}).status_code == 403
+
+
+def test_status_says_when_a_code_expired():
+    assert _status()["pairing_expired"] is False
+    _request_code("Hub", "control")
+    response = _session.post(
+        f"{BASE_URL}/api/test/ha-pairing-window", params={"expire": "1"}, timeout=10
+    )
+    response.raise_for_status()
+    assert response.json() == {"expired": True}
+    status = _status()
+    assert (status["pairing_state"], status["pairing_expired"]) == ("closed", True)
+    assert _pair_window().status_code == 404
+
+    # A new window clears it, and so does one that is cancelled.
+    _open_window()
+    assert _status()["pairing_expired"] is False
+    _close_window()
+    assert _status()["pairing_expired"] is False

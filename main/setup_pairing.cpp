@@ -37,6 +37,8 @@ static struct {
     auth_integration_scope_t scope;
     auth_integration_scope_t requested_scope;
     char requester_ip[SETUP_PAIRING_IP_MAX + 1];
+    // The last integration window timed out; see setup_pairing_status_t.
+    bool expired;
 } state = {};
 
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -53,13 +55,17 @@ static void clear_locked(void)
     state.scope = AUTH_INTEGRATION_SCOPE_CONTROL;
     state.requested_scope = AUTH_INTEGRATION_SCOPE_CONTROL;
     state.requester_ip[0] = '\0';
+    state.expired = false;
     state.generation++;
 }
 
 static bool expired_locked(int64_t now_us)
 {
     if (state.active && now_us >= state.deadline_us) {
+        const bool integration =
+            state.purpose == SETUP_PAIRING_PURPOSE_INTEGRATION;
         clear_locked();
+        state.expired = integration;
         return true;
     }
     return false;
@@ -163,17 +169,20 @@ void setup_pairing_cancel(void)
     ESP_LOGI(TAG, "Physical pairing window closed");
 }
 
-setup_pairing_status_t setup_pairing_get_status(void)
+static bool request_pending_locked(void)
+{
+    return integration_open_locked() && state.requested;
+}
+
+static setup_pairing_status_t status_locked(int64_t now_us)
 {
     setup_pairing_status_t result = {};
-    const int64_t now_us = esp_timer_get_time();
-
-    portENTER_CRITICAL(&state_lock);
     expired_locked(now_us);
     result.active = state.active;
     result.failed_attempts = state.failed_attempts;
     result.purpose = state.purpose;
     result.generation = state.generation;
+    result.expired = !state.active && state.expired;
     if (state.active) {
         const int64_t remaining_us = state.deadline_us - now_us;
         result.remaining_seconds =
@@ -190,8 +199,48 @@ setup_pairing_status_t setup_pairing_get_status(void)
     } else {
         result.state = SETUP_PAIRING_STATE_CLOSED;
     }
+    return result;
+}
+
+setup_pairing_status_t setup_pairing_get_status(void)
+{
+    const int64_t now_us = esp_timer_get_time();
+    portENTER_CRITICAL(&state_lock);
+    const setup_pairing_status_t result = status_locked(now_us);
     portEXIT_CRITICAL(&state_lock);
     return result;
+}
+
+void setup_pairing_expire_for_test(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    if (state.active) {
+        state.deadline_us = esp_timer_get_time();
+    }
+    portEXIT_CRITICAL(&state_lock);
+}
+
+bool setup_pairing_copy_integration_code(
+    char* code_out,
+    setup_pairing_status_t* status_out)
+{
+    if (code_out == NULL) {
+        return false;
+    }
+    const int64_t now_us = esp_timer_get_time();
+    portENTER_CRITICAL(&state_lock);
+    const setup_pairing_status_t status = status_locked(now_us);
+    const bool open = status.state != SETUP_PAIRING_STATE_CLOSED;
+    if (open) {
+        memcpy(code_out, state.code, SETUP_PAIRING_CODE_LEN + 1);
+    } else {
+        code_out[0] = '\0';
+    }
+    portEXIT_CRITICAL(&state_lock);
+    if (status_out != NULL) {
+        *status_out = status;
+    }
+    return open;
 }
 
 bool setup_pairing_copy_code(char* code_out, uint32_t* generation_out)
@@ -266,8 +315,7 @@ bool setup_pairing_regenerate(char* code_out)
 {
     char code[SETUP_PAIRING_CODE_LEN + 1];
     portENTER_CRITICAL(&state_lock);
-    expired_locked(esp_timer_get_time());
-    if (!state.active) {
+    if (!request_pending_locked()) {
         portEXIT_CRITICAL(&state_lock);
         return false;
     }
@@ -287,7 +335,7 @@ bool setup_pairing_regenerate(char* code_out)
 bool setup_pairing_downgrade(void)
 {
     portENTER_CRITICAL(&state_lock);
-    const bool open = integration_open_locked();
+    const bool open = request_pending_locked();
     if (open) {
         state.scope = AUTH_INTEGRATION_SCOPE_READ;
         state.generation++;

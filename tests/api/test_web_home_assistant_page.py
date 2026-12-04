@@ -31,9 +31,12 @@ def test_web_ui_has_home_assistant_settings_page() -> None:
 
 def test_web_ui_exposes_pairing_actions() -> None:
     html = _index_html()
-    for action in ("ha-pair", "ha-cancel", "ha-revoke"):
+    for action in ("ha-pair", "ha-cancel", "ha-revoke", "ha-deny", "ha-new-code", "ha-downgrade",
+                   "ha-revoke-client", "copy-ha-code"):
         assert f'data-action="{action}"' in html, action
     assert '/api/ha/pair' in html
+    assert '/api/ha/pair/new-code' in html
+    assert '/api/ha/pair/downgrade' in html
     assert '/api/ha/revoke' in html
 
 
@@ -43,6 +46,10 @@ def test_management_endpoints_are_auth_gated() -> None:
         "ha_manage_status_get_handler",
         "ha_manage_pair_post_handler",
         "ha_manage_pair_cancel_handler",
+        "ha_manage_pair_deny_handler",
+        "ha_manage_pair_get_handler",
+        "ha_manage_pair_downgrade_handler",
+        "ha_manage_pair_new_code_handler",
         "ha_manage_revoke_post_handler",
     )
     for handler in handlers:
@@ -58,8 +65,10 @@ def test_status_endpoint_does_not_return_the_pairing_code() -> None:
     )
     end = source.index("static esp_err_t ha_manage_pair_post_handler(httpd_req_t* req)\n{", start)
     status_body = source[start:end]
-    # The status/read response advertises paired state and pairing_active but
-    # never the code itself — only the explicit pair POST returns a code.
+    # The status/read response is polled every second; it advertises paired
+    # state, pairing_active and pairing_generation but never the code itself.
+    # Only the explicit pair POST and the admin GET /api/ha/pair (no-store)
+    # return a code.
     assert '"pairing_active"' in status_body
     assert '"code"' not in status_body
     assert "setup_pairing_start" not in status_body

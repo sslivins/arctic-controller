@@ -266,6 +266,22 @@ auth_integration_revoke_result_t auth_mgr_revoke_integration_client(
 bool auth_mgr_revoke_integration_token(void);
 
 /**
+ * @brief Test firmware only: keep a copy of the client table (tokens
+ * included) so a test can start from an empty table and put the clients it
+ * found back afterwards. Replaces any earlier copy.
+ * @return false when out of memory.
+ */
+bool auth_mgr_save_integration_clients_for_test(void);
+
+/**
+ * @brief Test firmware only: replace the client table with the saved copy
+ * and drop it. Ids keep counting up, so ids handed out meanwhile are not
+ * reused.
+ * @return false when nothing is saved or the table cannot be written.
+ */
+bool auth_mgr_restore_integration_clients_for_test(void);
+
+/**
  * @brief Strictly validate an integration credential.
  *
  * Unlike the legacy API key helper, this never bypasses authentication based
