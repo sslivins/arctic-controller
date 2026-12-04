@@ -1,0 +1,123 @@
+# UX guidelines
+
+The Arctic Controller has two interfaces that show the same heat pump:
+
+- **Touch screen**: the M5Stack Tab5, 720x1280 portrait, LVGL. Used
+  standing in a mechanical room, often at a glance.
+- **Web dashboard**: `main/web/index.html`, served by the controller. Used
+  from a laptop or a phone.
+
+These are the rules for both. When a rule applies to one interface only,
+it says so. `arctic-ux` owns this file; when a review settles a question
+that will come up again, the answer is added here.
+
+## Principles
+
+1. **Same facts, same words, same colours.** A value, state, fault or
+   event looks and reads the same on both interfaces: same label, same
+   units and precision, same severity colour. If they disagree, one of
+   them is a bug.
+2. **Adapt the layout, not the meaning.** The touch screen is portrait,
+   touch-only and glanceable; the web UI is wide or narrow, mouse or
+   touch. Layout, density and navigation may differ; content and
+   behaviour should not.
+3. **Never show a made-up value.** Show `--` for anything that is
+   unavailable (disconnected, not yet read, sensor missing). Static
+   reference text (names, ranges, help) may still be shown.
+4. **Plain language.** Write for homeowners; keep installer detail one
+   tap or click away.
+
+## Layout and controls
+
+Rolled out screen by screen, starting with the control screen
+(`heatpump_params_screen.cpp`). When you touch a screen, bring it in line
+rather than matching the surrounding legacy layout.
+
+- **Modal actions go in a bottom action bar**, full width, close to the
+  control the user just used. No Save or confirm in a top corner.
+- **Cancel on the left, Save or confirm on the right.**
+- **The primary action stands out, dismiss is quiet.** Save is a filled
+  accent button; Cancel is a ghost or outline button. Leave space between
+  them so a slip can't hit the wrong one.
+- **Buttons have words, not bare icons.** A lone check or cross is
+  ambiguous, especially for irreversible writes such as technician
+  parameters.
+- **Dismissing never commits.** Closing, backing out or tapping outside
+  discards. Only an explicit Save commits.
+- **Touch targets are at least 60 px tall** on the touch screen. On the
+  web UI, `pointer: coarse` layouts get the same generous targets.
+
+## Unavailable and disconnected states
+
+- **Say it once, at screen level.** One banner per screen (for example
+  "Heat pump not connected"), not a note in every widget or dialog.
+- **Disconnected is red text with a warning icon** (`⚠ Heat pump not
+  connected`) in the error colour, the same on every screen and on both
+  interfaces.
+- **Make controls view-only instead of failing.** If an action can't
+  succeed (a write while disconnected), hide or disable it rather than
+  letting the user try and then showing an error.
+- Every new view needs a design for: loading, empty, disconnected,
+  active fault, and demo mode.
+
+## Wording
+
+- Every user-facing string goes through i18n (`main/i18n/`, `i18n.h`) in
+  **English, French and Spanish**. Check layouts in FR and ES: they run
+  longer than EN.
+- Plain, natural wording, not the OEM's terse labels ("Water temperature
+  difference too large", not "Temp. difference too large PT."). Don't
+  abbreviate words to make them fit; change the layout instead.
+- Canadian spelling ("cancelled", "colour"), but prefer words that read
+  naturally in both Canada and the US ("support site", not "support
+  centre").
+- Times follow the device time zone and the user's 12/24 h setting.
+
+## Colour, type and icons
+
+- **Web**: CSS variables `--cp-*` at the top of `index.html`, light and
+  dark themes (`data-theme`, following `prefers-color-scheme`). Accent is
+  Arctic crimson (`#b11f4b` light, `#fd8ea1` dark). Use the variables;
+  never hard-code colours.
+- **Touch screen**: `UI_COLOR_*` in `main/ui_common.h`. Use these
+  constants; never call `lv_color_hex` inline in a screen.
+- **Severity colours** (success, warning, error) mean the same thing on
+  both interfaces. Event tones in the web UI (`eventTones`) mirror
+  `event_log_screen.cpp`; change both together.
+- **Glyphs**: the device fonts are subset. New characters (degree sign,
+  accented letters, symbols) need the fonts regenerated with
+  `main/fonts/regen_*.ps1`. Check screenshots for missing-glyph boxes.
+- Respect `prefers-reduced-motion` on the web UI.
+
+## Testability (touch screen)
+
+- Tag widgets with `lv_obj_set_user_data()` string tags so tests can find
+  them by tag rather than by label text.
+
+## Reviewing a UI change
+
+Every UI change comes with before and after screenshots:
+
+- Touch screen: `/api/screenshot` from the dev controller.
+- Web UI: Playwright, light and dark theme, desktop width and phone width
+  (`max-width: 520px`).
+- At least one non-English language for any new or changed text.
+
+Check alignment, clipping, overflow, contrast, touch target size, units,
+`--` for missing values, and consistency with neighbouring screens and
+the other interface.
+
+## Known gaps
+
+These are existing inconsistencies. Fix them as their own tasks, not as
+part of unrelated work.
+
+- **Two palettes.** The web UI uses the Arctic crimson brand palette;
+  the touch screen uses a navy and cyan palette (`UI_COLOR_ACCENT`
+  `#00d4ff`). Decide whether the device should adopt the brand accent.
+- **Two device palettes.** `main/settings/settings_common.h` defines its
+  own `COLOR_*` set, which differs slightly from `UI_COLOR_*` (for
+  example success `#4caf50` vs `#4ade80`, error `#f44336` vs `#ef4444`).
+  The settings screens should use the shared constants.
+- **Action bar rollout.** Only some dialogs use the bottom action bar so
+  far.
