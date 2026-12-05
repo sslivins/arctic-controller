@@ -431,13 +431,18 @@ NARROW_CLIENTS = [
 
 
 def _assert_no_horizontal_overflow(page: Page):
-    """Nothing scrolls sideways and nothing in the card sticks out of it."""
+    """Nothing scrolls sideways and nothing in the card sticks out of it. On
+    failure the message names what is too wide: the element in the card that
+    needs the most width (its min-content width), and the innermost elements
+    past the right edge of the screen."""
     overflow = page.evaluate("""() => {
       const doc = document.documentElement;
       const list = document.querySelector('.ha-clients');
       const card = document.querySelector('.settings-layout section.card');
       const box = card.getBoundingClientRect();
-      return {
+      const name = el => `${el.tagName.toLowerCase()}${el.className && typeof el.className === 'string'
+          ? '.' + el.className.trim().split(/\\s+/).join('.') : ''} "${(el.textContent || '').trim().slice(0, 24)}"`;
+      const result = {
         page: [doc.scrollWidth, doc.clientWidth],
         list: list ? [list.scrollWidth, list.clientWidth] : null,
         outside: [...card.querySelectorAll('*')]
@@ -446,8 +451,33 @@ def _assert_no_horizontal_overflow(page: Page):
                           return r.width && (r.left < box.left - 0.5 || r.right > box.right + 0.5); })
           .map(el => el.outerHTML.slice(0, 80)),
       };
+      if (doc.scrollWidth > doc.clientWidth) {
+        // The card's widest unbreakable content, measured at min-content width.
+        let widest = null;
+        for (const el of card.querySelectorAll('*')) {
+          if (!el.checkVisibility() || el.closest('svg')) continue;
+          const saved = el.style.width;
+          el.style.width = 'min-content';
+          const w = el.getBoundingClientRect().width;
+          el.style.width = saved;
+          if (!widest || w > widest.width + 0.5) widest = { element: name(el), width: Math.round(w) };
+        }
+        result.widest_in_card = widest;
+        // Innermost elements anywhere on the page that reach past the screen.
+        const past = [...document.body.querySelectorAll('*')]
+          .filter(el => el.checkVisibility() && !el.closest('svg')
+                  && el.getBoundingClientRect().right > doc.clientWidth + 0.5)
+          .filter((el, _, all) => !all.some(o => o !== el && el.contains(o)));
+        result.past_edge = past.slice(0, 6).map(el => {
+          const r = el.getBoundingClientRect();
+          return `${name(el)} ${Math.round(r.width)} px wide, right ${Math.round(r.right)}`;
+        });
+      }
+      return result;
     }""")
-    assert overflow["page"][0] <= overflow["page"][1], overflow
+    assert overflow["page"][0] <= overflow["page"][1], (
+        f"page is {overflow['page'][0]} px wide on a {overflow['page'][1]} px screen; "
+        f"widest in card: {overflow.get('widest_in_card')}; past the edge: {overflow.get('past_edge')}")
     if overflow["list"] is not None:
         assert overflow["list"][0] <= overflow["list"][1], overflow
     assert overflow["outside"] == [], overflow

@@ -405,9 +405,11 @@
     .ha-client-head .badge { margin-left: 8px; vertical-align: 1px; }
     .ha-client-meta { color: var(--cp-text-muted); font-size: 13px; margin-top: 3px; overflow-wrap: anywhere; }
     .ha-client .ha-remove { width: 44px; min-width: 44px; height: 44px; cursor: pointer; }
-    .ha-code-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 14px 0; position: relative; }
-    .ha-code { font: inherit; font-size: 44px; letter-spacing: 12px; color: var(--cp-accent); font-weight: 700; background: none; border: 2px dashed transparent; border-radius: 10px; padding: 2px 4px 2px 16px; cursor: pointer; user-select: all; }
+    .ha-code-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin: 14px 0; position: relative; }
+    /* The code shrinks with a phone's width so it and the copy icon fit on one line, even in wide fonts. */
+    .ha-code { font: inherit; font-size: clamp(32px, 10vw, 44px); letter-spacing: clamp(6px, 2.2vw, 12px); color: var(--cp-accent); font-weight: 700; background: none; border: 2px dashed transparent; border-radius: 10px; padding: 2px 4px 2px clamp(10px, 4vw, 16px); cursor: pointer; user-select: all; }
     .ha-code:hover, .ha-code:focus-visible { border-color: color-mix(in srgb, var(--cp-accent) 60%, transparent); outline: none; }
+    .ha-code.ha-code-wait { cursor: default; user-select: none; border-color: transparent; }
     .ha-copy { cursor: pointer; color: var(--cp-link); }
     .ha-copied { position: absolute; top: -26px; right: 0; background: var(--cp-success, #2ea043); color: #fff; font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 6px; opacity: 0; transition: opacity .15s; pointer-events: none; }
     .ha-copied.show { opacity: 1; }
@@ -2538,7 +2540,7 @@
           ${grant.requester_ip ? `<br><span data-ha-request-from>From ${esc(grant.requester_ip)}</span>` : ""}
           ${replaced ? `<br><span class="ha-replaces" data-ha-request-replaces>Replaces ${esc(replaced.name)} (${scopeLabel(replaced.scope)})</span>` : ""}</div>
           <p class="metric-sub" data-ha-request-hint>Enter this code in ${esc(grant.name)}. Pairing closes after one successful claim.</p>
-          ${code ? codeRow : `<div class="ha-code-row" style="font-size:44px;letter-spacing:12px;color:var(--cp-accent);font-weight:700">------</div>`}
+          ${code ? codeRow : `<div class="ha-code-row"><span class="ha-code ha-code-wait">------</span></div>`}
           <div class="metric-sub ha-expiry">Expires in <span id="ha-clock">${clock}</span> · <button type="button" class="link-btn" data-action="ha-new-code" title="Issue a new code; the current one stops working">↻ New code</button></div>
           <div class="btn-row" style="margin-top:14px">
             ${grant.scope === "control" ? `<button class="btn" data-action="ha-downgrade">Grant Read-only Instead</button>` : ""}
