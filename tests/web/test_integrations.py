@@ -174,6 +174,11 @@ def test_clicking_the_code_copies_it(dashboard_page: Page, base_url: str, api):
     expect(tip).to_have_text("Copied")
     expect(tip).to_have_class(re.compile(r"\bshow\b"))
     assert dashboard_page.evaluate("window.__copied") == [code]
+    # A redraw while "Copied" shows (a status poll, a navigation finishing)
+    # keeps it on screen.
+    dashboard_page.evaluate("render()")
+    expect(dashboard_page.locator("[data-ha-copied]")).to_have_text("Copied")
+    expect(dashboard_page.locator("[data-ha-copied]")).to_have_class(re.compile(r"\bshow\b"))
 
     # The icon beside it, from the keyboard.
     copy_icon = dashboard_page.get_by_role("button", name="Copy code", exact=True)

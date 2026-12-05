@@ -2519,7 +2519,7 @@
       // Click the code (or the icon) to copy it.
       const codeRow = `<div class="ha-code-row"><button type="button" class="ha-code" data-action="copy-ha-code" data-ha-code title="Click to copy" aria-label="Pairing code ${esc(code.split("").join(" "))}, click to copy">${esc(code)}</button>
           <button type="button" class="icon-btn ha-copy" data-action="copy-ha-code" data-ha-copy aria-label="Copy code" title="Copy code"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18q-.825 0-1.412-.587T7 16V4q0-.825.588-1.412T9 2h9q.825 0 1.413.588T20 4v12q0 .825-.587 1.413T18 18zm0-2h9V4H9zm-4 6q-.825 0-1.412-.587T3 20V6h2v14h11v2z"/></svg></button>
-          <span class="ha-copied" data-ha-copied role="status" aria-live="polite"></span></div>`;
+          <span class="ha-copied${haCopiedShowing() ? " show" : ""}" data-ha-copied role="status" aria-live="polite">${haCopiedShowing() ? "Copied" : ""}</span></div>`;
       const requesting = ha.pairing_state === "requested" && grant;
       let body = "", footer = "";
       if (requesting) {
@@ -4508,18 +4508,25 @@
       toast(ok ? success : "Couldn't copy. Select the text and copy it manually.", ok ? "good" : "bad");
     }
     // The pairing code copies in place: a short "Copied" beside it, or, if
-    // the browser refuses, the code is selected for Ctrl+C.
+    // the browser refuses, the code is selected for Ctrl+C. "Copied" lives in
+    // state so a redraw while it shows (a status poll, a navigation finishing)
+    // keeps it on screen.
+    function haCopiedShowing() { return Date.now() < (state.haCopiedUntil || 0); }
     async function copyHaCode() {
       const codeEl = document.querySelector("[data-ha-code]");
-      const tip = document.querySelector("[data-ha-copied]");
       const ok = await writeClipboard(state.ha.code || "");
       if (ok) {
+        state.haCopiedUntil = Date.now() + 1500;
+        const tip = document.querySelector("[data-ha-copied]");
         if (tip) {
           tip.textContent = "Copied";
           tip.classList.add("show");
-          clearTimeout(state.haCopiedTimer);
-          state.haCopiedTimer = setTimeout(() => tip.classList.remove("show"), 1500);
         }
+        clearTimeout(state.haCopiedTimer);
+        state.haCopiedTimer = setTimeout(() => {
+          state.haCopiedUntil = 0;
+          document.querySelector("[data-ha-copied]")?.classList.remove("show");
+        }, 1500);
         return;
       }
       if (codeEl) {
