@@ -2594,7 +2594,8 @@
     function haClientDate(epoch) {
       if (!(Number(epoch) > 0)) return "--";
       const p = ctlParts(Number(epoch));
-      return `${monthNames[p.mo]} ${p.d}`;
+      const day = `${monthNames[p.mo]} ${p.d}`;
+      return p.y === ctlParts(nowEpoch()).y ? day : `${day}, ${p.y}`;
     }
     function haClientsTable(clients) {
       if (!clients.length) return "";

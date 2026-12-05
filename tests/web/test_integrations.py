@@ -167,7 +167,7 @@ def test_clicking_the_code_copies_it(dashboard_page: Page, base_url: str, api):
     dashboard_page.evaluate(_STUB_CLIPBOARD, True)
     code_button = dashboard_page.locator("[data-ha-code]")
     expect(code_button).to_have_attribute("title", "Click to copy")
-    assert code_button.evaluate("el => getComputedStyle(el).cursor") == "pointer"
+    expect(code_button).to_have_css("cursor", "pointer")
 
     code_button.click()
     tip = dashboard_page.locator("[data-ha-copied]")
@@ -308,6 +308,47 @@ def test_paired_time_uses_the_controller_clock(controller_zone, base_url: str, a
         api.delete(f"{base_url}/api/test/ha-token", timeout=10)
 
 
+def test_paired_date_from_an_earlier_year_shows_the_year(controller_zone, base_url: str, api):
+    """A client paired in an earlier year reads "Paired Jan 15, 2025", so it
+    can't be mistaken for one paired this year; this year's stays "Paired Jan 15"."""
+    for name in ("Old Hub", "New Hub"):
+        issued = api.post(f"{base_url}/api/test/ha-token",
+                          params={"name": name, "scope": "read"}, timeout=10)
+        if issued.status_code == 404:
+            pytest.skip("Device firmware does not expose test instrumentation")
+        issued.raise_for_status()
+    try:
+        tokyo = dt.timezone(dt.timedelta(hours=9))
+        year = dt.datetime.now(tokyo).year
+        # The firmware sets created_at when a client pairs, so the earlier
+        # year is put on the status the page reads.
+        old = int(dt.datetime(year - 1, 1, 15, 12, tzinfo=tokyo).timestamp())
+
+        def backdate(route):
+            response = route.fetch()
+            body = response.json()
+            for client in body.get("clients", []):
+                if client["name"] == "Old Hub":
+                    client["created_at"] = old
+            route.fulfill(response=response, json=body)
+
+        page = controller_zone("JST-9")
+        page.route("**/api/ha/status", backdate)
+        open_settings(page, "Integrations")
+        new = api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"]
+        new_at = dt.datetime.fromtimestamp(
+            next(c["created_at"] for c in new if c["name"] == "New Hub"), tokyo)
+
+        def paired(name):
+            row = page.locator("[data-ha-client]", has=page.locator("strong", has_text=name))
+            return row.locator("[data-ha-paired]")
+
+        expect(paired("Old Hub")).to_have_text(f"Paired Jan 15, {year - 1}", timeout=10000)
+        expect(paired("New Hub")).to_have_text(f"Paired {new_at:%b} {new_at.day}")
+    finally:
+        api.delete(f"{base_url}/api/test/ha-token", timeout=10)
+
+
 # The longest name a client may have (AUTH_INTEGRATION_NAME_MAX, 32 bytes),
 # and one with no spaces, which can only break mid-word.
 NARROW_CLIENTS = [
@@ -365,6 +406,10 @@ def test_integrations_fit_a_phone(dashboard_page: Page, base_url: str, api):
                  headers={"Authorization": f"Bearer {tokens[used]}"}).raise_for_status()
     try:
         page = dashboard_page
+        # A controllable clock, so the "Last used" time can be moved on.
+        page.clock.install()
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_selector(".hp-status:not(.loading)", timeout=15000)
         page.set_viewport_size({"width": 360, "height": 740})
         # On a phone the settings list drills into one section.
         page.locator('button[aria-label="Settings"]').click()
@@ -382,11 +427,29 @@ def test_integrations_fit_a_phone(dashboard_page: Page, base_url: str, api):
                 "Read-only" if scope == "read" else "Control")
             expect(row.locator("[data-ha-paired]")).to_have_text(
                 re.compile(r"^Paired [A-Z][a-z]{2} \d{1,2}$"))
-            box = row.get_by_role("button", name=f"Remove {name}", exact=True).bounding_box()
-            assert box["width"] >= 44 and box["height"] >= 44, box
+        # The list re-renders when the status refreshes, so the buttons and
+        # the page width are measured together in one snapshot of the DOM,
+        # once every row's button has laid out.
+        snapshot = page.wait_for_function("""(count) => {
+          const doc = document.documentElement;
+          const buttons = [...document.querySelectorAll(
+              '.ha-clients [data-action="ha-revoke-client"]')]
+            .filter(b => b.checkVisibility())
+            .map(b => { const r = b.getBoundingClientRect();
+                        return {name: b.dataset.clientName, width: r.width, height: r.height}; });
+          if (buttons.length !== count || buttons.some(b => !b.width)) return null;
+          return {buttons, page: [doc.scrollWidth, doc.clientWidth]};
+        }""", arg=len(NARROW_CLIENTS), timeout=10000).json_value()
+        assert snapshot["page"][0] <= snapshot["page"][1], snapshot
+        assert {b["name"] for b in snapshot["buttons"]} == {n for n, _ in NARROW_CLIENTS}, snapshot
+        for b in snapshot["buttons"]:
+            assert b["width"] >= 44 and b["height"] >= 44, snapshot
         last_used = _client_row(page, used).locator("[data-ha-last-used]")
         expect(last_used).to_have_text(re.compile(r"^Last used \d+ s ago$"))
         expect(last_used).to_have_attribute("title", re.compile(r"\d:\d\d"))
+        # Time moves on: the same row reads in minutes, still "Last used".
+        page.clock.fast_forward("02:00")
+        expect(last_used).to_have_text(re.compile(r"^Last used [23] min ago$"))
         expect(_client_row(page, "Logger").locator("[data-ha-last-used]")).to_have_text("Never used")
 
         # Removing from a stacked row still works.
