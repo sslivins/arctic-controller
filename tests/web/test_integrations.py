@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 import requests
 import urllib3
+from urllib.parse import urlsplit
 from playwright.sync_api import Page, expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -225,10 +226,10 @@ def test_remove_one_client_from_its_row(dashboard_page: Page, base_url: str, api
              params={"name": "Other Hub", "scope": "control"}, timeout=10).raise_for_status()
     try:
         open_settings(dashboard_page, "Integrations")
-        rows = dashboard_page.locator(".ha-clients tbody tr")
+        rows = dashboard_page.locator(".ha-clients [data-ha-client]")
         expect(rows).to_have_count(2, timeout=10000)
         row = rows.filter(has_text=CLIENT)
-        expect(row.locator("[data-ha-last-used]")).to_have_text("Never")
+        expect(row.locator("[data-ha-last-used]")).to_have_text("Never used")
         expect(dashboard_page.get_by_role("button", name="Pair a new integration")).to_be_visible()
         remove = row.get_by_role("button", name=f"Remove {CLIENT}")
 
@@ -300,6 +301,109 @@ def test_paired_time_uses_the_controller_clock(controller_zone, base_url: str, a
         day = f"{at:%b} {at.day}"
         expected = {f"{day}, {at.hour:02}:{at.minute:02}",
                     f"{day}, {at.hour % 12 or 12}:{at.minute:02} {'AM' if at.hour < 12 else 'PM'}"}
-        assert row.locator("td").nth(2).inner_text() in expected
+        paired = row.locator("[data-ha-paired]")
+        expect(paired).to_have_text(f"Paired {day}")
+        assert paired.get_attribute("title") in expected
+    finally:
+        api.delete(f"{base_url}/api/test/ha-token", timeout=10)
+
+
+# The longest name a client may have (AUTH_INTEGRATION_NAME_MAX, 32 bytes),
+# and one with no spaces, which can only break mid-word.
+NARROW_CLIENTS = [
+    ("Home Assistant Mechanical Room 1", "control"),
+    ("EnergyMonitorUpstairsHallway0123", "read"),
+    ("Logger", "read"),
+    ("Hub", "control"),
+]
+
+
+def _assert_no_horizontal_overflow(page: Page):
+    """Nothing scrolls sideways and nothing in the card sticks out of it."""
+    overflow = page.evaluate("""() => {
+      const doc = document.documentElement;
+      const list = document.querySelector('.ha-clients');
+      const card = document.querySelector('.settings-layout section.card');
+      const box = card.getBoundingClientRect();
+      return {
+        page: [doc.scrollWidth, doc.clientWidth],
+        list: list ? [list.scrollWidth, list.clientWidth] : null,
+        outside: [...card.querySelectorAll('*')]
+          .filter(el => el.checkVisibility())
+          .filter(el => { const r = el.getBoundingClientRect();
+                          return r.width && (r.left < box.left - 0.5 || r.right > box.right + 0.5); })
+          .map(el => el.outerHTML.slice(0, 80)),
+      };
+    }""")
+    assert overflow["page"][0] <= overflow["page"][1], overflow
+    if overflow["list"] is not None:
+        assert overflow["list"][0] <= overflow["list"][1], overflow
+    assert overflow["outside"] == [], overflow
+
+
+def _client_row(page: Page, name: str):
+    return page.locator(".ha-clients [data-ha-client]").filter(
+        has=page.get_by_text(name, exact=True))
+
+
+def test_integrations_fit_a_phone(dashboard_page: Page, base_url: str, api):
+    """At 360 px the paired clients stack (name + access, then the dates)
+    instead of a five-column table, so nothing scrolls sideways (#421)."""
+    tokens = {}
+    for name, scope in NARROW_CLIENTS:
+        issued = api.post(f"{base_url}/api/test/ha-token",
+                          params={"name": name, "scope": scope}, timeout=10)
+        if issued.status_code == 404:
+            pytest.skip("Device firmware does not expose test instrumentation")
+        issued.raise_for_status()
+        tokens[name] = issued.json()["token"]
+    # One client calls the Home Assistant server, so it has a relative
+    # "Last used" time.
+    ha_url = os.environ.get("ARCTIC_HA_URL", f"https://{urlsplit(base_url).hostname}:8443")
+    used = NARROW_CLIENTS[0][0]
+    requests.get(f"{ha_url}/api/v1/capabilities", verify=False, timeout=10,
+                 headers={"Authorization": f"Bearer {tokens[used]}"}).raise_for_status()
+    try:
+        page = dashboard_page
+        page.set_viewport_size({"width": 360, "height": 740})
+        # On a phone the settings list drills into one section.
+        page.locator('button[aria-label="Settings"]').click()
+        page.locator('.settings-nav [data-settings="home_assistant"]').click()
+        expect(page.locator(".settings-nav")).to_be_hidden()
+        page.locator(".settings-layout .spinner").wait_for(state="detached", timeout=30000)
+        rows = page.locator(".ha-clients [data-ha-client]")
+        expect(rows).to_have_count(len(NARROW_CLIENTS), timeout=10000)
+        _assert_no_horizontal_overflow(page)
+
+        for name, scope in NARROW_CLIENTS:
+            row = _client_row(page, name)
+            expect(row).to_have_count(1)
+            expect(row.locator("[data-ha-scope]")).to_have_text(
+                "Read-only" if scope == "read" else "Control")
+            expect(row.locator("[data-ha-paired]")).to_have_text(
+                re.compile(r"^Paired [A-Z][a-z]{2} \d{1,2}$"))
+            box = row.get_by_role("button", name=f"Remove {name}", exact=True).bounding_box()
+            assert box["width"] >= 44 and box["height"] >= 44, box
+        last_used = _client_row(page, used).locator("[data-ha-last-used]")
+        expect(last_used).to_have_text(re.compile(r"^Last used \d+ s ago$"))
+        expect(last_used).to_have_attribute("title", re.compile(r"\d:\d\d"))
+        expect(_client_row(page, "Logger").locator("[data-ha-last-used]")).to_have_text("Never used")
+
+        # Removing from a stacked row still works.
+        _client_row(page, "Hub").get_by_role("button", name="Remove Hub", exact=True).click()
+        dialog = _confirm_dialog(page)
+        with page.expect_response("**/api/ha/revoke"):
+            dialog.get_by_role("button", name="Remove", exact=True).click()
+        expect(rows).to_have_count(len(NARROW_CLIENTS) - 1)
+        names = {c["name"] for c in api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"]}
+        assert names == {name for name, _ in NARROW_CLIENTS} - {"Hub"}
+        _assert_no_horizontal_overflow(page)
+
+        # The pairing code fits too.
+        with page.expect_response(
+                lambda r: r.url.endswith("/api/ha/pair") and r.request.method == "POST"):
+            page.get_by_role("button", name="Pair a new integration").click()
+        expect(page.locator("[data-ha-code]")).to_have_text(re.compile(r"^\d{6}$"))
+        _assert_no_horizontal_overflow(page)
     finally:
         api.delete(f"{base_url}/api/test/ha-token", timeout=10)

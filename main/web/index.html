@@ -396,11 +396,15 @@
     .en-detail h3 { margin: 18px 0 8px; font-size: 16px; }
     .en-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 8px; flex: none; }
     .en-table-wrap { overflow-x: auto; }
-    .ha-clients-wrap { overflow-x: auto; }
-    .ha-clients { width: 100%; border-collapse: collapse; font-size: 14px; }
-    .ha-clients th { text-align: left; color: var(--cp-text-muted); font-weight: 600; font-size: 13px; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
-    .ha-clients td { padding: 8px; border-bottom: 1px solid var(--cp-border); }
-    .ha-clients td:last-child { text-align: right; }
+    /* Paired clients: one stacked row each at every width, like the
+       controller's list. Name + access on top, dates muted below. */
+    .ha-clients { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--cp-border); }
+    .ha-client { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--cp-border); }
+    .ha-client-main { flex: 1; min-width: 0; }
+    .ha-client-head strong { overflow-wrap: anywhere; }
+    .ha-client-head .badge { margin-left: 8px; vertical-align: 1px; }
+    .ha-client-meta { color: var(--cp-text-muted); font-size: 13px; margin-top: 3px; overflow-wrap: anywhere; }
+    .ha-client .ha-remove { width: 44px; min-width: 44px; height: 44px; cursor: pointer; }
     .ha-code-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 14px 0; position: relative; }
     .ha-code { font: inherit; font-size: 44px; letter-spacing: 12px; color: var(--cp-accent); font-weight: 700; background: none; border: 2px dashed transparent; border-radius: 10px; padding: 2px 4px 2px 16px; cursor: pointer; user-select: all; }
     .ha-code:hover, .ha-code:focus-visible { border-color: color-mix(in srgb, var(--cp-accent) 60%, transparent); outline: none; }
@@ -2582,12 +2586,29 @@
       if (age < 86400) return `${Math.floor(age / 3600)} h ago`;
       return `${Math.floor(age / 86400)} d ago`;
     }
+    // "Last used 3 min ago" or "Never used"; the 1 s refresher reuses it.
+    function haLastUsedText(epoch) {
+      return epoch ? `Last used ${haRelativeTime(epoch)}` : "Never used";
+    }
+    // "Dec 5" on the controller's clock; the full date and time go in a tooltip.
+    function haClientDate(epoch) {
+      if (!(Number(epoch) > 0)) return "--";
+      const p = ctlParts(Number(epoch));
+      return `${monthNames[p.mo]} ${p.d}`;
+    }
     function haClientsTable(clients) {
       if (!clients.length) return "";
-      const rows = clients.map(c => `<tr data-ha-client="${esc(c.id)}"><td><strong>${esc(c.name)}</strong></td><td>${c.scope === "read" ? "Read-only" : "Control"}</td><td>${haClientTime(c.created_at)}</td><td data-ha-last-used="${Number(c.last_used_at) || 0}" title="${esc(haClientTime(c.last_used_at))}">${haRelativeTime(c.last_used_at)}</td>
-          <td><button type="button" class="icon-btn ha-remove" data-action="ha-revoke-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" aria-label="Remove ${esc(c.name)}" title="Remove"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21q-.825 0-1.412-.587T5 19V6H4V4h5V3h6v1h5v2h-1v13q0 .825-.587 1.413T17 21zM17 6H7v13h10zM9 17h2V8H9zm4 0h2V8h-2z"/></svg></button></td></tr>`).join("");
+      const rows = clients.map(c => {
+        const used = Number(c.last_used_at) || 0;
+        return `<li class="ha-client" data-ha-client="${esc(c.id)}">
+          <div class="ha-client-main">
+            <div class="ha-client-head"><strong>${esc(c.name)}</strong><span class="badge" data-ha-scope>${c.scope === "read" ? "Read-only" : "Control"}</span></div>
+            <div class="ha-client-meta"><span data-ha-paired title="${esc(haClientTime(c.created_at))}">Paired ${haClientDate(c.created_at)}</span> · <span data-ha-last-used="${used}" title="${used ? esc(haClientTime(used)) : ""}">${haLastUsedText(used)}</span></div>
+          </div>
+          <button type="button" class="icon-btn ha-remove" data-action="ha-revoke-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" aria-label="Remove ${esc(c.name)}" title="Remove"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21q-.825 0-1.412-.587T5 19V6H4V4h5V3h6v1h5v2h-1v13q0 .825-.587 1.413T17 21zM17 6H7v13h10zM9 17h2V8H9zm4 0h2V8h-2z"/></svg></button></li>`;
+      }).join("");
       return `<h3 style="margin-top:18px">Paired clients</h3>
-        <div class="ha-clients-wrap"><table class="ha-clients"><thead><tr><th>Name</th><th>Access</th><th>Paired</th><th>Last used</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+        <ul class="ha-clients">${rows}</ul>`;
     }
     const perfSlots = [["supply", "Heat Pump Supply"], ["return", "Heat Pump Return"]];
     const perfFluids = [["water", "Water"], ["propylene_glycol", "Propylene glycol"], ["ethylene_glycol", "Ethylene glycol"]];
@@ -3843,7 +3864,7 @@
             clockEl.textContent = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
           }
           document.querySelectorAll("[data-ha-last-used]").forEach(td => {
-            const text = haRelativeTime(Number(td.dataset.haLastUsed));
+            const text = haLastUsedText(Number(td.dataset.haLastUsed));
             if (td.textContent !== text) td.textContent = text;
           });
         } catch (_) {}
