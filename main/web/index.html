@@ -3714,6 +3714,8 @@
     function render() {
       // "toggle" is dispatched async, so a render right after a click would otherwise lose the open fold.
       document.querySelectorAll("details[data-fold]").forEach(d => { state.folds[d.dataset.fold] = d.open; });
+      // A pairing code the user had selected for Ctrl+C stays selected.
+      const haSelected = haCodeSelection();
       if (!state.auth.checked) {
         $("#app").innerHTML = `<div class="login"><div class="spinner"></div></div>`;
         return;
@@ -3728,6 +3730,7 @@
         history: historyPage, energy: energyPage, faults: faultsPage, settings: settingsPage };
       updateDocumentTitle();
       $("#app").innerHTML = shell((pages[state.route] || homePage)());
+      if (haSelected) restoreHaCodeSelection(haSelected);
       if (state.route === "home") homeMount();
       if (state.route === "history") histMount();
       if (state.route === "energy") energyMount();
@@ -4508,15 +4511,37 @@
       toast(ok ? success : "Couldn't copy. Select the text and copy it manually.", ok ? "good" : "bad");
     }
     // The pairing code copies in place: a short "Copied" beside it, or, if
-    // the browser refuses, the code is selected for Ctrl+C. "Copied" lives in
-    // state so a redraw while it shows (a status poll, a navigation finishing)
-    // keeps it on screen.
-    function haCopiedShowing() { return Date.now() < (state.haCopiedUntil || 0); }
+    // the browser refuses, the code is selected for Ctrl+C. Both outlast a
+    // redraw (a status poll, a navigation finishing) while the code is the
+    // same: "Copied" is kept in state for the code it was shown for, and
+    // render() puts the selection back if it was still on the code.
+    function haCopiedShowing() {
+      const c = state.haCopied;
+      return !!c && !!state.ha?.code && c.code === state.ha.code && Date.now() < c.until;
+    }
+    function selectHaCode(el) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges(); sel.addRange(range);
+    }
+    // The code, if the page's selection is exactly the pairing code.
+    function haCodeSelection() {
+      const el = document.querySelector("[data-ha-code]");
+      const sel = window.getSelection();
+      if (!el || !sel || sel.isCollapsed || !el.contains(sel.anchorNode) || !el.contains(sel.focusNode)) return null;
+      const code = el.textContent.trim();
+      return code && sel.toString().trim() === code ? code : null;
+    }
+    function restoreHaCodeSelection(code) {
+      const el = document.querySelector("[data-ha-code]");
+      if (code && el && el.textContent.trim() === code) selectHaCode(el);
+    }
     async function copyHaCode() {
-      const codeEl = document.querySelector("[data-ha-code]");
-      const ok = await writeClipboard(state.ha.code || "");
+      const code = state.ha.code || "";
+      const ok = await writeClipboard(code);
       if (ok) {
-        state.haCopiedUntil = Date.now() + 1500;
+        state.haCopied = { code, until: Date.now() + 1500 };
         const tip = document.querySelector("[data-ha-copied]");
         if (tip) {
           tip.textContent = "Copied";
@@ -4524,17 +4549,14 @@
         }
         clearTimeout(state.haCopiedTimer);
         state.haCopiedTimer = setTimeout(() => {
-          state.haCopiedUntil = 0;
+          state.haCopied = null;
           document.querySelector("[data-ha-copied]")?.classList.remove("show");
         }, 1500);
         return;
       }
-      if (codeEl) {
-        const range = document.createRange();
-        range.selectNodeContents(codeEl);
-        const sel = window.getSelection();
-        sel.removeAllRanges(); sel.addRange(range);
-      }
+      // Look the code up after the await: a redraw may have replaced it.
+      const codeEl = document.querySelector("[data-ha-code]");
+      if (codeEl) selectHaCode(codeEl);
       toast("Press Ctrl+C to copy the selected code", "bad");
     }
     // An install this page started. It survives the reload that follows the restart (the new

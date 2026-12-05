@@ -197,6 +197,49 @@ def test_code_is_selected_when_copying_is_refused(dashboard_page: Page, base_url
     expect(dashboard_page.locator("[data-ha-copied]")).not_to_have_class(re.compile(r"\bshow\b"))
     expect(dashboard_page.get_by_text("Press Ctrl+C to copy the selected code")).to_be_visible()
 
+    # A redraw while the code is the same keeps it selected for Ctrl+C...
+    selected = "code => window.getSelection().toString().trim() === code"
+    dashboard_page.evaluate("render()")
+    assert dashboard_page.evaluate(selected, code)
+    # ...but a code the user has deselected isn't selected again.
+    dashboard_page.evaluate("window.getSelection().removeAllRanges(); render()")
+    assert dashboard_page.evaluate("window.getSelection().toString()") == ""
+
+
+def test_copied_does_not_carry_over_to_a_new_code(dashboard_page: Page, base_url: str, api):
+    """"Copied" belongs to the code that was copied: a new code issued while
+    it shows comes up without it."""
+    page = dashboard_page
+    # The page's clock stops once "Copied" shows, so it can't simply time out.
+    page.clock.install()
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_selector(".hp-status:not(.loading)", timeout=15000)
+    # A pending request has "↻ New code" beside the expiry.
+    requested = api.post(f"{base_url}/api/test/ha-pairing-request",
+                         params={"name": CLIENT, "scope": "read", "ip": "192.0.2.77"}, timeout=10)
+    if requested.status_code == 404:
+        pytest.skip("Device firmware does not expose test instrumentation")
+    requested.raise_for_status()
+    open_settings(page, "Integrations")
+    code = _screen_code(api, base_url)
+    expect(page.locator("[data-ha-code]")).to_have_text(code, timeout=10000)
+    page.evaluate(_STUB_CLIPBOARD, True)
+    page.locator("[data-ha-code]").click()
+    tip = page.locator("[data-ha-copied]")
+    expect(tip).to_have_class(re.compile(r"\bshow\b"))
+    now_ms = page.evaluate("Date.now()")
+    page.clock.pause_at(dt.datetime.fromtimestamp(now_ms / 1000 + 0.01, dt.timezone.utc))
+
+    with page.expect_response("**/api/ha/pair/new-code"):
+        page.locator(".ha-expiry").get_by_role("button", name="↻ New code").click()
+    fresh = _screen_code(api, base_url)
+    assert fresh != code
+    expect(page.locator("[data-ha-code]")).to_have_text(fresh)
+    # Still inside the old code's "Copied" time, so only the code change hides it.
+    assert page.evaluate("Date.now() < state.haCopied.until")
+    expect(tip).not_to_have_class(re.compile(r"\bshow\b"))
+    expect(tip).to_have_text("")
+
 
 def test_expired_code_offers_a_new_one(dashboard_page: Page, base_url: str, api):
     old = _open_window_on_page(dashboard_page, api, base_url)
