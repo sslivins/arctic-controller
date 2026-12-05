@@ -44,8 +44,10 @@ rather than matching the surrounding legacy layout.
   parameters.
 - **Dismissing never commits.** Closing, backing out or tapping outside
   discards. Only an explicit Save commits.
-- **Touch targets are at least 60 px tall** on the touch screen. On the
-  web UI, `pointer: coarse` layouts get the same generous targets.
+- **Touch targets are at least 60 px tall on the touch screen.**
+- **Web touch targets are at least 44 CSS px** (buttons, icon buttons,
+  inputs) in `pointer: coarse` layouts, the same size used across the
+  page. The 60 px device rule does not carry over to the web UI.
 - **Web lists stack instead of scrolling sideways.** A list of items with
   several facts each (clients, sensors, events) is one stacked row per
   item at every width: the name and a status badge on top, details muted
