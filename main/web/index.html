@@ -396,14 +396,20 @@
     .en-detail h3 { margin: 18px 0 8px; font-size: 16px; }
     .en-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 8px; flex: none; }
     .en-table-wrap { overflow-x: auto; }
-    .ha-clients-wrap { overflow-x: auto; }
-    .ha-clients { width: 100%; border-collapse: collapse; font-size: 14px; }
-    .ha-clients th { text-align: left; color: var(--cp-text-muted); font-weight: 600; font-size: 13px; padding: 6px 8px; border-bottom: 1px solid var(--cp-border); white-space: nowrap; }
-    .ha-clients td { padding: 8px; border-bottom: 1px solid var(--cp-border); }
-    .ha-clients td:last-child { text-align: right; }
-    .ha-code-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 14px 0; position: relative; }
-    .ha-code { font: inherit; font-size: 44px; letter-spacing: 12px; color: var(--cp-accent); font-weight: 700; background: none; border: 2px dashed transparent; border-radius: 10px; padding: 2px 4px 2px 16px; cursor: pointer; user-select: all; }
+    /* Paired clients: one stacked row each at every width, like the
+       controller's list. Name + access on top, dates muted below. */
+    .ha-clients { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--cp-border); }
+    .ha-client { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--cp-border); }
+    .ha-client-main { flex: 1; min-width: 0; }
+    .ha-client-head strong { overflow-wrap: anywhere; }
+    .ha-client-head .badge { margin-left: 8px; vertical-align: 1px; }
+    .ha-client-meta { color: var(--cp-text-muted); font-size: 13px; margin-top: 3px; overflow-wrap: anywhere; }
+    .ha-client .ha-remove { width: 44px; min-width: 44px; height: 44px; cursor: pointer; }
+    .ha-code-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin: 14px 0; position: relative; }
+    /* The code shrinks with a phone's width so it and the copy icon fit on one line, even in wide fonts. */
+    .ha-code { font: inherit; font-size: clamp(32px, 10vw, 44px); letter-spacing: clamp(6px, 2.2vw, 12px); color: var(--cp-accent); font-weight: 700; background: none; border: 2px dashed transparent; border-radius: 10px; padding: 2px 4px 2px clamp(10px, 4vw, 16px); cursor: pointer; user-select: all; }
     .ha-code:hover, .ha-code:focus-visible { border-color: color-mix(in srgb, var(--cp-accent) 60%, transparent); outline: none; }
+    .ha-code.ha-code-wait { cursor: default; user-select: none; border-color: transparent; }
     .ha-copy { cursor: pointer; color: var(--cp-link); }
     .ha-copied { position: absolute; top: -26px; right: 0; background: var(--cp-success, #2ea043); color: #fff; font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 6px; opacity: 0; transition: opacity .15s; pointer-events: none; }
     .ha-copied.show { opacity: 1; }
@@ -2515,7 +2521,7 @@
       // Click the code (or the icon) to copy it.
       const codeRow = `<div class="ha-code-row"><button type="button" class="ha-code" data-action="copy-ha-code" data-ha-code title="Click to copy" aria-label="Pairing code ${esc(code.split("").join(" "))}, click to copy">${esc(code)}</button>
           <button type="button" class="icon-btn ha-copy" data-action="copy-ha-code" data-ha-copy aria-label="Copy code" title="Copy code"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18q-.825 0-1.412-.587T7 16V4q0-.825.588-1.412T9 2h9q.825 0 1.413.588T20 4v12q0 .825-.587 1.413T18 18zm0-2h9V4H9zm-4 6q-.825 0-1.412-.587T3 20V6h2v14h11v2z"/></svg></button>
-          <span class="ha-copied" data-ha-copied role="status" aria-live="polite"></span></div>`;
+          <span class="ha-copied${haCopiedShowing() ? " show" : ""}" data-ha-copied role="status" aria-live="polite">${haCopiedShowing() ? "Copied" : ""}</span></div>`;
       const requesting = ha.pairing_state === "requested" && grant;
       let body = "", footer = "";
       if (requesting) {
@@ -2534,7 +2540,7 @@
           ${grant.requester_ip ? `<br><span data-ha-request-from>From ${esc(grant.requester_ip)}</span>` : ""}
           ${replaced ? `<br><span class="ha-replaces" data-ha-request-replaces>Replaces ${esc(replaced.name)} (${scopeLabel(replaced.scope)})</span>` : ""}</div>
           <p class="metric-sub" data-ha-request-hint>Enter this code in ${esc(grant.name)}. Pairing closes after one successful claim.</p>
-          ${code ? codeRow : `<div class="ha-code-row" style="font-size:44px;letter-spacing:12px;color:var(--cp-accent);font-weight:700">------</div>`}
+          ${code ? codeRow : `<div class="ha-code-row"><span class="ha-code ha-code-wait">------</span></div>`}
           <div class="metric-sub ha-expiry">Expires in <span id="ha-clock">${clock}</span> · <button type="button" class="link-btn" data-action="ha-new-code" title="Issue a new code; the current one stops working">↻ New code</button></div>
           <div class="btn-row" style="margin-top:14px">
             ${grant.scope === "control" ? `<button class="btn" data-action="ha-downgrade">Grant Read-only Instead</button>` : ""}
@@ -2582,12 +2588,30 @@
       if (age < 86400) return `${Math.floor(age / 3600)} h ago`;
       return `${Math.floor(age / 86400)} d ago`;
     }
+    // "Last used 3 min ago" or "Never used"; the 1 s refresher reuses it.
+    function haLastUsedText(epoch) {
+      return epoch ? `Last used ${haRelativeTime(epoch)}` : "Never used";
+    }
+    // "Dec 5" on the controller's clock; the full date and time go in a tooltip.
+    function haClientDate(epoch) {
+      if (!(Number(epoch) > 0)) return "--";
+      const p = ctlParts(Number(epoch));
+      const day = `${monthNames[p.mo]} ${p.d}`;
+      return p.y === ctlParts(nowEpoch()).y ? day : `${day}, ${p.y}`;
+    }
     function haClientsTable(clients) {
       if (!clients.length) return "";
-      const rows = clients.map(c => `<tr data-ha-client="${esc(c.id)}"><td><strong>${esc(c.name)}</strong></td><td>${c.scope === "read" ? "Read-only" : "Control"}</td><td>${haClientTime(c.created_at)}</td><td data-ha-last-used="${Number(c.last_used_at) || 0}" title="${esc(haClientTime(c.last_used_at))}">${haRelativeTime(c.last_used_at)}</td>
-          <td><button type="button" class="icon-btn ha-remove" data-action="ha-revoke-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" aria-label="Remove ${esc(c.name)}" title="Remove"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21q-.825 0-1.412-.587T5 19V6H4V4h5V3h6v1h5v2h-1v13q0 .825-.587 1.413T17 21zM17 6H7v13h10zM9 17h2V8H9zm4 0h2V8h-2z"/></svg></button></td></tr>`).join("");
+      const rows = clients.map(c => {
+        const used = Number(c.last_used_at) || 0;
+        return `<li class="ha-client" data-ha-client="${esc(c.id)}">
+          <div class="ha-client-main">
+            <div class="ha-client-head"><strong>${esc(c.name)}</strong><span class="badge" data-ha-scope>${c.scope === "read" ? "Read-only" : "Control"}</span></div>
+            <div class="ha-client-meta"><span data-ha-paired title="${esc(haClientTime(c.created_at))}">Paired ${haClientDate(c.created_at)}</span> · <span data-ha-last-used="${used}" title="${used ? esc(haClientTime(used)) : ""}">${haLastUsedText(used)}</span></div>
+          </div>
+          <button type="button" class="icon-btn ha-remove" data-action="ha-revoke-client" data-client-id="${esc(c.id)}" data-client-name="${esc(c.name)}" aria-label="Remove ${esc(c.name)}" title="Remove"><svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21q-.825 0-1.412-.587T5 19V6H4V4h5V3h6v1h5v2h-1v13q0 .825-.587 1.413T17 21zM17 6H7v13h10zM9 17h2V8H9zm4 0h2V8h-2z"/></svg></button></li>`;
+      }).join("");
       return `<h3 style="margin-top:18px">Paired clients</h3>
-        <div class="ha-clients-wrap"><table class="ha-clients"><thead><tr><th>Name</th><th>Access</th><th>Paired</th><th>Last used</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+        <ul class="ha-clients">${rows}</ul>`;
     }
     const perfSlots = [["supply", "Heat Pump Supply"], ["return", "Heat Pump Return"]];
     const perfFluids = [["water", "Water"], ["propylene_glycol", "Propylene glycol"], ["ethylene_glycol", "Ethylene glycol"]];
@@ -3692,6 +3716,8 @@
     function render() {
       // "toggle" is dispatched async, so a render right after a click would otherwise lose the open fold.
       document.querySelectorAll("details[data-fold]").forEach(d => { state.folds[d.dataset.fold] = d.open; });
+      // A pairing code the user had selected for Ctrl+C stays selected.
+      const haSelected = haCodeSelection();
       if (!state.auth.checked) {
         $("#app").innerHTML = `<div class="login"><div class="spinner"></div></div>`;
         return;
@@ -3706,6 +3732,7 @@
         history: historyPage, energy: energyPage, faults: faultsPage, settings: settingsPage };
       updateDocumentTitle();
       $("#app").innerHTML = shell((pages[state.route] || homePage)());
+      if (haSelected) restoreHaCodeSelection(haSelected);
       if (state.route === "home") homeMount();
       if (state.route === "history") histMount();
       if (state.route === "energy") energyMount();
@@ -3843,7 +3870,7 @@
             clockEl.textContent = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`;
           }
           document.querySelectorAll("[data-ha-last-used]").forEach(td => {
-            const text = haRelativeTime(Number(td.dataset.haLastUsed));
+            const text = haLastUsedText(Number(td.dataset.haLastUsed));
             if (td.textContent !== text) td.textContent = text;
           });
         } catch (_) {}
@@ -4486,26 +4513,54 @@
       toast(ok ? success : "Couldn't copy. Select the text and copy it manually.", ok ? "good" : "bad");
     }
     // The pairing code copies in place: a short "Copied" beside it, or, if
-    // the browser refuses, the code is selected for Ctrl+C.
+    // the browser refuses, the code is selected for Ctrl+C. Both outlast a
+    // redraw (a status poll, a navigation finishing) while the code is the
+    // same: "Copied" is kept in state for the code it was shown for, and
+    // render() puts the selection back if it was still on the code.
+    function haCopiedShowing() {
+      const c = state.haCopied;
+      return !!c && !!state.ha?.code && c.code === state.ha.code && Date.now() < c.until;
+    }
+    function selectHaCode(el) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel.removeAllRanges(); sel.addRange(range);
+    }
+    // The code, if the page's selection is exactly the pairing code.
+    function haCodeSelection() {
+      const el = document.querySelector("[data-ha-code]");
+      const sel = window.getSelection();
+      if (!el || !sel || sel.isCollapsed || !el.contains(sel.anchorNode) || !el.contains(sel.focusNode)) return null;
+      const code = el.textContent.trim();
+      return code && sel.toString().trim() === code ? code : null;
+    }
+    function restoreHaCodeSelection(code) {
+      const el = document.querySelector("[data-ha-code]");
+      if (code && el && el.textContent.trim() === code) selectHaCode(el);
+    }
     async function copyHaCode() {
-      const codeEl = document.querySelector("[data-ha-code]");
-      const tip = document.querySelector("[data-ha-copied]");
-      const ok = await writeClipboard(state.ha.code || "");
+      const code = state.ha.code || "";
+      const ok = await writeClipboard(code);
+      // The code may have been replaced while the clipboard answered.
+      if (ok && code !== (state.ha.code || "")) return;
       if (ok) {
+        state.haCopied = { code, until: Date.now() + 1500 };
+        const tip = document.querySelector("[data-ha-copied]");
         if (tip) {
           tip.textContent = "Copied";
           tip.classList.add("show");
-          clearTimeout(state.haCopiedTimer);
-          state.haCopiedTimer = setTimeout(() => tip.classList.remove("show"), 1500);
         }
+        clearTimeout(state.haCopiedTimer);
+        state.haCopiedTimer = setTimeout(() => {
+          state.haCopied = null;
+          document.querySelector("[data-ha-copied]")?.classList.remove("show");
+        }, 1500);
         return;
       }
-      if (codeEl) {
-        const range = document.createRange();
-        range.selectNodeContents(codeEl);
-        const sel = window.getSelection();
-        sel.removeAllRanges(); sel.addRange(range);
-      }
+      // Look the code up after the await: a redraw may have replaced it.
+      const codeEl = document.querySelector("[data-ha-code]");
+      if (codeEl) selectHaCode(codeEl);
       toast("Press Ctrl+C to copy the selected code", "bad");
     }
     // An install this page started. It survives the reload that follows the restart (the new

@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 import requests
 import urllib3
+from urllib.parse import urlsplit
 from playwright.sync_api import Page, expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -166,13 +167,18 @@ def test_clicking_the_code_copies_it(dashboard_page: Page, base_url: str, api):
     dashboard_page.evaluate(_STUB_CLIPBOARD, True)
     code_button = dashboard_page.locator("[data-ha-code]")
     expect(code_button).to_have_attribute("title", "Click to copy")
-    assert code_button.evaluate("el => getComputedStyle(el).cursor") == "pointer"
+    expect(code_button).to_have_css("cursor", "pointer")
 
     code_button.click()
     tip = dashboard_page.locator("[data-ha-copied]")
     expect(tip).to_have_text("Copied")
     expect(tip).to_have_class(re.compile(r"\bshow\b"))
     assert dashboard_page.evaluate("window.__copied") == [code]
+    # A redraw while "Copied" shows (a status poll, a navigation finishing)
+    # keeps it on screen.
+    dashboard_page.evaluate("render()")
+    expect(dashboard_page.locator("[data-ha-copied]")).to_have_text("Copied")
+    expect(dashboard_page.locator("[data-ha-copied]")).to_have_class(re.compile(r"\bshow\b"))
 
     # The icon beside it, from the keyboard.
     copy_icon = dashboard_page.get_by_role("button", name="Copy code", exact=True)
@@ -190,6 +196,72 @@ def test_code_is_selected_when_copying_is_refused(dashboard_page: Page, base_url
         "code => window.getSelection().toString().trim() === code", arg=code)
     expect(dashboard_page.locator("[data-ha-copied]")).not_to_have_class(re.compile(r"\bshow\b"))
     expect(dashboard_page.get_by_text("Press Ctrl+C to copy the selected code")).to_be_visible()
+
+    # A redraw while the code is the same keeps it selected for Ctrl+C...
+    selected = "code => window.getSelection().toString().trim() === code"
+    dashboard_page.evaluate("render()")
+    assert dashboard_page.evaluate(selected, code)
+    # ...but a code the user has deselected isn't selected again.
+    dashboard_page.evaluate("window.getSelection().removeAllRanges(); render()")
+    assert dashboard_page.evaluate("window.getSelection().toString()") == ""
+
+
+def test_copied_does_not_carry_over_to_a_new_code(dashboard_page: Page, base_url: str, api):
+    """"Copied" belongs to the code that was copied: a new code issued while
+    it shows comes up without it, and a copy that finishes after the code
+    changed doesn't put "Copied" beside the new one."""
+    page = dashboard_page
+    # The page's clock is paused at a fixed time before anything is copied,
+    # so "Copied" can't time out on its own.
+    start = dt.datetime.now(dt.timezone.utc)
+    page.clock.install(time=start)
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_selector(".hp-status:not(.loading)", timeout=15000)
+    page.clock.pause_at(start + dt.timedelta(minutes=5))
+    # A pending request has "↻ New code" beside the expiry.
+    requested = api.post(f"{base_url}/api/test/ha-pairing-request",
+                         params={"name": CLIENT, "scope": "read", "ip": "192.0.2.77"}, timeout=10)
+    if requested.status_code == 404:
+        pytest.skip("Device firmware does not expose test instrumentation")
+    requested.raise_for_status()
+    open_settings(page, "Integrations")
+    code = _screen_code(api, base_url)
+    expect(page.locator("[data-ha-code]")).to_have_text(code, timeout=10000)
+    page.evaluate(_STUB_CLIPBOARD, True)
+    page.locator("[data-ha-code]").click()
+    tip = page.locator("[data-ha-copied]")
+    expect(tip).to_have_class(re.compile(r"\bshow\b"))
+
+    def new_code(previous):
+        with page.expect_response("**/api/ha/pair/new-code"):
+            page.locator(".ha-expiry").get_by_role("button", name="↻ New code").click()
+        fresh = _screen_code(api, base_url)
+        assert fresh != previous
+        expect(page.locator("[data-ha-code]")).to_have_text(fresh)
+        return fresh
+
+    fresh = new_code(code)
+    # Still inside the old code's "Copied" time, so only the code change hides it.
+    assert page.evaluate("Date.now() < state.haCopied.until")
+    expect(tip).not_to_have_class(re.compile(r"\bshow\b"))
+    expect(tip).to_have_text("")
+
+    # A copy still in progress when the code changes (the clipboard answers
+    # late) doesn't show "Copied" beside the newer code.
+    page.evaluate("""() => {
+      window.__finishCopy = null;
+      // As on HTTPS, where the Clipboard API answers asynchronously.
+      Object.defineProperty(window, "isSecureContext", { configurable: true, get: () => true });
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        writeText: () => new Promise(resolve => { window.__finishCopy = resolve; }) } });
+    }""")
+    page.locator("[data-ha-code]").click()
+    page.wait_for_function("typeof window.__finishCopy === 'function'")
+    new_code(fresh)
+    page.evaluate("window.__finishCopy()")
+    page.evaluate("new Promise(resolve => queueMicrotask(resolve))")
+    expect(tip).not_to_have_class(re.compile(r"\bshow\b"))
+    expect(tip).to_have_text("")
 
 
 def test_expired_code_offers_a_new_one(dashboard_page: Page, base_url: str, api):
@@ -225,10 +297,10 @@ def test_remove_one_client_from_its_row(dashboard_page: Page, base_url: str, api
              params={"name": "Other Hub", "scope": "control"}, timeout=10).raise_for_status()
     try:
         open_settings(dashboard_page, "Integrations")
-        rows = dashboard_page.locator(".ha-clients tbody tr")
+        rows = dashboard_page.locator(".ha-clients [data-ha-client]")
         expect(rows).to_have_count(2, timeout=10000)
         row = rows.filter(has_text=CLIENT)
-        expect(row.locator("[data-ha-last-used]")).to_have_text("Never")
+        expect(row.locator("[data-ha-last-used]")).to_have_text("Never used")
         expect(dashboard_page.get_by_role("button", name="Pair a new integration")).to_be_visible()
         remove = row.get_by_role("button", name=f"Remove {CLIENT}")
 
@@ -300,6 +372,202 @@ def test_paired_time_uses_the_controller_clock(controller_zone, base_url: str, a
         day = f"{at:%b} {at.day}"
         expected = {f"{day}, {at.hour:02}:{at.minute:02}",
                     f"{day}, {at.hour % 12 or 12}:{at.minute:02} {'AM' if at.hour < 12 else 'PM'}"}
-        assert row.locator("td").nth(2).inner_text() in expected
+        paired = row.locator("[data-ha-paired]")
+        expect(paired).to_have_text(f"Paired {day}")
+        assert paired.get_attribute("title") in expected
+    finally:
+        api.delete(f"{base_url}/api/test/ha-token", timeout=10)
+
+
+def test_paired_date_from_an_earlier_year_shows_the_year(controller_zone, base_url: str, api):
+    """A client paired in an earlier year reads "Paired Jan 15, 2025", so it
+    can't be mistaken for one paired this year; this year's stays "Paired Jan 15"."""
+    for name in ("Old Hub", "New Hub"):
+        issued = api.post(f"{base_url}/api/test/ha-token",
+                          params={"name": name, "scope": "read"}, timeout=10)
+        if issued.status_code == 404:
+            pytest.skip("Device firmware does not expose test instrumentation")
+        issued.raise_for_status()
+    try:
+        tokyo = dt.timezone(dt.timedelta(hours=9))
+        year = dt.datetime.now(tokyo).year
+        # The firmware sets created_at when a client pairs, so the earlier
+        # year is put on the status the page reads.
+        old = int(dt.datetime(year - 1, 1, 15, 12, tzinfo=tokyo).timestamp())
+
+        def backdate(route):
+            response = route.fetch()
+            body = response.json()
+            for client in body.get("clients", []):
+                if client["name"] == "Old Hub":
+                    client["created_at"] = old
+            route.fulfill(response=response, json=body)
+
+        page = controller_zone("JST-9")
+        page.route("**/api/ha/status", backdate)
+        open_settings(page, "Integrations")
+        new = api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"]
+        new_at = dt.datetime.fromtimestamp(
+            next(c["created_at"] for c in new if c["name"] == "New Hub"), tokyo)
+
+        def paired(name):
+            row = page.locator("[data-ha-client]", has=page.locator("strong", has_text=name))
+            return row.locator("[data-ha-paired]")
+
+        expect(paired("Old Hub")).to_have_text(f"Paired Jan 15, {year - 1}", timeout=10000)
+        expect(paired("New Hub")).to_have_text(f"Paired {new_at:%b} {new_at.day}")
+    finally:
+        api.delete(f"{base_url}/api/test/ha-token", timeout=10)
+
+
+# The longest name a client may have (AUTH_INTEGRATION_NAME_MAX, 32 bytes),
+# and one with no spaces, which can only break mid-word.
+NARROW_CLIENTS = [
+    ("Home Assistant Mechanical Room 1", "control"),
+    ("EnergyMonitorUpstairsHallway0123", "read"),
+    ("Logger", "read"),
+    ("Hub", "control"),
+]
+
+
+def _assert_no_horizontal_overflow(page: Page):
+    """Nothing scrolls sideways and nothing in the card sticks out of it. On
+    failure the message names what is too wide: the element in the card that
+    needs the most width (its min-content width), and the innermost elements
+    past the right edge of the screen."""
+    overflow = page.evaluate("""() => {
+      const doc = document.documentElement;
+      const list = document.querySelector('.ha-clients');
+      const card = document.querySelector('.settings-layout section.card');
+      const box = card.getBoundingClientRect();
+      const name = el => `${el.tagName.toLowerCase()}${el.className && typeof el.className === 'string'
+          ? '.' + el.className.trim().split(/\\s+/).join('.') : ''} "${(el.textContent || '').trim().slice(0, 24)}"`;
+      const result = {
+        page: [doc.scrollWidth, doc.clientWidth],
+        list: list ? [list.scrollWidth, list.clientWidth] : null,
+        outside: [...card.querySelectorAll('*')]
+          .filter(el => el.checkVisibility())
+          .filter(el => { const r = el.getBoundingClientRect();
+                          return r.width && (r.left < box.left - 0.5 || r.right > box.right + 0.5); })
+          .map(el => el.outerHTML.slice(0, 80)),
+      };
+      if (doc.scrollWidth > doc.clientWidth) {
+        // The card's widest unbreakable content, measured at min-content width.
+        let widest = null;
+        for (const el of card.querySelectorAll('*')) {
+          if (!el.checkVisibility() || el.closest('svg')) continue;
+          const saved = el.style.width;
+          el.style.width = 'min-content';
+          const w = el.getBoundingClientRect().width;
+          el.style.width = saved;
+          if (!widest || w > widest.width + 0.5) widest = { element: name(el), width: Math.round(w) };
+        }
+        result.widest_in_card = widest;
+        // Innermost elements anywhere on the page that reach past the screen.
+        const past = [...document.body.querySelectorAll('*')]
+          .filter(el => el.checkVisibility() && !el.closest('svg')
+                  && el.getBoundingClientRect().right > doc.clientWidth + 0.5)
+          .filter((el, _, all) => !all.some(o => o !== el && el.contains(o)));
+        result.past_edge = past.slice(0, 6).map(el => {
+          const r = el.getBoundingClientRect();
+          return `${name(el)} ${Math.round(r.width)} px wide, right ${Math.round(r.right)}`;
+        });
+      }
+      return result;
+    }""")
+    assert overflow["page"][0] <= overflow["page"][1], (
+        f"page is {overflow['page'][0]} px wide on a {overflow['page'][1]} px screen; "
+        f"widest in card: {overflow.get('widest_in_card')}; past the edge: {overflow.get('past_edge')}")
+    if overflow["list"] is not None:
+        assert overflow["list"][0] <= overflow["list"][1], overflow
+    assert overflow["outside"] == [], overflow
+
+
+def _client_row(page: Page, name: str):
+    return page.locator(".ha-clients [data-ha-client]").filter(
+        has=page.get_by_text(name, exact=True))
+
+
+def test_integrations_fit_a_phone(dashboard_page: Page, base_url: str, api):
+    """At 360 px the paired clients stack (name + access, then the dates)
+    instead of a five-column table, so nothing scrolls sideways (#421)."""
+    tokens = {}
+    for name, scope in NARROW_CLIENTS:
+        issued = api.post(f"{base_url}/api/test/ha-token",
+                          params={"name": name, "scope": scope}, timeout=10)
+        if issued.status_code == 404:
+            pytest.skip("Device firmware does not expose test instrumentation")
+        issued.raise_for_status()
+        tokens[name] = issued.json()["token"]
+    # One client calls the Home Assistant server, so it has a relative
+    # "Last used" time.
+    ha_url = os.environ.get("ARCTIC_HA_URL", f"https://{urlsplit(base_url).hostname}:8443")
+    used = NARROW_CLIENTS[0][0]
+    requests.get(f"{ha_url}/api/v1/capabilities", verify=False, timeout=10,
+                 headers={"Authorization": f"Bearer {tokens[used]}"}).raise_for_status()
+    try:
+        page = dashboard_page
+        # A controllable clock, so the "Last used" time can be moved on.
+        page.clock.install()
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_selector(".hp-status:not(.loading)", timeout=15000)
+        page.set_viewport_size({"width": 360, "height": 740})
+        # On a phone the settings list drills into one section.
+        page.locator('button[aria-label="Settings"]').click()
+        page.locator('.settings-nav [data-settings="home_assistant"]').click()
+        expect(page.locator(".settings-nav")).to_be_hidden()
+        page.locator(".settings-layout .spinner").wait_for(state="detached", timeout=30000)
+        rows = page.locator(".ha-clients [data-ha-client]")
+        expect(rows).to_have_count(len(NARROW_CLIENTS), timeout=10000)
+        _assert_no_horizontal_overflow(page)
+
+        for name, scope in NARROW_CLIENTS:
+            row = _client_row(page, name)
+            expect(row).to_have_count(1)
+            expect(row.locator("[data-ha-scope]")).to_have_text(
+                "Read-only" if scope == "read" else "Control")
+            expect(row.locator("[data-ha-paired]")).to_have_text(
+                re.compile(r"^Paired [A-Z][a-z]{2} \d{1,2}$"))
+        # The list re-renders when the status refreshes, so the buttons and
+        # the page width are measured together in one snapshot of the DOM,
+        # once every row's button has laid out.
+        snapshot = page.wait_for_function("""(count) => {
+          const doc = document.documentElement;
+          const buttons = [...document.querySelectorAll(
+              '.ha-clients [data-action="ha-revoke-client"]')]
+            .filter(b => b.checkVisibility())
+            .map(b => { const r = b.getBoundingClientRect();
+                        return {name: b.dataset.clientName, width: r.width, height: r.height}; });
+          if (buttons.length !== count || buttons.some(b => !b.width)) return null;
+          return {buttons, page: [doc.scrollWidth, doc.clientWidth]};
+        }""", arg=len(NARROW_CLIENTS), timeout=10000).json_value()
+        assert snapshot["page"][0] <= snapshot["page"][1], snapshot
+        assert {b["name"] for b in snapshot["buttons"]} == {n for n, _ in NARROW_CLIENTS}, snapshot
+        for b in snapshot["buttons"]:
+            assert b["width"] >= 44 and b["height"] >= 44, snapshot
+        last_used = _client_row(page, used).locator("[data-ha-last-used]")
+        expect(last_used).to_have_text(re.compile(r"^Last used \d+ s ago$"))
+        expect(last_used).to_have_attribute("title", re.compile(r"\d:\d\d"))
+        # Time moves on: the same row reads in minutes, still "Last used".
+        page.clock.fast_forward("02:00")
+        expect(last_used).to_have_text(re.compile(r"^Last used [23] min ago$"))
+        expect(_client_row(page, "Logger").locator("[data-ha-last-used]")).to_have_text("Never used")
+
+        # Removing from a stacked row still works.
+        _client_row(page, "Hub").get_by_role("button", name="Remove Hub", exact=True).click()
+        dialog = _confirm_dialog(page)
+        with page.expect_response("**/api/ha/revoke"):
+            dialog.get_by_role("button", name="Remove", exact=True).click()
+        expect(rows).to_have_count(len(NARROW_CLIENTS) - 1)
+        names = {c["name"] for c in api.get(f"{base_url}/api/ha/status", timeout=10).json()["clients"]}
+        assert names == {name for name, _ in NARROW_CLIENTS} - {"Hub"}
+        _assert_no_horizontal_overflow(page)
+
+        # The pairing code fits too.
+        with page.expect_response(
+                lambda r: r.url.endswith("/api/ha/pair") and r.request.method == "POST"):
+            page.get_by_role("button", name="Pair a new integration").click()
+        expect(page.locator("[data-ha-code]")).to_have_text(re.compile(r"^\d{6}$"))
+        _assert_no_horizontal_overflow(page)
     finally:
         api.delete(f"{base_url}/api/test/ha-token", timeout=10)

@@ -44,8 +44,21 @@ rather than matching the surrounding legacy layout.
   parameters.
 - **Dismissing never commits.** Closing, backing out or tapping outside
   discards. Only an explicit Save commits.
-- **Touch targets are at least 60 px tall** on the touch screen. On the
-  web UI, `pointer: coarse` layouts get the same generous targets.
+- **Touch targets are at least 60 px tall on the touch screen.**
+- **Web touch targets are at least 44 CSS px** (buttons, icon buttons,
+  inputs) in `pointer: coarse` layouts, the same size used across the
+  page. The 60 px device rule does not carry over to the web UI.
+- **Web lists stack instead of scrolling sideways.** A list of items with
+  several facts each (clients, sensors, events) is one stacked row per
+  item at every width: the name and a status badge on top, details muted
+  below, the row action on the right, vertically centred. No multi-column
+  tables that need horizontal scrolling on a phone.
+- **Names wrap; they are never cut off with an ellipsis.** The end of a
+  name is often what tells two items apart, and a phone cannot hover to
+  reveal it.
+- **Hover is a bonus, not the only way in.** Tooltips may add detail
+  (such as a full timestamp), but anything a user needs on a phone must
+  be visible without hovering.
 
 ## Unavailable and disconnected states
 
@@ -72,6 +85,8 @@ rather than matching the surrounding legacy layout.
   naturally in both Canada and the US ("support site", not "support
   centre").
 - Times follow the device time zone and the user's 12/24 h setting.
+- **Short dates add the year when it isn't the current year** ("Dec 5",
+  but "Dec 5, 2025"). A date without a year must never be ambiguous.
 
 ## Colour, type and icons
 
@@ -121,3 +136,9 @@ part of unrelated work.
   The settings screens should use the shared constants.
 - **Action bar rollout.** Only some dialogs use the bottom action bar so
   far.
+- **Paired clients differ.** The web Integrations list shows when each
+  client was paired; the touch screen's list shows only access and last
+  use. The device row should gain the paired date.
+- **Web icon buttons in dark theme.** Outlined icon buttons (such as the
+  paired-client remove button) and neutral badges have almost no visible
+  edge or fill on dark cards.
