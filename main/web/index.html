@@ -4540,6 +4540,8 @@
     async function copyHaCode() {
       const code = state.ha.code || "";
       const ok = await writeClipboard(code);
+      // The code may have been replaced while the clipboard answered.
+      if (ok && code !== (state.ha.code || "")) return;
       if (ok) {
         state.haCopied = { code, until: Date.now() + 1500 };
         const tip = document.querySelector("[data-ha-copied]");

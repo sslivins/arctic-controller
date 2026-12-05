@@ -208,12 +208,16 @@ def test_code_is_selected_when_copying_is_refused(dashboard_page: Page, base_url
 
 def test_copied_does_not_carry_over_to_a_new_code(dashboard_page: Page, base_url: str, api):
     """"Copied" belongs to the code that was copied: a new code issued while
-    it shows comes up without it."""
+    it shows comes up without it, and a copy that finishes after the code
+    changed doesn't put "Copied" beside the new one."""
     page = dashboard_page
-    # The page's clock stops once "Copied" shows, so it can't simply time out.
-    page.clock.install()
+    # The page's clock is paused at a fixed time before anything is copied,
+    # so "Copied" can't time out on its own.
+    start = dt.datetime.now(dt.timezone.utc)
+    page.clock.install(time=start)
     page.reload(wait_until="domcontentloaded")
     page.wait_for_selector(".hp-status:not(.loading)", timeout=15000)
+    page.clock.pause_at(start + dt.timedelta(minutes=5))
     # A pending request has "↻ New code" beside the expiry.
     requested = api.post(f"{base_url}/api/test/ha-pairing-request",
                          params={"name": CLIENT, "scope": "read", "ip": "192.0.2.77"}, timeout=10)
@@ -227,16 +231,35 @@ def test_copied_does_not_carry_over_to_a_new_code(dashboard_page: Page, base_url
     page.locator("[data-ha-code]").click()
     tip = page.locator("[data-ha-copied]")
     expect(tip).to_have_class(re.compile(r"\bshow\b"))
-    now_ms = page.evaluate("Date.now()")
-    page.clock.pause_at(dt.datetime.fromtimestamp(now_ms / 1000 + 0.01, dt.timezone.utc))
 
-    with page.expect_response("**/api/ha/pair/new-code"):
-        page.locator(".ha-expiry").get_by_role("button", name="↻ New code").click()
-    fresh = _screen_code(api, base_url)
-    assert fresh != code
-    expect(page.locator("[data-ha-code]")).to_have_text(fresh)
+    def new_code(previous):
+        with page.expect_response("**/api/ha/pair/new-code"):
+            page.locator(".ha-expiry").get_by_role("button", name="↻ New code").click()
+        fresh = _screen_code(api, base_url)
+        assert fresh != previous
+        expect(page.locator("[data-ha-code]")).to_have_text(fresh)
+        return fresh
+
+    fresh = new_code(code)
     # Still inside the old code's "Copied" time, so only the code change hides it.
     assert page.evaluate("Date.now() < state.haCopied.until")
+    expect(tip).not_to_have_class(re.compile(r"\bshow\b"))
+    expect(tip).to_have_text("")
+
+    # A copy still in progress when the code changes (the clipboard answers
+    # late) doesn't show "Copied" beside the newer code.
+    page.evaluate("""() => {
+      window.__finishCopy = null;
+      // As on HTTPS, where the Clipboard API answers asynchronously.
+      Object.defineProperty(window, "isSecureContext", { configurable: true, get: () => true });
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        writeText: () => new Promise(resolve => { window.__finishCopy = resolve; }) } });
+    }""")
+    page.locator("[data-ha-code]").click()
+    page.wait_for_function("typeof window.__finishCopy === 'function'")
+    new_code(fresh)
+    page.evaluate("window.__finishCopy()")
+    page.evaluate("new Promise(resolve => queueMicrotask(resolve))")
     expect(tip).not_to_have_class(re.compile(r"\bshow\b"))
     expect(tip).to_have_text("")
 
