@@ -422,3 +422,15 @@ Pick your network on the device under **Settings → WiFi**, then open
   bus mode and other project settings)
 - **LVGL settings:** `lv_conf.h`
 - **ESP-IDF settings:** `sdkconfig`
+
+## License
+
+Copyright (c) 2026 Stefan Slivinski.
+
+This project is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You may use, modify and share it for personal, hobby, research, educational and other non-commercial purposes. Commercial use, including selling it or selling products or services built on it, is not permitted without a separate commercial license; contact [@sslivins](https://github.com/sslivins).
+
+Third-party components keep their own licenses:
+
+- [ESP-IDF](https://github.com/espressif/esp-idf) and Espressif components (`esp_hosted`, `esp_lvgl_port`, `esp_wifi_remote`, `m5stack_tab5`, `esp_lcd_ili9881c`, `mdns`): Apache-2.0. The copies vendored under `components/espressif__*` include their original license files.
+- [LVGL](https://github.com/lvgl/lvgl), [mooncake](https://github.com/Forairaaaaa/mooncake), [mooncake_log](https://github.com/Forairaaaaa/mooncake_log), [smooth_ui_toolkit](https://github.com/Forairaaaaa/smooth_ui_toolkit) and [cJSON](https://github.com/DaveGamble/cJSON): MIT.
+- [arctic-macon](https://github.com/sslivins/arctic-macon) and [tschart](https://github.com/sslivins/tschart) (submodules): MIT.
