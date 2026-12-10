@@ -62,6 +62,27 @@ def status(dev: DeviceClient, timeout: float = 3.0) -> dict:
     return r.json()
 
 
+def require_managed_ap(dev: DeviceClient, unifi: UnifiClient) -> None:
+    """Fail unless the AP serving the controller takes commands from UniFi.
+
+    An AP that has lost its controller connection keeps serving Wi-Fi on its
+    last config but ignores kicks and blocks, so the test would quietly knock
+    nothing off (Garage AP, Dec 2026: every block test timed out). Such an AP
+    drops out of stat/device's vap_table, so the controller's BSSID is matched
+    against the APs that are connected."""
+    bssid = (status(dev).get("wifi") or {}).get("bssid")
+    if not bssid:
+        return
+    aps = unifi.access_points()
+    if any(ap.get("state") == 1 and unifi.serves_bssid(ap, bssid) for ap in aps):
+        return
+    offline = ", ".join(f"{ap.get('name') or ap.get('mac')} (state {ap.get('state')})"
+                        for ap in aps if ap.get("state") != 1) or "none"
+    pytest.fail(f"Test rig: the controller is on BSSID {bssid}, which no AP managed by UniFi "
+                f"serves, so kicks and blocks can't reach it. APs not connected to UniFi: "
+                f"{offline}. Restart or re-adopt that AP.")
+
+
 def events_since(dev: DeviceClient, boot_id: int, uptime_ms: int) -> list[dict]:
     """Events logged in this boot at or after uptime_ms, oldest first."""
     r = dev.session.get(f"{dev.base_url}/api/events", params={"limit": 50}, timeout=dev.timeout)
