@@ -6,9 +6,9 @@
  * The ESP32-C6's stock ESP-Hosted firmware has no 802.11k/v roaming, so the
  * controller roams itself. Two things trigger a scan of the network's access
  * points: a link that stays weak for a minute, and a one-off check two minutes
- * after each new connection that isn't already good (the C6 doesn't reliably
- * join the strongest AP, so a fresh connection can sit on a mediocre one that
- * never counts as weak).
+ * after each new connection that isn't already good (a fresh connection can
+ * still land on a mediocre AP, e.g. after a crash or power cut leaves the
+ * strongest AP holding a stale association, and never count as weak).
  * We move only to an access point that is clearly stronger. Each roam costs a
  * few seconds of reconnect, so the policy is deliberately conservative and
  * rate-limited.
