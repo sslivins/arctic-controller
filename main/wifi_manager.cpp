@@ -494,6 +494,10 @@ static bool connect_internal(const char* ssid, const char* password,
     // with several APs sharing the SSID can be a distant one.
     wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    // A join that fails at the strongest AP (e.g. one still holding a stale
+    // association after an unclean reset) is retried there before the C6
+    // falls back to a weaker AP.
+    wifi_config.sta.failure_retry_cnt = 2;
     if (bssid) {
         wifi_config.sta.bssid_set = true;
         memcpy(wifi_config.sta.bssid, bssid, 6);

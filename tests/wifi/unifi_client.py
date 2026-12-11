@@ -35,6 +35,17 @@ class UnifiClient:
     def find_mac_by_ip(self, ip: str) -> str | None:
         return next((c["mac"] for c in self.clients() if c.get("ip") == ip), None)
 
+    def access_points(self) -> list[dict]:
+        """Adopted access points (name, mac, state, vap_table, ...). state 1 = connected."""
+        r = self.session.get(self._url("stat/device"), timeout=self.timeout)
+        r.raise_for_status()
+        return [d for d in r.json().get("data", []) if d.get("type") == "uap"]
+
+    @staticmethod
+    def serves_bssid(ap: dict, bssid: str) -> bool:
+        b = bssid.lower()
+        return any((v.get("bssid") or "").lower() == b for v in ap.get("vap_table") or [])
+
     def _stamgr(self, cmd: str, mac: str) -> None:
         r = self.session.post(self._url("cmd/stamgr"), json={"cmd": cmd, "mac": mac.lower()},
                               timeout=self.timeout)

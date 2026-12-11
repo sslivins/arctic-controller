@@ -9,7 +9,9 @@ kick test pins both fixes; the block test walks the long-outage path (wifi_lost
 
 import time
 
-from conftest import events_since, status, wait_until
+import pytest
+
+from conftest import events_since, require_managed_ap, status, wait_until
 from tls_handshake_retry import no_handshake_retry
 
 # Fast reconnect fires 2 s after an unplanned drop; association, DHCP and the
@@ -60,6 +62,7 @@ def test_ap_kick_recovers_fast_and_is_counted(device, unifi, device_mac):
     before = status(device)
     drops0 = before["wifi"]["drops"]
 
+    require_managed_ap(device, unifi)
     t0 = _kick(device, unifi, device_mac, drops0["total"])
     after = wait_until(
         lambda: _connected_with(device, lambda d: d.get("total", 0) > drops0["total"]),
@@ -112,6 +115,7 @@ def test_long_outage_recovers_without_reboot(device, unifi, device_mac):
     boot_id = device.session.get(f"{device.base_url}/api/events", params={"limit": 1},
                                  timeout=device.timeout).json()["current_boot_id"]
 
+    require_managed_ap(device, unifi)
     unifi.block(device_mac)
     blocked_at = time.monotonic()
     try:
@@ -121,10 +125,14 @@ def test_long_outage_recovers_without_reboot(device, unifi, device_mac):
         unifi.unblock(device_mac)
     unblocked_at = time.monotonic()
 
-    after = wait_until(
-        lambda: _connected_with(device, lambda d: d.get("long", 0) > drops0["long"]),
-        timeout=UNBLOCK_RECOVERY_S, poll=1.0, desc="controller back on Wi-Fi after the block",
-    )
+    try:
+        after = wait_until(
+            lambda: _connected_with(device, lambda d: d.get("long", 0) > drops0["long"]),
+            timeout=UNBLOCK_RECOVERY_S, poll=1.0, desc="controller back on Wi-Fi after the block",
+        )
+    except pytest.fail.Exception:
+        _fail_if_never_dropped(device, drops0)
+        raise
     print(f"\nrecovered {time.monotonic() - unblocked_at:.1f}s after the unblock "
           f"({time.monotonic() - blocked_at:.1f}s outage)")
 
@@ -144,6 +152,21 @@ def test_long_outage_recovers_without_reboot(device, unifi, device_mac):
     assert types.index("wifi_lost") < types.index("wifi_restored"), types
     restored = next(e for e in evs if e["type"] == "wifi_restored")
     assert restored.get("down_s", 0) >= 60, restored
+
+
+def _fail_if_never_dropped(dev, drops0) -> None:
+    """Explain a recovery timeout caused by the AP rather than the firmware: some
+    APs apply a block by dropping the client's traffic while leaving it associated,
+    so the controller never sees an outage to recover from."""
+    try:
+        wifi = status(dev).get("wifi") or {}
+    except Exception:
+        return
+    if wifi.get("state") == "connected" and \
+            (wifi.get("drops") or {}).get("total", 0) == drops0.get("total", 0):
+        pytest.fail("Test rig: the AP never disconnected the controller during the block. It "
+                    f"blocked its traffic but kept it associated (BSSID {wifi.get('bssid')}), so "
+                    "there was no Wi-Fi outage to recover from.")
 
 
 def _unreachable(dev) -> bool:
