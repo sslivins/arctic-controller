@@ -630,6 +630,18 @@ class DeviceClient:
         r.raise_for_status()
         return r.json()
 
+    def get_heatpump_raw(self) -> dict:
+        """GET /api/heatpump/raw — raw register snapshot {external_feed, base, count, regs}."""
+        r = self.session.get(f"{self.base_url}/api/heatpump/raw", timeout=self.timeout)
+        r.raise_for_status()
+        return r.json()
+
+    def get_heatpump_windows(self) -> dict:
+        """GET /api/heatpump/windows — observed bus response windows {count, windows}."""
+        r = self.session.get(f"{self.base_url}/api/heatpump/windows", timeout=self.timeout)
+        r.raise_for_status()
+        return r.json()
+
     def set_demo_fields(self, **fields) -> dict:
         """POST /api/test/set-demo-field — set demo state fields.
 
