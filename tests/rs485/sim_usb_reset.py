@@ -22,10 +22,12 @@ The port is the one /dev/serial/by-id entry whose USB serial number is
 exactly ARCTIC_SIM_SERIAL_ID; never a ttyACM index (the bench controller is on
 the same runner). A port another process holds open is left alone. That
 check is advisory: it scans /proc for open file descriptors and then opens
-the port with exclusive=True (TIOCEXCL), which stops later non-root openers
-but not one that opened the port between the scan and our open without
-asking for exclusivity, nor root. Don't run a serial monitor or flasher on
-the simulator while device tests may run.
+the port with pyserial's exclusive=True, which is an advisory flock(LOCK_EX):
+it only stops other openers that also flock the port (pyserial with
+exclusive=True, ...). A plain open() (a serial monitor without locking,
+esptool, cat) between the scan and our open is neither detected nor blocked.
+Don't run a serial monitor or flasher on the simulator while device tests may
+run.
 
 Manual use on the runner:  ~/test-venv/bin/python tests/rs485/sim_usb_reset.py
 """
@@ -159,23 +161,33 @@ def try_reset(by_id_dir: str = BY_ID_DIR, proc_dir: str = PROC_DIR,
 
 def probe(sim_url: str, timeout: float = 3.0) -> str:
     """OK, TRANSPORT or BAD for one GET /api/status (no retries, no
-    redirects). Never raises."""
+    redirects). Never raises.
+
+    Only a failure before the response headers arrive (connect error, connect
+    or header timeout) is TRANSPORT. The body is streamed and read only after
+    the status is checked, so a server that sends headers and then stalls or
+    cuts the body is BAD: something answered, so a reset is not the fix."""
     import requests
 
     try:
         r = requests.get(f"{sim_url.rstrip('/')}/api/status", timeout=timeout,
-                         allow_redirects=False)
+                         allow_redirects=False, stream=True)
     except (requests.ConnectionError, requests.Timeout):
         return TRANSPORT
-    except Exception:  # broken body (ChunkedEncodingError, ...), bad URL, ...
+    except Exception:  # bad URL, ...
         return BAD
     try:
         if r.status_code != 200:
             return BAD
-        body = r.json()
+        body = r.json()  # reads the body: stalled, cut, not JSON -> BAD
         ok = isinstance(body, dict) and body.get("firmware") == "arctic-simulator"
-    except Exception:  # not JSON, undecodable, ...
+    except Exception:
         return BAD
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
     return OK if ok else BAD
 
 

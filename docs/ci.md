@@ -146,9 +146,10 @@ collection, so the catalog-driven fault tests are generated as usual:
 1. One bare `GET /api/status`, which is the only check on the bench (the
    simulator client's own reachability check is not used there): HTTP 200
    with JSON `firmware` = `arctic-simulator` passes. Only a transport failure
-   (connect error or timeout) goes further. Anything else (a redirect, which
-   is never followed, another status, a broken or non-JSON body, another
-   `firmware`, an unexpected error) fails as before, with no reset.
+   before the response headers arrive (connect error or timeout) goes
+   further. Anything else (a redirect, which is never followed, another
+   status, a body that is broken, not JSON or stalls after the headers,
+   another `firmware`, an unexpected error) fails as before, with no reset.
 2. **Grace:** poll for up to 60 s. The simulator reconnects on its own with
    backoff capped at 30 s (0.12.1+), so a sim that comes back here is not
    reset; the run still gets a warning saying it recovered by itself.
@@ -167,12 +168,13 @@ Guards:
   `48:CA:43:B6:50:18`), never a `ttyACM` index: the bench controller is on the
   same runner. No match, or more than one, means no reset.
 * If another process has the port open (a serial monitor or flasher), it is
-  reported and left alone; the port is also opened exclusively. This is
-  advisory: it scans `/proc` for open descriptors, then opens with
-  `exclusive=True` (`TIOCEXCL`). A process that opens the port between the
-  scan and our open without asking for exclusivity, or runs as root, is not
-  detected. So don't attach a serial monitor or flasher to the simulator
-  while device tests may run.
+  reported and left alone. This is advisory: it scans `/proc` for open
+  descriptors, then opens the port with pyserial's `exclusive=True`, which is
+  an advisory `flock(LOCK_EX)`, not `TIOCEXCL`. The lock only stops openers
+  that also take it (e.g. pyserial with `exclusive=True`). A plain `open()`
+  (a serial monitor without locking, esptool, `cat`) between the scan and our
+  open is neither detected nor blocked. So don't attach a serial monitor or
+  flasher to the simulator while device tests may run.
 * Missing pyserial, permission denied and other open errors are reported, and
   the run fails as before. pyserial comes from `tests/requirements.txt` in the
   runner's `~/test-venv`; the runner user is in `dialout`.

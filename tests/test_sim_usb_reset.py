@@ -192,11 +192,17 @@ class _Resp:
     def __init__(self, status=200, body=None, json_exc=None):
         self.status_code, self._body, self._exc = status, body, json_exc
         self.ok = status < 400  # like requests: a 3xx is "ok"
+        self.json_calls = 0
+        self.closed = False
 
     def json(self):
+        self.json_calls += 1
         if self._exc:
             raise self._exc
         return self._body
+
+    def close(self):
+        self.closed = True
 
 
 SIM_STATUS = {"firmware": "arctic-simulator", "version": "0.12.1"}
@@ -223,6 +229,9 @@ def _probe_cases():
         ("connect", requests.ConnectionError("no route"), sur.TRANSPORT),
         ("connect-timeout", requests.ConnectTimeout("timed out"), sur.TRANSPORT),
         ("read-timeout", requests.ReadTimeout("timed out"), sur.TRANSPORT),
+        # Body-read failures after a 200 (stream=True: they surface from json())
+        ("body-read-timeout", _Resp(json_exc=requests.exceptions.ConnectionError("read timed out")), sur.BAD),
+        ("body-cut", _Resp(json_exc=requests.exceptions.ChunkedEncodingError("cut")), sur.BAD),
     ]
 
 
@@ -230,8 +239,8 @@ def _fake_get(monkeypatch, outcome):
     import requests
     calls = []
 
-    def get(url, timeout, allow_redirects=True):
-        calls.append((url, allow_redirects))
+    def get(url, timeout, allow_redirects=True, stream=False):
+        calls.append((url, allow_redirects, stream))
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome
@@ -245,7 +254,12 @@ def test_probe_classifies_responses(monkeypatch, name):
     _, outcome, want = next(c for c in _probe_cases() if c[0] == name)
     calls = _fake_get(monkeypatch, outcome)
     assert sur.probe(URL + "/") == want
-    assert calls == [(URL + "/api/status", False)]  # never follows redirects
+    # never follows redirects; streams so the status is seen before the body
+    assert calls == [(URL + "/api/status", False, True)]
+    if isinstance(outcome, _Resp):
+        assert outcome.closed
+        if outcome.status_code != 200:
+            assert outcome.json_calls == 0  # body never read on a bad status
 
 
 @pytest.mark.parametrize("name", [c[0] for c in _probe_cases() if c[2] == sur.BAD])
@@ -259,6 +273,79 @@ def test_non_transport_failures_never_pulse_usb(monkeypatch, name):
                                try_reset_fn=lambda: resets.append(1) or ("reset", "x"))
     assert not out.reachable and resets == []
     assert "not resetting" in out.note
+
+
+# --- probe against a real loopback server ------------------------------------
+
+def _stalling_server(head: bytes, body: bytes = b""):
+    """A loopback HTTP server that sends `head` (+ `body`) and then holds the
+    connection open without finishing the body until stopped."""
+    import socket
+    import threading
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(0.2)
+    release = threading.Event()
+
+    def handle(conn):
+        with conn:
+            conn.recv(4096)
+            conn.sendall(head + body)
+            release.wait(10)  # stall the rest of the body
+
+    def serve():
+        while not release.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            # One thread per connection, so every probe gets its headers at once.
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+
+    def stop():
+        release.set()
+        t.join(5)
+        srv.close()
+
+    return f"http://127.0.0.1:{srv.getsockname()[1]}", stop
+
+
+@pytest.mark.parametrize("status,body", [
+    (500, b""),                       # error headers, then nothing
+    (200, b'{"firmware": "arctic-'),  # good headers, body stalls midway
+])
+def test_headers_then_stalled_body_is_bad_and_never_pulses_usb(status, body):
+    import functools
+    head = (f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n"
+            f"Content-Length: 1000\r\n\r\n").encode()
+    url, stop = _stalling_server(head, body)
+    try:
+        quick = functools.partial(sur.probe, timeout=0.5)
+        assert quick(url) == sur.BAD
+        resets = []
+        out = sur.ensure_reachable(url, lambda fn, t: fn(), probe_fn=quick,
+                                   try_reset_fn=lambda: resets.append(1) or ("reset", "x"))
+        assert not out.reachable and resets == []
+        assert "not resetting" in out.note
+    finally:
+        stop()
+
+
+def test_loopback_no_listener_is_transport():
+    # Contrast: nothing listening (connection refused) is a transport failure.
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    assert sur.probe(f"http://127.0.0.1:{port}", timeout=0.5) == sur.TRANSPORT
 
 
 # --- ensure_reachable ---------------------------------------------------------
