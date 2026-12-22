@@ -275,6 +275,66 @@ class TestHeatpumpStatus:
         assert 0 <= data["fan_speed"] <= 3
 
 
+# ── Raw register diagnostics ─────────────────────────────────────────────
+
+
+class TestRawRegisterDiagnostics:
+    """GET /api/heatpump/raw and /api/heatpump/windows.
+
+    Production, read-only diagnostics used to snapshot every register (decoded
+    or not) around field faults. They must answer with the documented shape for
+    an authenticated client, refuse anonymous ones, and stay GET-only.
+    """
+
+    def test_raw_registers_shape(self):
+        r = _get("/api/heatpump/raw")
+        assert r.status_code == 200, r.text
+        assert r.headers.get("Content-Type", "").startswith("application/json")
+        data = r.json()
+        assert isinstance(data["now_ms"], int) and data["now_ms"] > 0
+        assert isinstance(data["external_feed"], bool)
+        assert isinstance(data["base"], int) and data["base"] >= 0
+        regs = data["regs"]
+        assert isinstance(regs, list)
+        # The controller always holds the whole register window, so the
+        # snapshot is never empty and count matches what was streamed.
+        assert data["count"] == len(regs) > 0
+        assert all(isinstance(v, int) and 0 <= v <= 0xFFFF for v in regs)
+
+    def test_observed_windows_shape(self):
+        r = _get("/api/heatpump/windows")
+        assert r.status_code == 200, r.text
+        assert r.headers.get("Content-Type", "").startswith("application/json")
+        data = r.json()
+        assert isinstance(data["now_ms"], int) and data["now_ms"] > 0
+        windows = data["windows"]
+        assert isinstance(windows, list)
+        assert data["count"] == len(windows) <= 64
+        for w in windows:
+            assert set(w) >= {"addr", "len", "known", "hits", "last_ms", "payload"}
+            assert isinstance(w["known"], bool)
+            assert w["hits"] >= 1
+            # last_ms and now_ms share the uptime clock.
+            assert w["last_ms"] <= data["now_ms"]
+            assert len(w["payload"]) <= 64
+            assert all(isinstance(b, int) and 0 <= b <= 0xFF for b in w["payload"])
+
+    @pytest.mark.parametrize("path", ["/api/heatpump/raw", "/api/heatpump/windows"])
+    def test_requires_auth(self, path):
+        r = _session.get(f"{BASE_URL}{path}", timeout=10)
+        assert r.status_code == 401, f"{path} answered {r.status_code} without auth"
+
+    @pytest.mark.parametrize("path", ["/api/heatpump/raw", "/api/heatpump/windows"])
+    def test_rejects_wrong_api_key(self, path):
+        r = _session.get(f"{BASE_URL}{path}", headers=_headers("0" * 32), timeout=10)
+        assert r.status_code == 401, f"{path} answered {r.status_code} to a wrong key"
+
+    @pytest.mark.parametrize("path", ["/api/heatpump/raw", "/api/heatpump/windows"])
+    def test_read_only(self, path):
+        r = _session.post(f"{BASE_URL}{path}", headers=_headers(), json={}, timeout=10)
+        assert r.status_code == 405, f"POST {path} answered {r.status_code}"
+
+
 # ── Demo Mode Injection ──────────────────────────────────────────────────
 
 

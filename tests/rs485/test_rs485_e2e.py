@@ -140,6 +140,42 @@ def test_many_fields_in_one_atomic_update(sim, device):
 
 
 # ---------------------------------------------------------------------------
+# Raw register diagnostics (production endpoints used to diagnose field faults)
+# ---------------------------------------------------------------------------
+
+def test_raw_register_snapshot_tracks_the_bus(sim, device):
+    """/api/heatpump/raw relays live bus data: a value the unit changes shows
+    up as a changed register, without the test knowing which register."""
+    path = NUMERIC_FIELDS["outlet_water_temp"]
+    snapshots = []
+    for v in (31, 36):
+        sim.set(outlet_water_temp=v)
+        wait_until(lambda: _get(device.get_heatpump_status(), path) == v,
+                   desc=f"controller outlet == {v}")
+        raw = device.get_heatpump_raw()
+        assert raw["count"] == len(raw["regs"]) > 0
+        assert raw["now_ms"] > 0
+        assert isinstance(raw["external_feed"], bool)
+        snapshots.append(raw["regs"])
+    assert snapshots[0] != snapshots[1], "raw registers did not change with the bus"
+
+
+def test_observed_windows_list_what_the_unit_answers(sim, device):
+    """/api/heatpump/windows catalogs every response window seen on the bus,
+    each with its latest payload."""
+    data = wait_until(lambda: (lambda d: d if d["count"] else None)(device.get_heatpump_windows()),
+                      desc="at least one observed window")
+    windows = data["windows"]
+    assert data["count"] == len(windows) <= 64
+    assert any(w["known"] for w in windows)
+    for w in windows:
+        assert w["hits"] >= 1
+        assert w["last_ms"] <= data["now_ms"]  # same uptime clock
+        assert 0 < len(w["payload"]) <= 64
+        assert all(0 <= b <= 0xFF for b in w["payload"])
+
+
+# ---------------------------------------------------------------------------
 # Flags, compressor and derived operation
 # ---------------------------------------------------------------------------
 

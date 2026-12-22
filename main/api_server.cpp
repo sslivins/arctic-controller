@@ -282,13 +282,10 @@ static esp_err_t auth_apikey_get_handler(httpd_req_t* req);
 static esp_err_t auth_apikey_regenerate_handler(httpd_req_t* req);
 static esp_err_t heatpump_status_handler(httpd_req_t* req);
 static esp_err_t heatpump_catalog_handler(httpd_req_t* req);
-#ifdef CONFIG_TEST_ENDPOINTS
-// Protocol-debug endpoints (raw register cache / observed Tuya windows). They
-// surface raw register addresses, so they are compiled only into debug/test
-// builds and never ship in a production image.
+// Read-only register diagnostics (raw register cache / observed Tuya windows).
+// Shipped in production for field-fault diagnosis; API key or session required.
 static esp_err_t heatpump_raw_handler(httpd_req_t* req);
 static esp_err_t heatpump_windows_handler(httpd_req_t* req);
-#endif
 static esp_err_t heatpump_advanced_get_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_single_get_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_put_handler(httpd_req_t* req);
@@ -1500,8 +1497,7 @@ static bool api_server_start_locked(void)
     };
     REGISTER_URI(heatpump_catalog_uri);
     
-#ifdef CONFIG_TEST_ENDPOINTS
-    // GET /api/heatpump/raw - debug raw register cache dump (debug/test only)
+    // GET /api/heatpump/raw - raw register cache snapshot (read-only diagnostic)
     httpd_uri_t heatpump_raw_uri = {
         .uri = "/api/heatpump/raw",
         .method = HTTP_GET,
@@ -1510,7 +1506,7 @@ static bool api_server_start_locked(void)
     };
     REGISTER_URI(heatpump_raw_uri);
 
-    // GET /api/heatpump/windows - debug observed Tuya window catalog (debug/test only)
+    // GET /api/heatpump/windows - observed Tuya window catalog (read-only diagnostic)
     httpd_uri_t heatpump_windows_uri = {
         .uri = "/api/heatpump/windows",
         .method = HTTP_GET,
@@ -1518,7 +1514,6 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(heatpump_windows_uri);
-#endif
     
     // GET /api/heatpump/advanced - List all advanced (AP) parameters
     httpd_uri_t heatpump_advanced_uri = {
@@ -5150,11 +5145,69 @@ static esp_err_t heatpump_catalog_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
-#ifdef CONFIG_TEST_ENDPOINTS
-// GET /api/heatpump/raw - Debug: dump the raw fed Tuya register cache as a
-// flat JSON array (index 0 == wire byte offset `base`). Used for calibrating the
-// ECO-600 Tuya byte->field mapping against live idle/running snapshots.
-// Compiled into debug/test builds only (exposes raw register addresses).
+// ---- Raw register diagnostics (production, read-only, API key/session) ----
+//
+// GET /api/heatpump/raw and GET /api/heatpump/windows ship in every build so
+// field faults (e.g. P06 trips) can be diagnosed from full register snapshots,
+// including registers the codec does not decode yet. Both are read-only and
+// need the API key or a web session.
+//
+// Both stream their JSON in small chunks from a fixed stack buffer instead of
+// building a cJSON tree: CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL puts cJSON's small
+// nodes in internal RAM, and the window catalog alone would need thousands of
+// them (#234). The snapshots are copied into fixed PSRAM buffers, so a request
+// allocates nothing.
+
+// Streams JSON text through a fixed stack buffer, sending it as HTTP chunks
+// whenever the next piece doesn't fit. Once a send fails (client gone) every
+// later call is a no-op and ok() reports false.
+class DiagJsonStream {
+public:
+    explicit DiagJsonStream(httpd_req_t* req) : req_(req) {}
+
+    void add(const char* fmt, ...) __attribute__((format(printf, 2, 3)))
+    {
+        // Two tries: as-is, then again after flushing. A piece that doesn't fit
+        // an empty buffer (cannot happen with the fixed formats below) is dropped
+        // and fails the stream rather than looping.
+        for (int attempt = 0; ok_ && attempt < 2; ++attempt) {
+            va_list ap;
+            va_start(ap, fmt);
+            const int n = vsnprintf(buf_ + len_, sizeof(buf_) - len_, fmt, ap);
+            va_end(ap);
+            if (n >= 0 && (size_t)n < sizeof(buf_) - len_) {
+                len_ += (size_t)n;
+                return;
+            }
+            buf_[len_] = '\0';
+            if (attempt == 0) flush();
+            else ok_ = false;
+        }
+    }
+
+    // Sends what's buffered and terminates the chunked response.
+    esp_err_t finish()
+    {
+        flush();
+        if (!ok_) return ESP_FAIL;
+        return httpd_resp_send_chunk(req_, NULL, 0);
+    }
+
+private:
+    void flush()
+    {
+        if (ok_ && len_ > 0 && httpd_resp_send_chunk(req_, buf_, len_) != ESP_OK) ok_ = false;
+        len_ = 0;
+    }
+
+    httpd_req_t* req_;
+    char buf_[512];
+    size_t len_ = 0;
+    bool ok_ = true;
+};
+
+// GET /api/heatpump/raw - the raw fed Tuya register cache as a flat JSON array
+// (index 0 == wire byte offset `base`).
 static esp_err_t heatpump_raw_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
@@ -5162,31 +5215,28 @@ static esp_err_t heatpump_raw_handler(httpd_req_t* req)
         return ESP_OK;
     }
 
-    set_json_content_type(req);
-
-    static uint16_t regs[160];
+    // Snapshot under the image lock into a fixed PSRAM buffer, as before only
+    // touched by the web server thread (one full-size server runs at a time).
+    EXT_RAM_BSS_ATTR static uint16_t regs[arctic::kRawRegisterCapacity];
     uint16_t base = 0;
-    uint16_t n = arctic::getRawRegisters(regs, sizeof(regs) / sizeof(regs[0]), &base);
+    const uint16_t n = arctic::getRawRegisters(regs, sizeof(regs) / sizeof(regs[0]), &base);
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
-    cJSON* root = cJSON_CreateObject();
-    cJSON_AddBoolToObject(root, "external_feed", arctic::isExternalFeed());
-    cJSON_AddNumberToObject(root, "base", base);
-    cJSON_AddNumberToObject(root, "count", n);
-    cJSON* arr = cJSON_AddArrayToObject(root, "regs");
+    set_json_content_type(req);
+    DiagJsonStream out(req);
+    out.add("{\"now_ms\":%lu,\"external_feed\":%s,\"base\":%u,\"count\":%u,\"regs\":[",
+            (unsigned long)now_ms, arctic::isExternalFeed() ? "true" : "false",
+            (unsigned)base, (unsigned)n);
     for (uint16_t i = 0; i < n; ++i) {
-        cJSON_AddItemToArray(arr, cJSON_CreateNumber(regs[i]));
+        out.add("%s%u", i ? "," : "", (unsigned)regs[i]);
     }
-
-    char* json_str = cJSON_PrintUnformatted(root);
-    httpd_resp_sendstr(req, json_str);
-    free(json_str);
-    cJSON_Delete(root);
-
-    return ESP_OK;
+    out.add("]}");
+    return out.finish();
 }
-// Diagnostic: dump the catalog of Tuya response windows observed on the bus,
-// including full payloads (with prefix bytes the register feed strips) and any
-// windows the codec does not yet map. Used to locate un-decoded register blocks.
+
+// GET /api/heatpump/windows - the catalog of Tuya response windows observed on
+// the bus, including full payloads (with prefix bytes the register feed strips)
+// and any windows the codec does not yet map.
 static esp_err_t heatpump_windows_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
@@ -5194,36 +5244,29 @@ static esp_err_t heatpump_windows_handler(httpd_req_t* req)
         return ESP_OK;
     }
 
+    // Bounded by the library catalog's fixed capacity and payload size.
+    EXT_RAM_BSS_ATTR static arctic::MaconObservedWindow wins[arctic::MaconObservedCatalog::kMax];
+    const uint16_t n = arctic::getObservedWindows(wins, sizeof(wins) / sizeof(wins[0]));
+    // Same clock as each window's last_ms (controller uptime, ms).
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+
     set_json_content_type(req);
-
-    EXT_RAM_BSS_ATTR static arctic::MaconObservedWindow wins[64];
-    uint16_t n = arctic::getObservedWindows(wins, sizeof(wins) / sizeof(wins[0]));
-
-    cJSON* root = cJSON_CreateObject();
-    cJSON_AddNumberToObject(root, "count", n);
-    cJSON* arr = cJSON_AddArrayToObject(root, "windows");
+    DiagJsonStream out(req);
+    out.add("{\"now_ms\":%lu,\"count\":%u,\"windows\":[", (unsigned long)now_ms, (unsigned)n);
     for (uint16_t i = 0; i < n; ++i) {
-        cJSON* w = cJSON_CreateObject();
-        cJSON_AddNumberToObject(w, "addr", wins[i].field_a);
-        cJSON_AddNumberToObject(w, "len", wins[i].field_b);
-        cJSON_AddBoolToObject(w, "known", wins[i].known != 0);
-        cJSON_AddNumberToObject(w, "hits", wins[i].hits);
-        cJSON_AddNumberToObject(w, "last_ms", wins[i].last_ms);
-        cJSON* p = cJSON_AddArrayToObject(w, "payload");
-        for (uint8_t j = 0; j < wins[i].payload_len; ++j) {
-            cJSON_AddItemToArray(p, cJSON_CreateNumber(wins[i].payload[j]));
+        const arctic::MaconObservedWindow& w = wins[i];
+        const size_t plen = w.payload_len < sizeof(w.payload) ? w.payload_len : sizeof(w.payload);
+        out.add("%s{\"addr\":%u,\"len\":%u,\"known\":%s,\"hits\":%lu,\"last_ms\":%lu,\"payload\":[",
+                i ? "," : "", (unsigned)w.field_a, (unsigned)w.field_b,
+                w.known ? "true" : "false", (unsigned long)w.hits, (unsigned long)w.last_ms);
+        for (size_t j = 0; j < plen; ++j) {
+            out.add("%s%u", j ? "," : "", (unsigned)w.payload[j]);
         }
-        cJSON_AddItemToArray(arr, w);
+        out.add("]}");
     }
-
-    char* json_str = cJSON_PrintUnformatted(root);
-    httpd_resp_sendstr(req, json_str);
-    free(json_str);
-    cJSON_Delete(root);
-
-    return ESP_OK;
+    out.add("]}");
+    return out.finish();
 }
-#endif  // CONFIG_TEST_ENDPOINTS
 // ============================================================================
 // Heat Pump Parameters API
 // ============================================================================

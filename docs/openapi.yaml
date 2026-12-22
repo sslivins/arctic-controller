@@ -2627,8 +2627,14 @@ paths:
       - HeatPump
       summary: Get raw heat-pump register cache
       description: |
-        Internal diagnostic endpoint that returns the raw register window used
-        while calibrating and troubleshooting the Tuya field mapping.
+        Read-only diagnostic snapshot of the raw register window the controller
+        holds for the heat pump, including registers the firmware does not
+        decode yet. Available in every firmware build (production included)
+        and requires the API key or a web session. Used to compare full
+        register snapshots around field faults (e.g. P06 trips). `regs[i]` is
+        the value at wire offset `base + i`; the layout follows the unit's wire
+        format and may change between releases, so it is not a stable
+        integration API. Streamed as a chunked response.
       operationId: getHeatpumpRawRegisters
       x-internal: true
       security:
@@ -2641,7 +2647,12 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [now_ms, external_feed, base, count, regs]
                 properties:
+                  now_ms:
+                    type: integer
+                    minimum: 0
+                    description: Controller uptime in ms when the snapshot was taken (same clock as `last_ms` in /api/heatpump/windows), for lining snapshots up with the event log.
                   external_feed:
                     type: boolean
                   base:
@@ -2672,8 +2683,13 @@ paths:
       - HeatPump
       summary: Get observed Tuya response windows
       description: |
-        Internal diagnostic endpoint that returns the catalog of response
-        windows observed on the heat-pump bus, including unmapped payloads.
+        Read-only diagnostic catalog of the response windows observed on the
+        heat-pump bus (up to 64), with each window's most recent full payload
+        (up to 64 bytes), including windows the firmware does not map yet.
+        Available in every firmware build (production included) and requires
+        the API key or a web session. The content follows the unit's wire
+        format and may change between releases, so it is not a stable
+        integration API. Streamed as a chunked response.
       operationId: getHeatpumpObservedWindows
       x-internal: true
       security:
@@ -2686,14 +2702,21 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [now_ms, count, windows]
                 properties:
+                  now_ms:
+                    type: integer
+                    minimum: 0
+                    description: Controller uptime in ms when the snapshot was taken (same clock as `last_ms` in /api/heatpump/windows), for lining snapshots up with the event log.
                   count:
                     type: integer
                     minimum: 0
                   windows:
                     type: array
+                    maxItems: 64
                     items:
                       type: object
+                      required: [addr, len, known, hits, last_ms, payload]
                       properties:
                         addr:
                           type: integer
@@ -2711,6 +2734,7 @@ paths:
                           minimum: 0
                         payload:
                           type: array
+                          maxItems: 64
                           items:
                             type: integer
                             minimum: 0
