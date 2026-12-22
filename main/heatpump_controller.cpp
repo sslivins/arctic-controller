@@ -823,6 +823,9 @@ static void applyMaconMapping() {
 uint16_t getRawRegisters(uint16_t* out, uint16_t max_count, uint16_t* base_out) {
     // The image relays its bytes without interpretation; it owns the window base
     // so the controller needs no window-bound constants of its own.
+    static_assert(MaconImage::window_count() <= kRawRegisterCapacity,
+                  "kRawRegisterCapacity must hold the whole library register image, "
+                  "or GET /api/heatpump/raw silently truncates");
     imageLock();
     uint16_t n = s_image.raw(base_out, out, max_count);
     imageUnlock();

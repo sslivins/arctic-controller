@@ -154,6 +154,7 @@ def test_raw_register_snapshot_tracks_the_bus(sim, device):
                    desc=f"controller outlet == {v}")
         raw = device.get_heatpump_raw()
         assert raw["count"] == len(raw["regs"]) > 0
+        assert raw["now_ms"] > 0
         assert isinstance(raw["external_feed"], bool)
         snapshots.append(raw["regs"])
     assert snapshots[0] != snapshots[1], "raw registers did not change with the bus"
@@ -169,6 +170,7 @@ def test_observed_windows_list_what_the_unit_answers(sim, device):
     assert any(w["known"] for w in windows)
     for w in windows:
         assert w["hits"] >= 1
+        assert w["last_ms"] <= data["now_ms"]  # same uptime clock
         assert 0 < len(w["payload"]) <= 64
         assert all(0 <= b <= 0xFF for b in w["payload"])
 

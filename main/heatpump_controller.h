@@ -361,9 +361,11 @@ void feedListenerBytes(const uint8_t* data, size_t len);
 // Snapshot of the library listener statistics (diagnostics / heartbeat).
 MaconListenerStats getListenerStats();
 
-// Debug/calibration: copy the raw fed register cache into `out` (up to
-// `max_count` entries). Returns the number of registers copied. `base_out`
-// receives the wire byte offset of index 0.
+// Diagnostics: copy the raw fed register cache into `out` (up to `max_count`
+// entries). Returns the number of registers copied. `base_out` receives the
+// wire byte offset of index 0. A buffer of kRawRegisterCapacity always holds
+// the whole cache (heatpump_controller.cpp asserts it against the library).
+constexpr uint16_t kRawRegisterCapacity = 160;
 uint16_t getRawRegisters(uint16_t* out, uint16_t max_count, uint16_t* base_out);
 
 // Copy the library-owned observed-window diagnostic catalog into `out` (up to

@@ -2647,8 +2647,12 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [external_feed, base, count, regs]
+                required: [now_ms, external_feed, base, count, regs]
                 properties:
+                  now_ms:
+                    type: integer
+                    minimum: 0
+                    description: Controller uptime in ms when the snapshot was taken (same clock as `last_ms` in /api/heatpump/windows), for lining snapshots up with the event log.
                   external_feed:
                     type: boolean
                   base:
@@ -2698,13 +2702,18 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [count, windows]
+                required: [now_ms, count, windows]
                 properties:
+                  now_ms:
+                    type: integer
+                    minimum: 0
+                    description: Controller uptime in ms when the snapshot was taken (same clock as `last_ms` in /api/heatpump/windows), for lining snapshots up with the event log.
                   count:
                     type: integer
                     minimum: 0
                   windows:
                     type: array
+                    maxItems: 64
                     items:
                       type: object
                       required: [addr, len, known, hits, last_ms, payload]
@@ -2725,6 +2734,7 @@ paths:
                           minimum: 0
                         payload:
                           type: array
+                          maxItems: 64
                           items:
                             type: integer
                             minimum: 0

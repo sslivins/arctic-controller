@@ -291,6 +291,7 @@ class TestRawRegisterDiagnostics:
         assert r.status_code == 200, r.text
         assert r.headers.get("Content-Type", "").startswith("application/json")
         data = r.json()
+        assert isinstance(data["now_ms"], int) and data["now_ms"] > 0
         assert isinstance(data["external_feed"], bool)
         assert isinstance(data["base"], int) and data["base"] >= 0
         regs = data["regs"]
@@ -305,6 +306,7 @@ class TestRawRegisterDiagnostics:
         assert r.status_code == 200, r.text
         assert r.headers.get("Content-Type", "").startswith("application/json")
         data = r.json()
+        assert isinstance(data["now_ms"], int) and data["now_ms"] > 0
         windows = data["windows"]
         assert isinstance(windows, list)
         assert data["count"] == len(windows) <= 64
@@ -312,6 +314,8 @@ class TestRawRegisterDiagnostics:
             assert set(w) >= {"addr", "len", "known", "hits", "last_ms", "payload"}
             assert isinstance(w["known"], bool)
             assert w["hits"] >= 1
+            # last_ms and now_ms share the uptime clock.
+            assert w["last_ms"] <= data["now_ms"]
             assert len(w["payload"]) <= 64
             assert all(isinstance(b, int) and 0 <= b <= 0xFF for b in w["payload"])
 

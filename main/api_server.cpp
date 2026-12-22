@@ -5217,14 +5217,16 @@ static esp_err_t heatpump_raw_handler(httpd_req_t* req)
 
     // Snapshot under the image lock into a fixed PSRAM buffer, as before only
     // touched by the web server thread (one full-size server runs at a time).
-    EXT_RAM_BSS_ATTR static uint16_t regs[160];
+    EXT_RAM_BSS_ATTR static uint16_t regs[arctic::kRawRegisterCapacity];
     uint16_t base = 0;
     const uint16_t n = arctic::getRawRegisters(regs, sizeof(regs) / sizeof(regs[0]), &base);
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
     set_json_content_type(req);
     DiagJsonStream out(req);
-    out.add("{\"external_feed\":%s,\"base\":%u,\"count\":%u,\"regs\":[",
-            arctic::isExternalFeed() ? "true" : "false", (unsigned)base, (unsigned)n);
+    out.add("{\"now_ms\":%lu,\"external_feed\":%s,\"base\":%u,\"count\":%u,\"regs\":[",
+            (unsigned long)now_ms, arctic::isExternalFeed() ? "true" : "false",
+            (unsigned)base, (unsigned)n);
     for (uint16_t i = 0; i < n; ++i) {
         out.add("%s%u", i ? "," : "", (unsigned)regs[i]);
     }
@@ -5245,10 +5247,12 @@ static esp_err_t heatpump_windows_handler(httpd_req_t* req)
     // Bounded by the library catalog's fixed capacity and payload size.
     EXT_RAM_BSS_ATTR static arctic::MaconObservedWindow wins[arctic::MaconObservedCatalog::kMax];
     const uint16_t n = arctic::getObservedWindows(wins, sizeof(wins) / sizeof(wins[0]));
+    // Same clock as each window's last_ms (controller uptime, ms).
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
     set_json_content_type(req);
     DiagJsonStream out(req);
-    out.add("{\"count\":%u,\"windows\":[", (unsigned)n);
+    out.add("{\"now_ms\":%lu,\"count\":%u,\"windows\":[", (unsigned long)now_ms, (unsigned)n);
     for (uint16_t i = 0; i < n; ++i) {
         const arctic::MaconObservedWindow& w = wins[i];
         const size_t plen = w.payload_len < sizeof(w.payload) ? w.payload_len : sizeof(w.payload);

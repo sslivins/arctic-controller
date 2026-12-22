@@ -227,7 +227,7 @@ a logged-in web session.
 | Area | Endpoints |
 |------|-----------|
 | System | `/api/status`, `/api/info`, `/api/time`, `/api/time/config`, `/api/time/sync`, `/api/location`, `/api/weather`, `/api/preferences`, `/api/display/brightness` |
-| Heat pump | `/api/heatpump/status`, `/api/heatpump/setpoints`, `/api/heatpump/mode`, `/api/heatpump/errors`, `/api/heatpump/errors/history`, `/api/heatpump/advanced`, `/api/heatpump/windows`, `/api/heatpump/temperature-history`, `/api/heatpump/home-history`, `/api/heatpump/demo` |
+| Heat pump | `/api/heatpump/status`, `/api/heatpump/setpoints`, `/api/heatpump/mode`, `/api/heatpump/errors`, `/api/heatpump/errors/history`, `/api/heatpump/advanced`, `/api/heatpump/raw`, `/api/heatpump/windows`, `/api/heatpump/temperature-history`, `/api/heatpump/home-history`, `/api/heatpump/demo` |
 | Energy and performance | `/api/energy/daily`, `/api/energy/runs`, `/api/energy/totals`, `/api/performance/config`, `/api/performance/test`, `/api/performance/bacnet/discover`, `/api/performance/bacnet/browse` |
 | History and diagnostics | `/api/events`, `/api/logs`, `/api/logs/persisted`, `/api/logs/coredump`, `/api/notifications`, `/api/heatpump/diagnostic`, `/api/screenshot` |
 | Firmware | `/api/ota/status`, `/api/ota/releases`, `/api/ota/github`, `/api/ota/upload`, `/api/ota/reboot` |
