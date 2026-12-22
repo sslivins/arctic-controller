@@ -78,4 +78,34 @@ menu "Arctic Controller"
 
     endchoice
 
+    menu "Fault capture"
+
+        config ARCTIC_FAULT_CAPTURE_PRE_S
+            int "Seconds kept before a trip"
+            range 10 600
+            default 300
+            help
+                Register frames held in the PSRAM ring and written to the
+                capture file when a fault trips.
+
+        config ARCTIC_FAULT_CAPTURE_POST_S
+            int "Seconds recorded after a trip"
+            range 10 1800
+            default 300
+
+        config ARCTIC_FAULT_CAPTURE_MIN_FRAME_MS
+            int "Minimum spacing between frames (ms)"
+            range 0 10000
+            default 1000
+            help
+                One frame per register image refresh, but not more often than
+                this. 0 keeps every refresh.
+
+        config ARCTIC_FAULT_CAPTURE_KEYFRAME_S
+            int "Seconds between full keyframes"
+            range 5 600
+            default 60
+
+    endmenu
+
 endmenu

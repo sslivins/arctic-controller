@@ -1,4 +1,5 @@
 #include "ota_commit.h"
+#include "sdkconfig.h"
 
 #include "ota_manager.h"
 #include "wifi_manager.h"
@@ -35,6 +36,41 @@ static bool s_logged_pending = false;
 static int64_t s_first_eval_us = 0;
 static int64_t s_next_nag_us = 0;
 static const char* s_status = "not_pending";
+static bool s_hold = false;   // testfw: keep a pending image uncommitted
+
+#ifdef CONFIG_TEST_ENDPOINTS
+#define NVS_TEST_NAMESPACE "testfw"
+#define NVS_KEY_OTA_HOLD   "ota_hold"
+
+static void load_hold(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_TEST_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return;
+    uint8_t v = 0;
+    if (nvs_get_u8(nvs, NVS_KEY_OTA_HOLD, &v) == ESP_OK) s_hold = (v != 0);
+    nvs_close(nvs);
+}
+
+bool ota_commit_test_set_hold(bool hold)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_TEST_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return false;
+    err = hold ? nvs_set_u8(nvs, NVS_KEY_OTA_HOLD, 1) : nvs_erase_key(nvs, NVS_KEY_OTA_HOLD);
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    if (err != ESP_OK) return false;
+    s_hold = hold;
+    ESP_LOGW(TAG, "Test commit hold %s", hold ? "set: pending images stay uncommitted" : "cleared");
+    return true;
+}
+#endif
+
+bool ota_commit_hold_active(void)
+{
+    return s_hold;
+}
 
 static void persist_commissioned(void)
 {
@@ -75,6 +111,9 @@ void ota_commit_init(void)
         }
         nvs_close(nvs);
     }
+#ifdef CONFIG_TEST_ENDPOINTS
+    load_hold();
+#endif
     ESP_LOGI(TAG, "Commit criteria armed (commissioned=%s)", s_commissioned ? "yes" : "no");
 }
 
@@ -148,6 +187,11 @@ void ota_commit_eval(void)
 
     if (!s_ui_ready) {
         s_status = "waiting_for_ui";
+        return;
+    }
+
+    if (s_hold) {
+        s_status = "held";
         return;
     }
 

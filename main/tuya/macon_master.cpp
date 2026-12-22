@@ -157,6 +157,7 @@ static void poll_task(void *)
             // library sink can ingest decoded windows internally; the bus mutex
             // is released between polls so a UI/REST write waits at most one
             // in-flight transaction.
+            uint8_t ok_mask = 0;   // bit0 holding (@50..57), bit1 telemetry (@0..49)
             for (int w = 1; w >= 0; --w) {   // @50..57 first, then @0..49 (as before)
                 xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
                 if (paused_locked()) {
@@ -168,6 +169,7 @@ static void poll_task(void *)
                 const bool ok = (w == 1) ? s_master->poll_holding() : s_master->poll_telemetry();
                 publish_poll_stats(ok, w);
                 arctic::liveIngestEndCycle();
+                if (ok) ok_mask |= (w == 1) ? 1 : 2;
                 if (s_pause_resume_pending.load()) {
                     // First transaction since the pause deadline: TX resumed.
                     s_pause_resume_pending.store(false);
@@ -177,6 +179,10 @@ static void poll_task(void *)
                 }
                 xSemaphoreGive(s_bus_mutex);
             }
+            // One fault-capture frame per image refresh (#429). Never waits. A
+            // cycle cut short by a diagnostic pause is not a refresh: no frame
+            // (the capture records the missing seconds as a gap).
+            if (!skipped) arctic::liveIngestCycleComplete(ok_mask);
         }
         if (resumed) {
             paused = false;

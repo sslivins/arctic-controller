@@ -20,8 +20,11 @@
 #include "energy_ledger.h"
 #include "energy_store.h"
 #include "run_store.h"
+#include "history_storage.h"
 #include "time_manager.h"
 #include "task_report.h"
+#include "fault_capture.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -39,6 +42,7 @@ namespace arctic {
 
 // Forward declaration: decode the real-Tuya register cache into HeatPumpState.
 static void applyMaconMapping();
+static void pushCaptureFrame(uint8_t mask);
 
 // State protected by mutex
 static HeatPumpState s_state;
@@ -56,6 +60,9 @@ static bool s_outlet_valid = false;
 static bool s_tank_valid = false;
 static bool s_outdoor_coil_valid = false;
 static bool s_outdoor_air_valid = false;
+static bool s_suction_valid = false;
+static bool s_discharge_valid = false;
+static bool s_ipm_valid = false;
 // Energy ledger, under s_state_mutex.
 static energy::EnergyLedger s_ledger;
 static bool s_ledger_loaded = false;
@@ -70,6 +77,18 @@ static SemaphoreHandle_t s_persist_mutex = nullptr;
 static energy::Day s_ledger_day = {};
 static energy::PowerAverager s_power_avg;
 static energy::PerfAverager s_perf_avg;
+// Telemetry v3 averages (#429): compressor Hz x10 and AC current x10.
+static energy::PowerAverager s_hz_avg;
+static energy::PowerAverager s_amps_avg;
+// 30 s sample cuts, under s_state_mutex. The queue is PSRAM; the recorder
+// drains it within one interval, so 4 entries only cover a stalled recorder.
+static constexpr uint32_t kTelemetryCutMs = HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC * 1000;
+static constexpr size_t kCutQueue = 4;
+EXT_RAM_BSS_ATTR static TelemetryCut s_cut_queue[kCutQueue];
+static uint8_t s_cut_head = 0;
+static uint8_t s_cut_count = 0;
+static uint32_t s_next_cut_ms = 0;
+static uint32_t s_cuts_dropped = 0;
 // Per-run summaries, under s_state_mutex. Finished runs wait here for
 // persistEnergyLedger() to store them.
 static energy::RunTracker s_runs;
@@ -247,7 +266,11 @@ static void detectAndLogStateEvents() {
             for (size_t j = 0; j < np; ++j) {
                 if (prev_f[j].site == cur_f[i].site) { was_present = true; break; }
             }
-            if (!was_present) event_log_record(EVENT_ERROR_APPEARED, cur_f[i].site);
+            if (!was_present) {
+                event_log_record(EVENT_ERROR_APPEARED, cur_f[i].site);
+                // Same edge as the event (#429): one detector for both.
+                fault_capture::trip(cur_f[i].site);
+            }
         }
         for (size_t j = 0; j < np; ++j) {
             bool still_present = false;
@@ -355,6 +378,11 @@ static void demoSyncTask(void*) {
         xSemaphoreGive(s_state_mutex);
 
         updateErrorHistory(f_run, f_ee, f_comp, f_elec, f_ref);
+
+        // Demo frames for fault capture at the live poll cadence (~1 s).
+        static bool s_demo_frame_tick = false;
+        s_demo_frame_tick = !s_demo_frame_tick;
+        if (s_demo_frame_tick) pushCaptureFrame(3);
 
         vTaskDelay(pdMS_TO_TICKS(500));
     }
@@ -640,6 +668,86 @@ __attribute__((noinline)) static void bookEnergy(const MaconState& ms, const per
     updateEnergyLedger(energy_in);
 }
 
+// Copies the image (one frame per refresh) into the fault-capture ring.
+// PSRAM scratch: callers are the bus poll task and the demo task, never both
+// (demo mode has no live bus), so one buffer suffices.
+static void pushCaptureFrame(uint8_t mask) {
+    EXT_RAM_BSS_ATTR static uint16_t regs[kRawRegisterCapacity];
+    uint16_t base = 0;
+    imageLock();
+    const uint16_t n = s_image.raw(&base, regs, kRawRegisterCapacity);
+    imageUnlock();
+    fault_capture::push_frame(mask, mask != 0, base, n, regs);
+}
+
+static TelemetrySnapshot buildTelemetrySnapshotLocked(uint32_t now);
+
+// Caller holds s_state_mutex. Cuts every sample whose deadline has passed,
+// using the accumulators as they stand: nothing after the deadline has been
+// added yet (the ingest side calls this before adding the new reading).
+static void cutIfDueLocked(uint32_t now) {
+    if (s_next_cut_ms == 0) {
+        s_next_cut_ms = (now / kTelemetryCutMs + 1) * kTelemetryCutMs;
+        return;
+    }
+    // A long stall (e.g. debugger) skips stale deadlines rather than looping.
+    if ((int32_t)(now - s_next_cut_ms) > (int32_t)(kCutQueue * kTelemetryCutMs)) {
+        s_next_cut_ms = (now / kTelemetryCutMs) * kTelemetryCutMs;
+    }
+    while ((int32_t)(now - s_next_cut_ms) >= 0) {
+        const uint32_t b = s_next_cut_ms;
+        s_next_cut_ms += kTelemetryCutMs;
+        TelemetryCut c;
+        c.snap = buildTelemetrySnapshotLocked(b);
+        if (time_mgr_is_synced()) {
+            const time_t t = time(nullptr);
+            const uint32_t late_s = (now - b) / 1000;
+            if (t > (time_t)late_s) c.unix_s = (uint32_t)t - late_s;
+        }
+        c.power_valid = s_power_avg.take(b, &c.power_w) && c.snap.connected;
+        c.perf_valid = s_perf_avg.take(b, &c.heat_w, &c.cop_x100) && c.snap.connected;
+        c.hz_valid = s_hz_avg.take(b, &c.compressor_deci_hz) && c.snap.connected;
+        c.amps_valid = s_amps_avg.take(b, &c.ac_deci_a) && c.snap.connected;
+        if (s_cut_count == kCutQueue) {
+            s_cut_head = (uint8_t)((s_cut_head + 1) % kCutQueue);
+            s_cut_count--;
+            s_cuts_dropped++;
+        }
+        s_cut_queue[(s_cut_head + s_cut_count) % kCutQueue] = c;
+        s_cut_count++;
+    }
+}
+
+void telemetryCutIfDue() {
+    ensureImageMutex();
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    cutIfDueLocked(getTimeMs());
+    xSemaphoreGive(s_state_mutex);
+}
+
+bool popTelemetryCut(TelemetryCut* out) {
+    ensureImageMutex();
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    const bool ok = s_cut_count > 0;
+    if (ok) {
+        *out = s_cut_queue[s_cut_head];
+        s_cut_head = (uint8_t)((s_cut_head + 1) % kCutQueue);
+        s_cut_count--;
+    }
+    xSemaphoreGive(s_state_mutex);
+    return ok;
+}
+
+uint32_t telemetryMsUntilCut() {
+    const uint32_t now = getTimeMs();
+    const uint32_t next = s_next_cut_ms;   // racy read is fine: a hint
+    if (next == 0) return kTelemetryCutMs;
+    const int32_t d = (int32_t)(next - now);
+    return d > 0 ? (uint32_t)d : 0;
+}
+
+uint32_t telemetryCutsDropped() { return s_cuts_dropped; }
+
 static void applyMaconMapping() {
     // The arctic-macon library owns the register->field mapping. Copy the opaque
     // image under its own lock, release it, then decode the copy — so the image
@@ -691,6 +799,10 @@ static void applyMaconMapping() {
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
 
+    // Telemetry sample boundary first: the cut must see only readings from
+    // before the deadline (#429 rev 3 item 8).
+    cutIfDueLocked(getTimeMs());
+
     // Temperatures (signed whole °C).
     s_state.water_tank_temp      = ms.water_tank_c;
     s_state.outlet_water_temp    = ms.outlet_c;
@@ -726,6 +838,9 @@ static void applyMaconMapping() {
     s_tank_valid = ms.water_tank_valid;
     s_outdoor_coil_valid = ms.outdoor_coil_valid;
     s_outdoor_air_valid = ms.outdoor_ambient_valid;
+    s_suction_valid = ms.suction_valid;
+    s_discharge_valid = ms.discharge_valid;
+    s_ipm_valid = ms.ipm_valid;
     s_cooling_setpoint_valid = ms.cooling_setpoint_valid;
     s_heating_setpoint_valid = ms.heating_setpoint_valid;
     s_heating_setpoint_decoded = ms.heating_setpoint_valid;
@@ -792,6 +907,8 @@ static void applyMaconMapping() {
     s_perf_avg.add(getTimeMs(), perf.valid && ms.realtime_power_valid,
                    (uint32_t)(perf.thermal_w < 0 ? -perf.thermal_w : perf.thermal_w),
                    ms.realtime_power_w);
+    s_hz_avg.add(getTimeMs(), ms.compressor_freq_valid, (uint32_t)ms.compressor_freq * 10u);
+    s_amps_avg.add(getTimeMs(), ms.ac_current_valid, (uint32_t)ms.ac_current * 10u);
     bookEnergy(ms, perf_cfg, sel, external, perf_in, perf);
     s_state.thermal_w = perf.valid ? perf.thermal_w : 0;
     s_state.cop_x100  = perf.valid ? perf.cop_x100 : 0;
@@ -917,6 +1034,10 @@ void liveIngestBeginCycle() {
     s_live_sink.set_now_ms(getTimeMs());
 }
 
+void liveIngestCycleComplete(uint8_t window_mask) {
+    pushCaptureFrame(window_mask);
+}
+
 void liveIngestEndCycle() {
     const bool any = s_live_sink.any_since_reset();
     const MaconCoverage cov = s_live_sink.take_coverage();
@@ -934,10 +1055,18 @@ static void applySnapshotTrends(TelemetrySnapshot& snapshot) {
 }
 
 TelemetrySnapshot getTelemetrySnapshot() {
-        TelemetrySnapshot snapshot;
-        const uint32_t now = getTimeMs();
+    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    const TelemetrySnapshot snapshot = buildTelemetrySnapshotLocked(getTimeMs());
+    xSemaphoreGive(s_state_mutex);
+    return snapshot;
+}
 
-        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+// Plausible range for refrigerant-side temperatures (suction, discharge, IPM).
+static bool refrigerant_temp_ok(int16_t c) { return c >= -60 && c <= 200; }
+
+// Caller holds s_state_mutex.
+static TelemetrySnapshot buildTelemetrySnapshotLocked(uint32_t now) {
+        TelemetrySnapshot snapshot;
         if (s_demo_mode) {
             snapshot.connected = s_state.connected;
             snapshot.inlet_valid = snapshot.connected;
@@ -952,6 +1081,20 @@ TelemetrySnapshot getTelemetrySnapshot() {
             snapshot.outdoor_coil_c = s_state.outdoor_coil_temp;
             snapshot.outdoor_air_valid = snapshot.connected;
             snapshot.outdoor_air_c = s_state.outdoor_ambient_temp;
+            snapshot.suction_valid = snapshot.connected;
+            snapshot.suction_c = s_state.suction_temp;
+            snapshot.discharge_valid = snapshot.connected;
+            snapshot.discharge_c = s_state.discharge_temp;
+            snapshot.ipm_valid = snapshot.connected;
+            snapshot.ipm_c = s_state.ipm_temp;
+            snapshot.fan_valid = snapshot.connected;
+            snapshot.fan_rpm = s_state.fan_speed;
+            snapshot.eev_valid = snapshot.connected;
+            snapshot.eev_steps = s_state.primary_eev_opening;
+            snapshot.eev_aux_valid = snapshot.connected;
+            snapshot.eev_aux_steps = s_state.aux_eev_opening;
+            snapshot.dc_bus_valid = snapshot.connected;
+            snapshot.dc_bus_v = s_state.dc_voltage;
             if (s_state.operation == HeatPumpOperation::COOLING) {
                 snapshot.operation = TelemetryOperation::COOLING;
             } else if (s_state.operation == HeatPumpOperation::HEATING) {
@@ -974,7 +1117,6 @@ TelemetrySnapshot getTelemetrySnapshot() {
                 snapshot.setpoint_valid = snapshot.connected;
             }
             applySnapshotTrends(snapshot);
-            xSemaphoreGive(s_state_mutex);
             return snapshot;
         }
 
@@ -1005,6 +1147,23 @@ TelemetrySnapshot getTelemetrySnapshot() {
         snapshot.outdoor_air_valid = telemetry_fresh && s_outdoor_air_valid &&
             s_state.outdoor_ambient_temp >= -50 && s_state.outdoor_ambient_temp <= 70;
         snapshot.outdoor_air_c = s_state.outdoor_ambient_temp;
+        snapshot.suction_valid = telemetry_fresh && s_suction_valid &&
+            refrigerant_temp_ok(s_state.suction_temp);
+        snapshot.suction_c = s_state.suction_temp;
+        snapshot.discharge_valid = telemetry_fresh && s_discharge_valid &&
+            refrigerant_temp_ok(s_state.discharge_temp);
+        snapshot.discharge_c = s_state.discharge_temp;
+        snapshot.ipm_valid = telemetry_fresh && s_ipm_valid &&
+            refrigerant_temp_ok(s_state.ipm_temp);
+        snapshot.ipm_c = s_state.ipm_temp;
+        snapshot.fan_valid = telemetry_fresh;
+        snapshot.fan_rpm = s_state.fan_speed;
+        snapshot.eev_valid = telemetry_fresh && s_state.primary_eev_valid;
+        snapshot.eev_steps = s_state.primary_eev_opening;
+        snapshot.eev_aux_valid = telemetry_fresh && s_state.aux_eev_valid;
+        snapshot.eev_aux_steps = s_state.aux_eev_opening;
+        snapshot.dc_bus_valid = telemetry_fresh && s_state.dc_voltage_valid;
+        snapshot.dc_bus_v = s_state.dc_voltage;
 
         if (telemetry_fresh) {
             if (s_state.operation == HeatPumpOperation::COOLING) {
@@ -1052,7 +1211,6 @@ TelemetrySnapshot getTelemetrySnapshot() {
             }
         }
         applySnapshotTrends(snapshot);
-        xSemaphoreGive(s_state_mutex);
         return snapshot;
 }
 
@@ -1338,21 +1496,6 @@ bool getEnergyLifetime(energy::Lifetime* out) {
     return ok;
 }
 
-bool takeAveragePower(uint16_t* watts) {
-    if (s_state_mutex == nullptr) return false;
-    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    const bool ok = s_power_avg.take(getTimeMs(), watts);
-    xSemaphoreGive(s_state_mutex);
-    return ok;
-}
-
-bool takeAveragePerformance(uint16_t* heat_w, uint16_t* cop_x100) {
-    if (s_state_mutex == nullptr) return false;
-    xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    const bool ok = s_perf_avg.take(getTimeMs(), heat_w, cop_x100);
-    xSemaphoreGive(s_state_mutex);
-    return ok;
-}
 
 // ============================================================================
 // Control Functions

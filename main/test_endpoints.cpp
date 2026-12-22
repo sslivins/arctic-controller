@@ -72,6 +72,8 @@
 #include <esp_wifi.h>
 #include <time.h>
 #include <esp_attr.h>
+#include "fault_capture.h"
+#include "ota_commit.h"
 
 static const char* TAG = "test_api";
 
@@ -2810,12 +2812,14 @@ static esp_err_t populate_temperature_history_post_handler(httpd_req_t* req)
 }
 
 // ============================================================================
-// POST /api/test/seed-history?kind=telemetry|events|days|today|runs
+// POST /api/test/seed-history?kind=telemetry|events|days|today|runs[&format=3]
 // Replace one kind of stored history with the records in the body, so a dev
 // unit can show real data copied from another controller
 // (tools/copy_history.py). The body is the raw little-endian records, oldest
 // first:
-//   telemetry  history_telemetry_sample_t (32 bytes; sequence ignored)
+//   telemetry  format 2 (default): the 3.16 sample, 32 bytes, fields up to
+//              flags2; format 3: history_telemetry_sample_t (52 bytes, adds
+//              flags3 and the nine compressor-side fields). Sequence ignored.
 //   events     {u32 timestamp, u32 boot_id, u32 type, u32 payload}
 //   days       energy::DayRecord (112 bytes), closed days only
 //   today      one energy::DayRecord: the open day's totals (date kept)
@@ -2830,9 +2834,15 @@ struct SeedEventRecord {
     uint32_t payload;
 };
 static_assert(sizeof(SeedEventRecord) == 16, "seed-history events wire format");
-static_assert(sizeof(history_telemetry_sample_t) == 32 &&
-                  offsetof(history_telemetry_sample_t, flags2) == 28,
-              "seed-history telemetry wire format");
+// Format 2 is the prefix of the format 3 record up to flags2.
+static constexpr size_t kSeedTelemetryV2Size = 32;
+static_assert(offsetof(history_telemetry_sample_t, flags2) == 28,
+              "seed-history telemetry format 2 wire layout");
+static_assert(sizeof(history_telemetry_sample_t) == 52 &&
+                  offsetof(history_telemetry_sample_t, flags3) == 30 &&
+                  offsetof(history_telemetry_sample_t, suction_deci_c) == 32 &&
+                  offsetof(history_telemetry_sample_t, dc_bus_deci_v) == 48,
+              "seed-history telemetry format 3 wire layout");
 
 static uint32_t seed_local_date(uint32_t epoch)
 {
@@ -2846,14 +2856,25 @@ static uint32_t seed_local_date(uint32_t epoch)
 static esp_err_t seed_history_post_handler(httpd_req_t* req)
 {
     CHECK_SESSION_LOCK(req);
-    char query[48], kind[16] = "";
+    char query[64], kind[16] = "", format[4] = "";
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         httpd_query_key_value(query, "kind", kind, sizeof(kind));
+        httpd_query_key_value(query, "format", format, sizeof(format));
+    }
+    const bool format3 = strcmp(format, "3") == 0;
+    if (format[0] != '\0' && !format3 && strcmp(format, "2") != 0) {
+        send_json_error(req, "400 Bad Request", "format must be 2 or 3");
+        return ESP_OK;
     }
     size_t rec = 0, max_n = 0;
     if (strcmp(kind, "telemetry") == 0) {
-        rec = sizeof(history_telemetry_sample_t);
-        max_n = HISTORY_TELEMETRY_RETENTION_DAYS * 86400 / HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC;
+        rec = format3 ? sizeof(history_telemetry_sample_t) : kSeedTelemetryV2Size;
+        // Bounded by the telemetry ring, so a seed can never reach the
+        // capture region.
+        max_n = history_storage_telemetry_retention_s() / HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC;
+        if (max_n == 0) {
+            max_n = HISTORY_TELEMETRY_RETENTION_DAYS * 86400 / HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC;
+        }
     } else if (strcmp(kind, "events") == 0) {
         rec = sizeof(SeedEventRecord);
         max_n = EVENT_LOG_MAX_ENTRIES;
@@ -2896,13 +2917,26 @@ static esp_err_t seed_history_post_handler(httpd_req_t* req)
     const char* error = nullptr;
 
     if (strcmp(kind, "telemetry") == 0) {
-        const auto* s = reinterpret_cast<const history_telemetry_sample_t*>(body);
-        for (size_t i = 1; i < n && !error; i++) {
+        history_telemetry_sample_t* s = nullptr;
+        if (format3) {
+            s = reinterpret_cast<history_telemetry_sample_t*>(body);
+        } else {
+            s = static_cast<history_telemetry_sample_t*>(heap_caps_calloc(
+                n, sizeof(history_telemetry_sample_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (s == nullptr) error = "Out of memory";
+            for (size_t i = 0; s && i < n; i++) {
+                memcpy(&s[i], body + i * kSeedTelemetryV2Size,
+                       offsetof(history_telemetry_sample_t, flags2) + 1);
+                s[i].flags3 = 0;
+            }
+        }
+        for (size_t i = 1; s && i < n && !error; i++) {
             if (s[i].timestamp <= s[i - 1].timestamp) error = "Samples must be in time order";
         }
         if (!error && history_storage_seed_telemetry_for_test(s, n) != ESP_OK) {
             error = "Telemetry write failed";
         }
+        if (!format3) heap_caps_free(s);
     } else if (strcmp(kind, "events") == 0) {
         auto* entries = static_cast<event_entry_t*>(
             heap_caps_calloc(n, sizeof(event_entry_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -2951,6 +2985,118 @@ static esp_err_t seed_history_post_handler(httpd_req_t* req)
              (unsigned)n);
     set_json_content_type(req);
     httpd_resp_sendstr(req, resp);
+    return ESP_OK;
+}
+
+// ============================================================================
+// POST /api/test/ota-hold-commit  {"hold": true|false}
+// While held, the OTA commit check reports "held" and leaves a fresh image
+// pending verify, so the fault-capture gate stays closed (#429 device tests).
+// Persisted in NVS so it survives the reboot into the new image.
+// ============================================================================
+
+static bool read_small_json(httpd_req_t* req, cJSON** out)
+{
+    *out = nullptr;
+    char buf[384] = {0};
+    if (req->content_len == 0) return true;
+    if (req->content_len >= sizeof(buf)) return false;
+    size_t got = 0;
+    while (got < req->content_len) {
+        const int r = httpd_req_recv(req, buf + got, req->content_len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    *out = cJSON_Parse(buf);
+    return *out != nullptr;
+}
+
+static esp_err_t ota_hold_commit_post_handler(httpd_req_t* req)
+{
+    CHECK_SESSION_LOCK(req);
+    cJSON* body = nullptr;
+    if (!read_small_json(req, &body) || !body ||
+        !cJSON_IsBool(cJSON_GetObjectItem(body, "hold"))) {
+        cJSON_Delete(body);
+        send_json_error(req, "400 Bad Request", "Body must be {\"hold\": true|false}");
+        return ESP_OK;
+    }
+    const bool hold = cJSON_IsTrue(cJSON_GetObjectItem(body, "hold"));
+    cJSON_Delete(body);
+    ota_commit_test_set_hold(hold);
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, hold ? "{\"success\":true,\"hold\":true}"
+                                 : "{\"success\":true,\"hold\":false}");
+    return ESP_OK;
+}
+
+// ============================================================================
+// POST /api/test/fault-capture-config
+// Body (all optional): {"pre_s","post_s","keyframe_s","min_frame_ms",
+// "extend_cap_s","rate_window_s","max_full_starts","quiet_s","expiry_s",
+// "summary_pre_s","summary_post_s","gap_ms","close_grace_ms"} or
+// {"reset":true}. Shrinks the windows so device tests fit the sleep budget.
+// Not persisted: a reboot restores the Kconfig defaults. Answers the config
+// in effect.
+// ============================================================================
+
+static esp_err_t fault_capture_config_post_handler(httpd_req_t* req)
+{
+    CHECK_SESSION_LOCK(req);
+    cJSON* body = nullptr;
+    if (!read_small_json(req, &body)) {
+        send_json_error(req, "400 Bad Request", "Invalid JSON");
+        return ESP_OK;
+    }
+    fc::Config cfg = fault_capture::test_get_config();
+    if (body && cJSON_IsTrue(cJSON_GetObjectItem(body, "reset"))) {
+        cfg = fault_capture::test_default_config();
+    }
+    struct { const char* key; uint32_t* field; uint32_t lo; uint32_t hi; } knobs[] = {
+        {"pre_s", &cfg.pre_s, 1, 600},
+        {"post_s", &cfg.post_s, 1, 1800},
+        {"keyframe_s", &cfg.keyframe_s, 1, 600},
+        {"min_frame_ms", &cfg.min_frame_ms, 0, 10000},
+        {"extend_cap_s", &cfg.extend_cap_s, 1, 1800},
+        {"rate_window_s", &cfg.rate_window_s, 1, 86400},
+        {"max_full_starts", &cfg.max_full_starts, 1, 100},
+        {"quiet_s", &cfg.quiet_s, 1, 86400},
+        {"expiry_s", &cfg.expiry_s, 1, 30 * 86400},
+        {"summary_pre_s", &cfg.summary_pre_s, 1, 600},
+        {"summary_post_s", &cfg.summary_post_s, 1, 600},
+        {"gap_ms", &cfg.gap_ms, 1000, 60000},
+        {"close_grace_ms", &cfg.close_grace_ms, 0, 60000},
+    };
+    const char* error = nullptr;
+    for (auto& k : knobs) {
+        const cJSON* v = body ? cJSON_GetObjectItem(body, k.key) : nullptr;
+        if (!v) continue;
+        if (!cJSON_IsNumber(v) || v->valuedouble < k.lo || v->valuedouble > k.hi) {
+            error = k.key;
+            break;
+        }
+        *k.field = (uint32_t)v->valuedouble;
+    }
+    cJSON_Delete(body);
+    if (error) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "%.40s out of range", error);
+        send_json_error(req, "400 Bad Request", msg);
+        return ESP_OK;
+    }
+    if (!fault_capture::test_set_config(cfg)) {
+        send_json_error(req, "503 Service Unavailable", "Fault capture unavailable");
+        return ESP_OK;
+    }
+    cfg = fault_capture::test_get_config();
+    cJSON* resp = cJSON_CreateObject();
+    for (auto& k : knobs) cJSON_AddNumberToObject(resp, k.key, *k.field);
+    char* json = cJSON_PrintUnformatted(resp);
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, json ? json : "{}");
+    free(json);
+    cJSON_Delete(resp);
     return ESP_OK;
 }
 
@@ -4264,6 +4410,22 @@ void test_endpoints_register(httpd_handle_t server)
         .user_ctx = NULL
     };
     reg_test_uri(server, &ext_sensor_outage_timing_uri);
+
+    httpd_uri_t ota_hold_commit_uri = {
+        .uri = "/api/test/ota-hold-commit",
+        .method = HTTP_POST,
+        .handler = ota_hold_commit_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &ota_hold_commit_uri);
+
+    httpd_uri_t fault_capture_config_uri = {
+        .uri = "/api/test/fault-capture-config",
+        .method = HTTP_POST,
+        .handler = fault_capture_config_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &fault_capture_config_uri);
 
     if (s_test_uri_reg_failures > 0) {
         ESP_LOGE(TAG,

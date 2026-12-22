@@ -40,6 +40,9 @@
 #include "ext_temp_sensors.h"  // heat output & COP settings, external sensors
 #include "heatpump_errors.h"
 #include "history_storage.h"
+#include "esp_partition.h"
+#include "fault_capture.h"
+#include "fault_capture_format.h"
 #include "history_window.h"
 #include "system_restart.h"
 #include "status_bar.h"        // status_bar_get_notifications() for /api/notifications
@@ -694,7 +697,7 @@ bool api_server_start(void)
 // an overflow makes httpd_register_uri_handler return "no slots left" and
 // the affected route then answers 404. (Production builds register far
 // fewer handlers, so they are unaffected either way.)
-static constexpr int API_URI_HANDLERS = 182;
+static constexpr int API_URI_HANDLERS = 190;
 static constexpr int API_STACK_SIZE   = 16384;  // Default task stack
 static constexpr int API_MAX_HEADERS  = 16;
 static constexpr int API_RECV_TIMEOUT = 10;     // seconds
@@ -1556,6 +1559,24 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(heatpump_pause_polling_uri);
+
+    // GET /api/heatpump/fault-captures - fault capture list (#429)
+    httpd_uri_t fault_captures_uri = {
+        .uri = "/api/heatpump/fault-captures",
+        .method = HTTP_GET,
+        .handler = fault_captures_list_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(fault_captures_uri);
+
+    // GET /api/heatpump/fault-captures/{id} - one capture (slow_req worker)
+    httpd_uri_t fault_capture_uri = {
+        .uri = "/api/heatpump/fault-captures/*",
+        .method = HTTP_GET,
+        .handler = fault_capture_get_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(fault_capture_uri);
     
     // GET /api/heatpump/advanced - List all advanced (AP) parameters
     httpd_uri_t heatpump_advanced_uri = {
@@ -4280,6 +4301,58 @@ static esp_err_t info_get_handler(httpd_req_t* req)
     
     // API version
     cJSON_AddStringToObject(root, "api_version", "2.0");
+
+    // Partition table as flashed (#429): labels let CI and support tell the
+    // 3.17 layout (history 0x6F0000) from the legacy one.
+    cJSON* parts = cJSON_AddArrayToObject(root, "partitions");
+    esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, NULL);
+    for (; it != NULL; it = esp_partition_next(it)) {
+        const esp_partition_t* p = esp_partition_get(it);
+        cJSON* po = cJSON_CreateObject();
+        cJSON_AddStringToObject(po, "label", p->label);
+        cJSON_AddNumberToObject(po, "type", (double)p->type);
+        cJSON_AddNumberToObject(po, "subtype", (double)p->subtype);
+        cJSON_AddNumberToObject(po, "offset", (double)p->address);
+        cJSON_AddNumberToObject(po, "size", (double)p->size);
+        cJSON_AddItemToArray(parts, po);
+    }
+    esp_partition_iterator_release(it);
+
+    cJSON* hist = cJSON_AddObjectToObject(root, "history");
+    cJSON_AddStringToObject(hist, "geometry", history_storage_geometry_name(history_storage_geometry()));
+    cJSON_AddNumberToObject(hist, "partition_size", (double)history_storage_partition_size());
+    cJSON_AddNumberToObject(hist, "telemetry_sectors", (double)history_storage_telemetry_sectors());
+    cJSON_AddNumberToObject(hist, "telemetry_retention_days",
+                            (double)(history_storage_telemetry_retention_s() / 86400));
+
+    const fault_capture::Status fcs = fault_capture::status();
+    cJSON* fco = cJSON_AddObjectToObject(root, "fault_capture");
+    cJSON_AddBoolToObject(fco, "available", fcs.available);
+    if (fcs.reason) cJSON_AddStringToObject(fco, "reason", fcs.reason);
+    else cJSON_AddNullToObject(fco, "reason");
+    cJSON_AddStringToObject(fco, "gate", fcs.gate);
+    cJSON_AddNumberToObject(fco, "region_size", (double)fcs.usage.region_bytes);
+
+    cJSON* ota = cJSON_AddObjectToObject(root, "ota");
+    {
+        const esp_partition_t* run = esp_ota_get_running_partition();
+        esp_ota_img_states_t st;
+        const char* state = "unknown";
+        if (run && esp_ota_get_state_partition(run, &st) == ESP_OK) {
+            switch (st) {
+                case ESP_OTA_IMG_NEW: state = "new"; break;
+                case ESP_OTA_IMG_PENDING_VERIFY: state = "pending_verify"; break;
+                case ESP_OTA_IMG_VALID: state = "valid"; break;
+                case ESP_OTA_IMG_INVALID: state = "invalid"; break;
+                case ESP_OTA_IMG_ABORTED: state = "aborted"; break;
+                case ESP_OTA_IMG_UNDEFINED: state = "undefined"; break;
+                default: break;
+            }
+        }
+        cJSON_AddStringToObject(ota, "running_partition", run ? run->label : "");
+        cJSON_AddStringToObject(ota, "image_state", state);
+        cJSON_AddBoolToObject(ota, "hold", ota_commit_hold_active());
+    }
     
     char* json_str = cJSON_PrintUnformatted(root);
     httpd_resp_sendstr(req, json_str);
@@ -5228,6 +5301,8 @@ public:
         }
     }
 
+    bool ok() const { return ok_; }
+
     // Sends what's buffered and terminates the chunked response.
     esp_err_t finish()
     {
@@ -5308,6 +5383,239 @@ static esp_err_t heatpump_windows_handler(httpd_req_t* req)
         out.add("]}");
     }
     out.add("]}");
+    return out.finish();
+}
+// ---- Fault captures (#429) ----
+//
+// GET /api/heatpump/fault-captures       list + module state
+// GET /api/heatpump/fault-captures/{id}  one capture, frames in the /raw shape
+//
+// Both stream through DiagJsonStream (no cJSON, #234). The download is long
+// (~1 KB of JSON per frame), so it runs on the slow_req worker. That worker
+// has a PSRAM stack and must not touch flash: fault_capture::dl_next() hands
+// each chunk read to the telemetry writer task, which owns all capture I/O.
+
+static const char* fc_kind_name(uint8_t kind)
+{
+    return kind == fc::kFileSummary ? "summary" : "full";
+}
+
+static void fc_add_marker(DiagJsonStream& out, bool* first, int64_t t_rel, uint8_t kind, uint16_t site)
+{
+    out.add("%s{\"t_ms\":%lld,\"marker\":{\"kind\":\"%s\",\"code\":\"%s\",\"site\":%u}}",
+            *first ? "" : ",", (long long)t_rel, fc::trip_kind_name(kind),
+            fault_capture::code_name(site), (unsigned)site);
+    *first = false;
+}
+
+// Parses the {id} after the last '/'; 0 on malformed input.
+static uint32_t fc_parse_id(httpd_req_t* req)
+{
+    const char* uri = req->uri;
+    const char* q = strchr(uri, '?');
+    const size_t ulen = q ? (size_t)(q - uri) : strlen(uri);
+    const char* slash = nullptr;
+    for (size_t i = 0; i < ulen; ++i) {
+        if (uri[i] == '/') slash = uri + i;
+    }
+    if (!slash) return 0;
+    const char* p = slash + 1;
+    const char* end = uri + ulen;
+    if (p == end || end - p > 9) return 0;
+    uint32_t v = 0;
+    for (; p < end; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (uint32_t)(*p - '0');
+    }
+    return v;
+}
+
+static void fc_send_unavailable(httpd_req_t* req, const fault_capture::Status& st)
+{
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    set_json_content_type(req);
+    char body[96];
+    snprintf(body, sizeof(body), "{\"available\":false,\"reason\":\"%s\"}", st.reason ? st.reason : "unknown");
+    httpd_resp_sendstr(req, body);
+}
+
+static esp_err_t fault_captures_list_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    // Web server thread only (one full-size server at a time), like /raw.
+    EXT_RAM_BSS_ATTR static fc::FileSummary files[fc::kMaxFiles];
+    const fault_capture::Status st = fault_capture::status();
+    const size_t n = st.available ? fault_capture::list(files, fc::kMaxFiles) : 0;
+
+    set_json_content_type(req);
+    DiagJsonStream out(req);
+    if (st.reason) {
+        out.add("{\"available\":%s,\"reason\":\"%s\",", st.available ? "true" : "false", st.reason);
+    } else {
+        out.add("{\"available\":%s,\"reason\":null,", st.available ? "true" : "false");
+    }
+    out.add("\"gate\":\"%s\",\"region\":{\"size\":%lu,\"used\":%lu,\"free\":%lu},", st.gate,
+            (unsigned long)st.usage.region_bytes, (unsigned long)st.usage.used_bytes,
+            (unsigned long)st.usage.free_bytes);
+    out.add("\"capture_count\":%u,\"early_evictions\":%lu,\"expired\":%lu,\"dropped\":%lu,"
+            "\"suppressed\":%lu,\"gate_dropped\":%lu,",
+            (unsigned)n, (unsigned long)st.counters.early_evictions, (unsigned long)st.counters.expired,
+            (unsigned long)st.counters.dropped, (unsigned long)st.counters.suppressed,
+            (unsigned long)st.counters.gate_dropped);
+    out.add("\"producer_drops\":%lu,\"ring_overruns\":%lu,\"trip_queue_drops\":%lu,\"op_errors\":%lu,",
+            (unsigned long)st.producer_drops, (unsigned long)st.counters.ring_overruns,
+            (unsigned long)st.counters.trip_queue_drops, (unsigned long)st.counters.op_errors);
+    out.add("\"config\":{\"pre_s\":%lu,\"post_s\":%lu,\"frame_ms\":%lu,\"keyframe_s\":%lu},\"captures\":[",
+            (unsigned long)st.pre_s, (unsigned long)st.post_s, (unsigned long)st.frame_ms,
+            (unsigned long)st.keyframe_s);
+    for (size_t i = 0; i < n; ++i) {
+        const fc::FileSummary& f = files[i];
+        out.add("%s{\"id\":%lu,\"code\":\"%s\",\"site\":%u,\"trip_unix\":%lu,\"synced\":%s,", i ? "," : "",
+                (unsigned long)f.id, fault_capture::code_name(f.site), (unsigned)f.site,
+                (unsigned long)f.trip_unix, f.trip_unix ? "true" : "false");
+        out.add("\"episode\":%u,\"newest\":%s,\"kind\":\"%s\",\"frames\":%lu,\"bytes\":%lu,", (unsigned)f.episode,
+                f.newest ? "true" : "false", fc_kind_name(f.kind), (unsigned long)f.frames,
+                (unsigned long)f.bytes);
+        out.add("\"open\":%s,\"complete\":%s,\"damaged\":%s,\"close_reason\":", f.open ? "true" : "false",
+                f.complete ? "true" : "false", f.damaged ? "true" : "false");
+        if (f.close_reason == fc::kCloseNone) out.add("null,");
+        else out.add("\"%s\",", fc::close_reason_name(f.close_reason));
+        out.add("\"pre_s\":%lu,\"post_s\":%lu,\"expiry_unknown\":%s}", (unsigned long)f.pre_s,
+                (unsigned long)f.post_s, f.expiry_unknown ? "true" : "false");
+    }
+    out.add("]}");
+    return out.finish();
+}
+
+static esp_err_t fault_capture_download_handler(httpd_req_t* req);
+
+// Server thread: auth, validate, look the file up (its descriptor read needs
+// an internal stack), then defer the long stream to the worker.
+static esp_err_t fault_capture_get_handler(httpd_req_t* req)
+{
+    if (slow_request_on_worker()) return fault_capture_download_handler(req);
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    const uint32_t id = fc_parse_id(req);
+    if (!id) {
+        send_json_error(req, "400 Bad Request", "invalid capture id");
+        return ESP_OK;
+    }
+    const fault_capture::Status st = fault_capture::status();
+    if (!st.available) {
+        fc_send_unavailable(req, st);
+        return ESP_OK;
+    }
+    fc::FileSummary sum;
+    if (!fault_capture::header(id, &sum, nullptr)) {
+        send_json_error(req, "404 Not Found", "not found");
+        return ESP_OK;
+    }
+    return slow_request_defer(req, fault_capture_get_handler);
+}
+
+// Worker: decode every verified chunk into /raw-shaped frames.
+static esp_err_t fault_capture_download_handler(httpd_req_t* req)
+{
+    struct Ctx {
+        fc::Decoder dec;
+        fc::FileSummary sum;
+    };
+    // One download at a time (single worker); PSRAM, the stack stays small.
+    EXT_RAM_BSS_ATTR static Ctx ctx;
+    const uint32_t id = fc_parse_id(req);
+    // The summary is RAM-only; the descriptor (fw) is read by the writer.
+    if (!fault_capture::header(id, &ctx.sum, nullptr)) {
+        send_json_error(req, "404 Not Found", "not found");
+        return ESP_OK;
+    }
+    fault_capture::Download* dl = fault_capture::dl_begin(id);
+    if (!dl) {
+        send_json_error(req, "404 Not Found", "not found");
+        return ESP_OK;
+    }
+    const fc::FileSummary& s = ctx.sum;
+    char fw[sizeof(fc::Descriptor::fw) + 1] = {};
+    fault_capture::dl_fw(dl, fw, sizeof(fw));
+
+    set_json_content_type(req);
+    DiagJsonStream out(req);
+    out.add("{\"id\":%lu,\"header\":{\"code\":\"%s\",\"site\":%u,\"trip_unix\":%lu,\"synced\":%s,\"kind\":\"%s\",",
+            (unsigned long)s.id, fault_capture::code_name(s.site), (unsigned)s.site, (unsigned long)s.trip_unix,
+            s.trip_unix ? "true" : "false", fc_kind_name(s.kind));
+    out.add("\"fw\":\"%s\",\"pre_s\":%lu,\"post_s\":%lu,\"episode\":%u,\"complete\":%s,\"damaged\":%s,"
+            "\"open\":%s},\"frames\":[",
+            fw, (unsigned long)s.pre_s, (unsigned long)s.post_s, (unsigned)s.episode,
+            s.complete ? "true" : "false", s.damaged ? "true" : "false", s.open ? "true" : "false");
+
+    ctx.dec.reset(s.base_mono);
+    const int64_t trip = (int64_t)s.trip_mono;
+    const int64_t t0 = esp_timer_get_time();
+    bool first = true;
+    bool trigger_sent = false;
+    uint32_t frames = 0;
+    const char* reason = nullptr;
+    for (;;) {
+        if (slow_request_aborting()) { reason = "aborted"; break; }
+        if (esp_timer_get_time() - t0 > 120LL * 1000 * 1000) { reason = "timeout"; break; }
+        const uint8_t* data = nullptr;
+        uint16_t len = 0;
+        uint8_t flags = 0;
+        const fc::Store::Step step = fault_capture::dl_next(dl, &data, &len, &flags);
+        if (step == fc::Store::Step::End) break;
+        if (step == fc::Store::Step::Gone) { reason = "evicted"; break; }
+        if (step != fc::Store::Step::Chunk) { reason = "damaged"; break; }
+        // The walk stops at the first unverified chunk, so the decoder's
+        // clock chains across every chunk it sees.
+        (void)flags;
+        size_t off = 0;
+        while (off < len && out.ok()) {
+            fc::DecodedFrame f;
+            const size_t used = ctx.dec.decode(data + off, len - off, &f);
+            if (!used) { reason = "damaged"; break; }
+            off += used;
+            const int64_t t_rel = (int64_t)f.t_ms - trip;
+            if (!trigger_sent && t_rel >= 0) {
+                fc_add_marker(out, &first, 0, fc::kTripTrigger, s.site);
+                trigger_sent = true;
+            }
+            if (f.kind == fc::kFrameGap) {
+                out.add("%s{\"t_ms\":%lld,\"gap_ms\":%lu,\"reason\":\"%s\"}", first ? "" : ",", (long long)t_rel,
+                        (unsigned long)f.gap_ms, fc::gap_reason_name(f.gap_reason));
+                first = false;
+                continue;
+            }
+            if (f.kind == fc::kFrameTrip) {
+                fc_add_marker(out, &first, t_rel, f.trip_kind, f.trip_site);
+                continue;
+            }
+            out.add("%s{\"t_ms\":%lld,", first ? "" : ",", (long long)t_rel);
+            first = false;
+            if (s.trip_unix) {
+                out.add("\"unix\":%lld,", (long long)s.trip_unix + (t_rel >= 0 ? t_rel : t_rel - 999) / 1000);
+            } else {
+                out.add("\"unix\":null,");
+            }
+            out.add("\"mask\":%u,\"connected\":%s,\"base\":%u,\"count\":%u,\"regs\":[", (unsigned)f.mask,
+                    f.connected ? "true" : "false", (unsigned)f.base, (unsigned)f.count);
+            for (uint16_t i = 0; i < f.count; ++i) out.add("%s%u", i ? "," : "", (unsigned)f.regs[i]);
+            out.add("]}");
+            ++frames;
+        }
+        if (reason || !out.ok()) break;
+    }
+    fault_capture::dl_end(dl);
+    if (!trigger_sent && !reason) fc_add_marker(out, &first, 0, fc::kTripTrigger, s.site);
+    if (reason) {
+        out.add("],\"end\":{\"frames\":%lu,\"truncated\":true,\"reason\":\"%s\"}}", (unsigned long)frames, reason);
+    } else {
+        out.add("],\"end\":{\"frames\":%lu,\"truncated\":false,\"reason\":null}}", (unsigned long)frames);
+    }
     return out.finish();
 }
 // ============================================================================
@@ -7586,11 +7894,9 @@ static esp_err_t heatpump_temperature_history_get_handler(httpd_req_t* req)
             sizeof(history_telemetry_sample_t) * HISTORY_TELEMETRY_PAGE_CAPACITY,
             MALLOC_CAP_SPIRAM);
     if (!samples) {
-        samples = (history_telemetry_sample_t*)malloc(
-            sizeof(history_telemetry_sample_t) * HISTORY_TELEMETRY_PAGE_CAPACITY);
-    }
-    if (!samples) {
-        send_json_error(req, "500 Internal Server Error", "Out of memory");
+        // No internal-RAM fallback: a page is ~64 KiB (#234).
+        httpd_resp_set_hdr(req, "Retry-After", "5");
+        send_json_error(req, "503 Service Unavailable", "Out of memory");
         return ESP_OK;
     }
 
@@ -7641,7 +7947,7 @@ static esp_err_t heatpump_temperature_history_get_handler(httpd_req_t* req)
         out_len += n;
     };
 
-    char line[256];
+    char line[448];
     int n = snprintf(line, sizeof(line),
              "{\"start\":%u,\"end\":%u,\"latest_end\":%u,\"earliest\":%u,"
              "\"window_seconds\":%u,\"sample_interval_sec\":%u,"
@@ -7700,13 +8006,36 @@ static esp_err_t heatpump_temperature_history_get_handler(httpd_req_t* req)
             snprintf(air_buf, sizeof(air_buf), "%d", (int)s.outdoor_air_deci_c);
         else
             strcpy(air_buf, "null");
+        // Format 3 fields, raw stored units (deci-°C, deci-Hz, rpm, steps,
+        // deci-A, deci-V); null when the sample has no valid value.
+        char v3[9][8];
+        const struct { uint16_t bit; int value; } f3[9] = {
+            {HISTORY_TELEMETRY_SUCTION_VALID, s.suction_deci_c},
+            {HISTORY_TELEMETRY_DISCHARGE_VALID, s.discharge_deci_c},
+            {HISTORY_TELEMETRY_IPM_VALID, s.ipm_deci_c},
+            {HISTORY_TELEMETRY_COMPRESSOR_HZ_VALID, s.compressor_deci_hz},
+            {HISTORY_TELEMETRY_FAN_VALID, s.fan_rpm},
+            {HISTORY_TELEMETRY_EEV_VALID, s.eev_steps},
+            {HISTORY_TELEMETRY_EEV_AUX_VALID, s.eev_aux_steps},
+            {HISTORY_TELEMETRY_AC_CURRENT_VALID, s.ac_deci_a},
+            {HISTORY_TELEMETRY_DC_BUS_VALID, s.dc_bus_deci_v},
+        };
+        for (int k = 0; k < 9; k++) {
+            if (s.flags3 & f3[k].bit)
+                snprintf(v3[k], sizeof(v3[k]), "%d", f3[k].value);
+            else
+                strcpy(v3[k], "null");
+        }
         n = snprintf(line, sizeof(line),
                  "%s{\"t\":%u,\"in\":%s,\"out\":%s,\"set\":%s,\"tank\":%s,"
                  "\"mode\":%u,\"run\":%s,\"conn\":%s,\"p\":%s,\"q\":%s,"
-                 "\"cop\":%s,\"coil\":%s,\"air\":%s}",
+                 "\"cop\":%s,\"coil\":%s,\"air\":%s,\"suc\":%s,\"dis\":%s,"
+                 "\"ipm\":%s,\"hz\":%s,\"fan\":%s,\"eev\":%s,\"eev2\":%s,"
+                 "\"amps\":%s,\"vdc\":%s}",
                  i == 0 ? "" : ",", (unsigned)s.timestamp, in_buf, out_buf,
                  set_buf, tank_buf, (unsigned)s.mode, running ? "true" : "false",
-                 conn ? "true" : "false", p_buf, q_buf, cop_buf, coil_buf, air_buf);
+                 conn ? "true" : "false", p_buf, q_buf, cop_buf, coil_buf, air_buf,
+                 v3[0], v3[1], v3[2], v3[3], v3[4], v3[5], v3[6], v3[7], v3[8]);
         if (n < 0) n = 0;
         if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
         emit(line, (size_t)n);

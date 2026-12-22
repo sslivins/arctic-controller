@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include "sdkconfig.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,6 +59,14 @@ const char* ota_commit_status(void);
 
 /** True once this device has ever reached the network, persisted across boots. */
 bool ota_commit_is_commissioned(void);
+
+/** True while the testfw commit hold keeps a pending image uncommitted. */
+bool ota_commit_hold_active(void);
+
+#ifdef CONFIG_TEST_ENDPOINTS
+/** Testfw: persist (NVS testfw/ota_hold) or clear the commit hold. */
+bool ota_commit_test_set_hold(bool hold);
+#endif
 
 #ifdef __cplusplus
 }

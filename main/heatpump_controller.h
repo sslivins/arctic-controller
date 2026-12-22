@@ -190,6 +190,21 @@ struct TelemetrySnapshot {
     int16_t outdoor_coil_c = 0;
     int16_t outdoor_air_c = 0;
     int16_t active_setpoint_c = 0;
+    // Telemetry format 3 (#429): last reading before the sample boundary.
+    bool suction_valid = false;
+    bool discharge_valid = false;
+    bool ipm_valid = false;
+    bool fan_valid = false;
+    bool eev_valid = false;
+    bool eev_aux_valid = false;
+    bool dc_bus_valid = false;
+    int16_t suction_c = 0;
+    int16_t discharge_c = 0;
+    int16_t ipm_c = 0;
+    uint16_t fan_rpm = 0;
+    uint16_t eev_steps = 0;
+    uint16_t eev_aux_steps = 0;
+    uint16_t dc_bus_v = 0;
     TelemetryOperation operation = TelemetryOperation::UNKNOWN;
     // UNKNOWN whenever the matching reading is invalid or stale.
     TempTrend inlet_trend = TempTrend::UNKNOWN;
@@ -268,12 +283,31 @@ struct EnergyTotals {
 // False until the ledger has loaded.
 bool getEnergyTotals(EnergyTotals* out);
 
-// Time-weighted average power since the previous call, for the telemetry
-// recorder. False when there was no valid power reading.
-bool takeAveragePower(uint16_t* watts);
-// Heat output (W, magnitude) and COP x100 averaged since the last call, over
-// the time the performance estimate was valid. False if it never was.
-bool takeAveragePerformance(uint16_t* heat_w, uint16_t* cop_x100);
+// One 30 s telemetry sample, cut at a fixed uptime deadline (#429). The
+// averages cover exactly the interval ending at the deadline: the cut happens
+// on the ingest side (before the first reading after the deadline is added)
+// or, while the bus is quiet, from the recorder task.
+struct TelemetryCut {
+    uint32_t unix_s = 0;           // wall time of the deadline, 0 if unsynced
+    TelemetrySnapshot snap;        // last readings before the deadline
+    bool power_valid = false;
+    uint16_t power_w = 0;          // time-weighted average electrical power
+    bool perf_valid = false;
+    uint16_t heat_w = 0;           // average heat output (magnitude)
+    uint16_t cop_x100 = 0;
+    bool hz_valid = false;
+    uint16_t compressor_deci_hz = 0;   // average compressor frequency x10
+    bool amps_valid = false;
+    uint16_t ac_deci_a = 0;            // average AC current x10
+};
+// Recorder task: cut any due samples (no-op when the ingest side already has).
+void telemetryCutIfDue();
+// Recorder task: oldest pending cut. False when none.
+bool popTelemetryCut(TelemetryCut* out);
+// Milliseconds until the next cut deadline.
+uint32_t telemetryMsUntilCut();
+// Cuts dropped because the recorder fell 4 samples behind.
+uint32_t telemetryCutsDropped();
 
 // ============================================================================
 // Control Functions (write to heat pump)
@@ -417,5 +451,9 @@ void liveIngestBeginCycle();
 // Release the image lock after an active-master poll cycle and, if any response
 // was ingested, re-sync HeatPumpState and update connection bookkeeping.
 void liveIngestEndCycle();
+
+// After both windows of one poll cycle: hands the image to fault capture as
+// one frame. bit 0 = the holding window answered, bit 1 = the telemetry window.
+void liveIngestCycleComplete(uint8_t window_mask);
 
 }  // namespace arctic

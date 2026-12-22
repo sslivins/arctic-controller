@@ -90,6 +90,7 @@ static const char* s_event_names[] = {
     "ext_sensor_lost",
     "ext_sensor_restored",
     "param_changed",
+    "fault_capture_suppressed",
 };
 
 static_assert(sizeof(s_event_names) / sizeof(s_event_names[0]) == EVENT_TYPE_COUNT,
@@ -443,6 +444,7 @@ event_category_t event_type_category(event_type_t type) {
         case EVENT_CONNECTED:
         case EVENT_WIFI_ROAMED:
         case EVENT_FIRMWARE_UPDATED:
+        case EVENT_FAULT_CAPTURE_SUPPRESSED:
         default:
             return EVENT_CATEGORY_SYSTEM;
     }

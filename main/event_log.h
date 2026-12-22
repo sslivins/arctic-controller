@@ -58,6 +58,7 @@ typedef enum {
     EVENT_EXT_SENSOR_LOST,      // External temperature sensor failing for minutes (payload: event_ext_sensor_lost_pack)
     EVENT_EXT_SENSOR_RESTORED,  // External sensor reading again after EVENT_EXT_SENSOR_LOST (payload: event_ext_sensor_restored_pack)
     EVENT_PARAM_CHANGED,        // Advanced (AP) parameter written by this controller (payload: event_param_changed_pack)
+    EVENT_FAULT_CAPTURE_SUPPRESSED, // Fault capture paused for a code that keeps tripping (payload: fault site id)
     EVENT_TYPE_COUNT
 } event_type_t;
 

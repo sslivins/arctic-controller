@@ -2090,7 +2090,8 @@
       wifi_lost: "WiFi lost", wifi_restored: "WiFi restored", wifi_unstable: "WiFi unstable",
       wifi_roamed: "WiFi access point changed", firmware_updated: "Firmware updated", param_changed: "Advanced parameter changed",
       https_fallback: "HTTPS unavailable",
-      ext_sensor_lost: "Temp sensor lost", ext_sensor_restored: "Temp sensor restored"
+      ext_sensor_lost: "Temp sensor lost", ext_sensor_restored: "Temp sensor restored",
+      fault_capture_suppressed: "Fault recording paused"
     };
     // Colour and icon per event type, matching the device's Events screen.
     const eventTones = {
@@ -2109,7 +2110,8 @@
       watchdog_reset: "⚠\uFE0E", network_unreachable: "⚠\uFE0E", network_recovered: "✓",
       web_server_down: "⚠\uFE0E", web_server_recovered: "✓",
       wifi_lost: "⚠\uFE0E", wifi_restored: "✓", wifi_unstable: "⚠\uFE0E", wifi_roamed: "⇆", firmware_updated: "⬇\uFE0E", param_changed: "✎\uFE0E",
-      https_fallback: "⚠\uFE0E", ext_sensor_lost: "⚠\uFE0E", ext_sensor_restored: "✓"
+      https_fallback: "⚠\uFE0E", ext_sensor_lost: "⚠\uFE0E", ext_sensor_restored: "✓",
+      fault_capture_suppressed: "⏸\uFE0E"
     };
     const setpointNames = { cooling: "Cooling", heating: "Heating", hot_water: "Hot water" };
     const watchdogNames = { interrupt: "Interrupt watchdog", task: "Task watchdog", other: "System watchdog", startup: "Stalled at startup (likely power loss)" };
@@ -2150,7 +2152,7 @@
           return event.from_mode && event.to_mode ? `${modeLabel(event.from_mode)} → ${modeLabel(event.to_mode)}` : "";
         case "setpoint_changed":
           return event.setpoint ? `${setpointNames[event.setpoint] || titleCase(event.setpoint)}: ${temp(event.from)} → ${temp(event.to)}` : "";
-        case "error_appeared": case "error_cleared":
+        case "error_appeared": case "error_cleared": case "fault_capture_suppressed":
           return event.fault_code ? `(${event.fault_code}) ${event.fault_label || ""}`.trim() : "";
         case "watchdog_reset": return watchdogNames[event.watchdog] || "";
         case "network_recovered": case "web_server_recovered": return recoveryNames[event.recovery] || "";
