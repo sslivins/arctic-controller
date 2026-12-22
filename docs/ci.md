@@ -147,9 +147,12 @@ collection, so the catalog-driven fault tests are generated as usual:
    simulator client's own reachability check is not used there): HTTP 200
    with JSON `firmware` = `arctic-simulator` passes. Only a transport failure
    before the response headers arrive (connect error or timeout) goes
-   further. Anything else (a redirect, which is never followed, another
-   status, a body that is broken, not JSON or stalls after the headers,
-   another `firmware`, an unexpected error) fails as before, with no reset.
+   further. Anything else (a redirect, which is neither followed nor read,
+   another status, a body that is broken, not JSON or stalls after the
+   headers, another `firmware`, an unexpected error) fails as before, with no
+   reset. The probe uses urllib3 directly, not requests: requests reads a
+   redirect's body even when told not to follow it, so a redirect with a
+   stalled body looked like a connection failure.
 2. **Grace:** poll for up to 60 s. The simulator reconnects on its own with
    backoff capped at 30 s (0.12.1+), so a sim that comes back here is not
    reset; the run still gets a warning saying it recovered by itself.

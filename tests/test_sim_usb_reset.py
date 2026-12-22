@@ -9,6 +9,7 @@ another process, and only report a rescue once the simulator serves a valid
 """
 
 import importlib.util
+import json
 import os
 import sys
 import types
@@ -189,17 +190,19 @@ def test_reset_pulses_rts_and_leaves_a_normal_boot(monkeypatch):
 # --- probe --------------------------------------------------------------------
 
 class _Resp:
-    def __init__(self, status=200, body=None, json_exc=None):
-        self.status_code, self._body, self._exc = status, body, json_exc
-        self.ok = status < 400  # like requests: a 3xx is "ok"
-        self.json_calls = 0
+    """A urllib3 response as probe() sees it (preload_content=False)."""
+
+    def __init__(self, status=200, body=None, raw=None, read_exc=None):
+        self.status, self._exc = status, read_exc
+        self._raw = raw if raw is not None else json.dumps(body).encode()
+        self.reads = 0
         self.closed = False
 
-    def json(self):
-        self.json_calls += 1
+    def read(self):
+        self.reads += 1
         if self._exc:
             raise self._exc
-        return self._body
+        return self._raw
 
     def close(self):
         self.closed = True
@@ -209,7 +212,7 @@ SIM_STATUS = {"firmware": "arctic-simulator", "version": "0.12.1"}
 
 
 def _probe_cases():
-    import requests
+    import urllib3.exceptions as ue
     return [
         ("valid", _Resp(body=SIM_STATUS), sur.OK),
         ("http-500", _Resp(500), sur.BAD),
@@ -217,49 +220,48 @@ def _probe_cases():
         ("redirect-302", _Resp(302, body=SIM_STATUS), sur.BAD),
         ("redirect-301", _Resp(301), sur.BAD),
         ("no-content-204", _Resp(204), sur.BAD),
-        ("not-json", _Resp(json_exc=ValueError("not json")), sur.BAD),
-        ("json-decode", _Resp(json_exc=requests.JSONDecodeError("x", "y", 0)), sur.BAD),
-        ("undecodable", _Resp(json_exc=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "x")), sur.BAD),
+        ("not-json", _Resp(raw=b"<html>hi</html>"), sur.BAD),
+        ("empty", _Resp(raw=b""), sur.BAD),
+        ("undecodable", _Resp(raw=b"\xff\xfe\xff\xff"), sur.BAD),
         ("other-firmware", _Resp(body={"firmware": "something-else"}), sur.BAD),
         ("not-a-dict", _Resp(body=["arctic-simulator"]), sur.BAD),
-        ("broken-body", requests.exceptions.ChunkedEncodingError("cut"), sur.BAD),
-        ("bad-encoding", requests.exceptions.ContentDecodingError("gzip"), sur.BAD),
-        ("too-many-redirects", requests.TooManyRedirects("loop"), sur.BAD),
+        # Body-read failures after the headers are in
+        ("body-read-timeout", _Resp(read_exc=ue.ReadTimeoutError(None, URL, "timed out")), sur.BAD),
+        ("body-cut", _Resp(read_exc=ue.ProtocolError("IncompleteRead")), sur.BAD),
+        ("bad-encoding", _Resp(read_exc=ue.DecodeError("gzip")), sur.BAD),
+        # Before any response
+        ("bad-url", ue.LocationParseError("x"), sur.BAD),
         ("unexpected", RuntimeError("boom"), sur.BAD),
-        ("connect", requests.ConnectionError("no route"), sur.TRANSPORT),
-        ("connect-timeout", requests.ConnectTimeout("timed out"), sur.TRANSPORT),
-        ("read-timeout", requests.ReadTimeout("timed out"), sur.TRANSPORT),
-        # Body-read failures after a 200 (stream=True: they surface from json())
-        ("body-read-timeout", _Resp(json_exc=requests.exceptions.ConnectionError("read timed out")), sur.BAD),
-        ("body-cut", _Resp(json_exc=requests.exceptions.ChunkedEncodingError("cut")), sur.BAD),
+        ("connect", ue.NewConnectionError(None, "refused"), sur.TRANSPORT),
+        ("connect-timeout", ue.ConnectTimeoutError("timed out"), sur.TRANSPORT),
+        ("header-timeout", ue.ReadTimeoutError(None, URL, "timed out"), sur.TRANSPORT),
+        ("dropped", ue.ProtocolError("Connection aborted"), sur.TRANSPORT),
     ]
 
 
-def _fake_get(monkeypatch, outcome):
-    import requests
+def _fake_open(monkeypatch, outcome):
     calls = []
 
-    def get(url, timeout, allow_redirects=True, stream=False):
-        calls.append((url, allow_redirects, stream))
+    def fake(url, timeout):
+        calls.append(url)
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome
 
-    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(sur, "_open", fake)
     return calls
 
 
 @pytest.mark.parametrize("name", [c[0] for c in _probe_cases()])
 def test_probe_classifies_responses(monkeypatch, name):
     _, outcome, want = next(c for c in _probe_cases() if c[0] == name)
-    calls = _fake_get(monkeypatch, outcome)
+    calls = _fake_open(monkeypatch, outcome)
     assert sur.probe(URL + "/") == want
-    # never follows redirects; streams so the status is seen before the body
-    assert calls == [(URL + "/api/status", False, True)]
+    assert calls == [URL + "/api/status"]
     if isinstance(outcome, _Resp):
         assert outcome.closed
-        if outcome.status_code != 200:
-            assert outcome.json_calls == 0  # body never read on a bad status
+        if outcome.status != 200:
+            assert outcome.reads == 0  # body never read on a bad status
 
 
 @pytest.mark.parametrize("name", [c[0] for c in _probe_cases() if c[2] == sur.BAD])
@@ -267,7 +269,7 @@ def test_non_transport_failures_never_pulse_usb(monkeypatch, name):
     # The real probe end to end: a redirect, bad status, broken body or an
     # unexpected exception fails as before and never touches USB.
     _, outcome, _ = next(c for c in _probe_cases() if c[0] == name)
-    _fake_get(monkeypatch, outcome)
+    _fake_open(monkeypatch, outcome)
     resets = []
     out = sur.ensure_reachable(URL, lambda fn, t: fn(),
                                try_reset_fn=lambda: resets.append(1) or ("reset", "x"))
@@ -277,23 +279,28 @@ def test_non_transport_failures_never_pulse_usb(monkeypatch, name):
 
 # --- probe against a real loopback server ------------------------------------
 
-def _stalling_server(head: bytes, body: bytes = b""):
-    """A loopback HTTP server that sends `head` (+ `body`) and then holds the
-    connection open without finishing the body until stopped."""
+def _loopback_server(reply):
+    """A loopback HTTP server. Each connection gets `reply` (bytes), then the
+    connection is held open, so a body shorter than its Content-Length
+    stalls. reply=None sends nothing at all (no headers). Returns
+    (url, hits, stop); hits counts requests received."""
     import socket
     import threading
 
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
-    srv.listen(4)
+    srv.listen(8)
     srv.settimeout(0.2)
     release = threading.Event()
+    hits = []
 
     def handle(conn):
         with conn:
             conn.recv(4096)
-            conn.sendall(head + body)
-            release.wait(10)  # stall the rest of the body
+            hits.append(1)
+            if reply is not None:
+                conn.sendall(reply)
+            release.wait(10)  # stall
 
     def serve():
         while not release.is_set():
@@ -303,7 +310,7 @@ def _stalling_server(head: bytes, body: bytes = b""):
                 continue
             except OSError:
                 return
-            # One thread per connection, so every probe gets its headers at once.
+            # One thread per connection, so every probe gets its reply at once.
             threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
     t = threading.Thread(target=serve, daemon=True)
@@ -314,26 +321,68 @@ def _stalling_server(head: bytes, body: bytes = b""):
         t.join(5)
         srv.close()
 
-    return f"http://127.0.0.1:{srv.getsockname()[1]}", stop
+    return f"http://127.0.0.1:{srv.getsockname()[1]}", hits, stop
 
 
-@pytest.mark.parametrize("status,body", [
-    (500, b""),                       # error headers, then nothing
-    (200, b'{"firmware": "arctic-'),  # good headers, body stalls midway
-])
-def test_headers_then_stalled_body_is_bad_and_never_pulses_usb(status, body):
-    import functools
-    head = (f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n"
+def _head(status, extra=""):
+    return (f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}"
             f"Content-Length: 1000\r\n\r\n").encode()
-    url, stop = _stalling_server(head, body)
+
+
+def _opted_in_check(monkeypatch, url):
+    """ensure_reachable with reset opted in for `url` and the real probe
+    (short timeout); returns (outcome, resets)."""
+    import functools
+    monkeypatch.setenv(sur.ENABLE_ENV, url)
+    resets = []
+    out = sur.ensure_reachable(url, lambda fn, t: fn(),
+                               probe_fn=functools.partial(sur.probe, timeout=0.5),
+                               try_reset_fn=lambda: resets.append(1) or ("reset", "x"))
+    return out, resets
+
+
+@pytest.mark.parametrize("name", ["500-then-stall", "200-half-body-then-stall",
+                                  "302-then-stall"])
+def test_headers_then_stalled_body_is_bad_and_never_pulses_usb(monkeypatch, name):
+    # A 302 with a Location is the case requests got wrong: it reads a
+    # redirect's body even with allow_redirects=False, so the stall surfaced
+    # as a ConnectionError (TRANSPORT) and would have reset the simulator.
+    target, target_hits, stop_target = _loopback_server(_head(200) + b"{}")
+    reply = {
+        "500-then-stall": _head(500),
+        "200-half-body-then-stall": _head(200) + b'{"firmware": "arctic-',
+        "302-then-stall": _head(302, f"Location: {target}/api/status\r\n"),
+    }[name]
+    url, hits, stop = _loopback_server(reply)
     try:
-        quick = functools.partial(sur.probe, timeout=0.5)
-        assert quick(url) == sur.BAD
-        resets = []
-        out = sur.ensure_reachable(url, lambda fn, t: fn(), probe_fn=quick,
-                                   try_reset_fn=lambda: resets.append(1) or ("reset", "x"))
+        assert sur.probe(url, timeout=0.5) == sur.BAD
+        out, resets = _opted_in_check(monkeypatch, url)
         assert not out.reachable and resets == []
         assert "not resetting" in out.note
+        assert len(hits) == 2 and target_hits == []  # one hop each, never redirected
+    finally:
+        stop()
+        stop_target()
+
+
+def test_loopback_valid_status_is_ok(monkeypatch):
+    # Positive control for the real request path.
+    body = json.dumps(SIM_STATUS).encode()
+    reply = (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+             f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+    url, _, stop = _loopback_server(reply)
+    try:
+        out, resets = _opted_in_check(monkeypatch, url)
+        assert out.reachable and out.note is None and resets == []
+    finally:
+        stop()
+
+
+def test_loopback_no_headers_is_transport():
+    # Contrast: a server that accepts but never answers is a transport failure.
+    url, _, stop = _loopback_server(None)
+    try:
+        assert sur.probe(url, timeout=0.5) == sur.TRANSPORT
     finally:
         stop()
 
@@ -516,7 +565,8 @@ def test_conftest_opted_in_rejects_a_non_simulator_answer(monkeypatch):
     # Something that isn't the simulator answers at the URL: the client's
     # lenient check would pass, the opted-in path must not, and no reset.
     mod = _load_conftest(monkeypatch)
-    _fake_get(monkeypatch, _Resp(body={"firmware": "something-else"}))
+    monkeypatch.setattr(mod.sim_usb_reset, "_open",
+                        lambda url, timeout: _Resp(body={"firmware": "something-else"}))
     resets = []
     monkeypatch.setattr(mod.sim_usb_reset, "try_reset",
                         lambda *a, **k: resets.append(1) or ("reset", "x"))

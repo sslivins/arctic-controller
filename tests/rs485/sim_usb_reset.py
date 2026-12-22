@@ -32,6 +32,7 @@ run.
 Manual use on the runner:  ~/test-venv/bin/python tests/rs485/sim_usb_reset.py
 """
 
+import json
 import os
 import re
 import time
@@ -159,33 +160,44 @@ def try_reset(by_id_dir: str = BY_ID_DIR, proc_dir: str = PROC_DIR,
     return "reset", port
 
 
+def _open(url: str, timeout: float):
+    """One GET that returns as soon as the status line and headers are in:
+    no redirects (not even prepared: requests reads a redirect's body even
+    with allow_redirects=False), no retries, body not read."""
+    import urllib3  # requests' own HTTP layer
+
+    return urllib3.PoolManager().request(
+        "GET", url, timeout=urllib3.Timeout(connect=timeout, read=timeout),
+        redirect=False, retries=False, preload_content=False)
+
+
 def probe(sim_url: str, timeout: float = 3.0) -> str:
     """OK, TRANSPORT or BAD for one GET /api/status (no retries, no
     redirects). Never raises.
 
     Only a failure before the response headers arrive (connect error, connect
-    or header timeout) is TRANSPORT. The body is streamed and read only after
-    the status is checked, so a server that sends headers and then stalls or
-    cuts the body is BAD: something answered, so a reset is not the fix."""
-    import requests
+    or header timeout, connection dropped before a response) is TRANSPORT. The
+    body is read only after the status is checked, so a server that sends
+    headers (any status, a redirect included) and then stalls or cuts the body
+    is BAD: something answered, so a reset is not the fix."""
+    import urllib3.exceptions as ue
 
     try:
-        r = requests.get(f"{sim_url.rstrip('/')}/api/status", timeout=timeout,
-                         allow_redirects=False, stream=True)
-    except (requests.ConnectionError, requests.Timeout):
+        r = _open(f"{sim_url.rstrip('/')}/api/status", timeout)
+    except (ue.NewConnectionError, ue.TimeoutError, ue.ProtocolError):
         return TRANSPORT
     except Exception:  # bad URL, ...
         return BAD
     try:
-        if r.status_code != 200:
+        if r.status != 200:
             return BAD
-        body = r.json()  # reads the body: stalled, cut, not JSON -> BAD
+        body = json.loads(r.read())  # stalled, cut, not JSON -> BAD
         ok = isinstance(body, dict) and body.get("firmware") == "arctic-simulator"
     except Exception:
         return BAD
     finally:
         try:
-            r.close()
+            r.close()  # drop the connection; never drain a stalled body
         except Exception:
             pass
     return OK if ok else BAD
