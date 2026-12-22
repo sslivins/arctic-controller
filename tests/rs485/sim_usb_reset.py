@@ -9,12 +9,23 @@ ensure_reachable() once per session, which:
 2. hard-resets it over its USB-Serial-JTAG port (DTR/RTS) and waits for a valid
    simulator /api/status.
 
-It only resets on a transport failure (connect error / timeout), never on an
-HTTP error or bad JSON, and only when the run opted in: ARCTIC_SIM_USB_RESET_URL
-must equal the simulator URL under test (the bench device-tests workflow sets
-it). The port is the one /dev/serial/by-id entry whose USB serial number is
+It only acts when the run opted in: ARCTIC_SIM_USB_RESET_URL must equal the
+simulator URL under test (the bench device-tests workflow sets it). Then
+probe() is the single authority on the simulator's state, from the first
+check on: HTTP 200 with JSON whose "firmware" is "arctic-simulator" (no
+redirects followed) is OK; a connect error or timeout is TRANSPORT, the only
+state that can lead to a reset; anything else (a redirect, another status,
+a broken or non-JSON body, an unexpected exception) is BAD and fails the run
+as before, without touching USB.
+
+The port is the one /dev/serial/by-id entry whose USB serial number is
 exactly ARCTIC_SIM_SERIAL_ID; never a ttyACM index (the bench controller is on
-the same runner). A port another process holds open is left alone.
+the same runner). A port another process holds open is left alone. That
+check is advisory: it scans /proc for open file descriptors and then opens
+the port with exclusive=True (TIOCEXCL), which stops later non-root openers
+but not one that opened the port between the scan and our open without
+asking for exclusivity, nor root. Don't run a serial monitor or flasher on
+the simulator while device tests may run.
 
 Manual use on the runner:  ~/test-venv/bin/python tests/rs485/sim_usb_reset.py
 """
@@ -147,20 +158,25 @@ def try_reset(by_id_dir: str = BY_ID_DIR, proc_dir: str = PROC_DIR,
 
 
 def probe(sim_url: str, timeout: float = 3.0) -> str:
-    """OK, TRANSPORT or BAD for one GET /api/status (no retries)."""
+    """OK, TRANSPORT or BAD for one GET /api/status (no retries, no
+    redirects). Never raises."""
     import requests
 
     try:
-        r = requests.get(f"{sim_url.rstrip('/')}/api/status", timeout=timeout)
+        r = requests.get(f"{sim_url.rstrip('/')}/api/status", timeout=timeout,
+                         allow_redirects=False)
     except (requests.ConnectionError, requests.Timeout):
         return TRANSPORT
-    if not r.ok:
+    except Exception:  # broken body (ChunkedEncodingError, ...), bad URL, ...
         return BAD
     try:
+        if r.status_code != 200:
+            return BAD
         body = r.json()
-    except ValueError:
+        ok = isinstance(body, dict) and body.get("firmware") == "arctic-simulator"
+    except Exception:  # not JSON, undecodable, ...
         return BAD
-    return OK if isinstance(body, dict) and body.get("firmware") == "arctic-simulator" else BAD
+    return OK if ok else BAD
 
 
 @dataclass
@@ -176,7 +192,7 @@ def ensure_reachable(sim_url: str,
                      clock: Callable[[], float] = time.monotonic,
                      grace_s: float = GRACE_S,
                      reset_timeout_s: float = RESET_TIMEOUT_S) -> Outcome:
-    """Called after the simulator client found the simulator unreachable.
+    """The opted-in reachability check; its first probe is the initial check.
 
     poll(fn, timeout) calls fn until it returns a truthy value and returns that
     value, or returns None at the timeout (the conftest's wait_until)."""

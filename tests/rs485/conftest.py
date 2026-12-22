@@ -106,13 +106,17 @@ def _poll(fn, timeout: float):
 
 
 def _sim_reachable(client: ArcticSimClient) -> bool:
-    """True if the simulator answers. If it doesn't, once per session: give it
-    time to rejoin Wi-Fi, then USB-reset it (see sim_usb_reset.py)."""
+    """True if the simulator answers.
+
+    On the bench (opted in, see sim_usb_reset.py) the status probe there is
+    the only check: once per session an unreachable simulator gets time to
+    rejoin Wi-Fi and then a USB reset. Elsewhere: the client's check, as
+    before."""
     global _sim_heal_tried
-    if client.is_reachable():
-        return True
-    if _sim_heal_tried:
-        return False
+    if not sim_usb_reset.enabled(SIM_URL):
+        return client.is_reachable()
+    if _sim_heal_tried:  # e.g. the sim fixture after collection: a short re-check
+        return _poll(lambda: sim_usb_reset.probe(SIM_URL) == sim_usb_reset.OK, 10.0) is not None
     _sim_heal_tried = True
     outcome = sim_usb_reset.ensure_reachable(SIM_URL, _poll)
     if outcome.note:

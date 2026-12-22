@@ -189,37 +189,76 @@ def test_reset_pulses_rts_and_leaves_a_normal_boot(monkeypatch):
 # --- probe --------------------------------------------------------------------
 
 class _Resp:
-    def __init__(self, ok=True, body=None, bad_json=False):
-        self.ok, self._body, self._bad = ok, body, bad_json
+    def __init__(self, status=200, body=None, json_exc=None):
+        self.status_code, self._body, self._exc = status, body, json_exc
+        self.ok = status < 400  # like requests: a 3xx is "ok"
 
     def json(self):
-        if self._bad:
-            raise ValueError("not json")
+        if self._exc:
+            raise self._exc
         return self._body
 
 
-@pytest.mark.parametrize("outcome, want", [
-    (_Resp(body={"firmware": "arctic-simulator", "version": "0.12.1"}), sur.OK),
-    (_Resp(ok=False), sur.BAD),
-    (_Resp(bad_json=True), sur.BAD),
-    (_Resp(body={"firmware": "something-else"}), sur.BAD),
-    (_Resp(body=["arctic-simulator"]), sur.BAD),
-    ("connect", sur.TRANSPORT),
-    ("timeout", sur.TRANSPORT),
-])
-def test_probe_classifies_responses(monkeypatch, outcome, want):
-    import requests
+SIM_STATUS = {"firmware": "arctic-simulator", "version": "0.12.1"}
 
-    def get(url, timeout):
-        assert url == URL + "/api/status"
-        if outcome == "connect":
-            raise requests.ConnectionError("no route")
-        if outcome == "timeout":
-            raise requests.ConnectTimeout("timed out")
+
+def _probe_cases():
+    import requests
+    return [
+        ("valid", _Resp(body=SIM_STATUS), sur.OK),
+        ("http-500", _Resp(500), sur.BAD),
+        ("http-404", _Resp(404, body=SIM_STATUS), sur.BAD),
+        ("redirect-302", _Resp(302, body=SIM_STATUS), sur.BAD),
+        ("redirect-301", _Resp(301), sur.BAD),
+        ("no-content-204", _Resp(204), sur.BAD),
+        ("not-json", _Resp(json_exc=ValueError("not json")), sur.BAD),
+        ("json-decode", _Resp(json_exc=requests.JSONDecodeError("x", "y", 0)), sur.BAD),
+        ("undecodable", _Resp(json_exc=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "x")), sur.BAD),
+        ("other-firmware", _Resp(body={"firmware": "something-else"}), sur.BAD),
+        ("not-a-dict", _Resp(body=["arctic-simulator"]), sur.BAD),
+        ("broken-body", requests.exceptions.ChunkedEncodingError("cut"), sur.BAD),
+        ("bad-encoding", requests.exceptions.ContentDecodingError("gzip"), sur.BAD),
+        ("too-many-redirects", requests.TooManyRedirects("loop"), sur.BAD),
+        ("unexpected", RuntimeError("boom"), sur.BAD),
+        ("connect", requests.ConnectionError("no route"), sur.TRANSPORT),
+        ("connect-timeout", requests.ConnectTimeout("timed out"), sur.TRANSPORT),
+        ("read-timeout", requests.ReadTimeout("timed out"), sur.TRANSPORT),
+    ]
+
+
+def _fake_get(monkeypatch, outcome):
+    import requests
+    calls = []
+
+    def get(url, timeout, allow_redirects=True):
+        calls.append((url, allow_redirects))
+        if isinstance(outcome, BaseException):
+            raise outcome
         return outcome
 
     monkeypatch.setattr(requests, "get", get)
+    return calls
+
+
+@pytest.mark.parametrize("name", [c[0] for c in _probe_cases()])
+def test_probe_classifies_responses(monkeypatch, name):
+    _, outcome, want = next(c for c in _probe_cases() if c[0] == name)
+    calls = _fake_get(monkeypatch, outcome)
     assert sur.probe(URL + "/") == want
+    assert calls == [(URL + "/api/status", False)]  # never follows redirects
+
+
+@pytest.mark.parametrize("name", [c[0] for c in _probe_cases() if c[2] == sur.BAD])
+def test_non_transport_failures_never_pulse_usb(monkeypatch, name):
+    # The real probe end to end: a redirect, bad status, broken body or an
+    # unexpected exception fails as before and never touches USB.
+    _, outcome, _ = next(c for c in _probe_cases() if c[0] == name)
+    _fake_get(monkeypatch, outcome)
+    resets = []
+    out = sur.ensure_reachable(URL, lambda fn, t: fn(),
+                               try_reset_fn=lambda: resets.append(1) or ("reset", "x"))
+    assert not out.reachable and resets == []
+    assert "not resetting" in out.note
 
 
 # --- ensure_reachable ---------------------------------------------------------
@@ -366,6 +405,7 @@ class _Client:
 
 def test_conftest_heals_once_and_records_the_note(monkeypatch):
     mod = _load_conftest(monkeypatch)
+    monkeypatch.setattr(mod, "_poll", lambda fn, timeout: fn() or None)
     calls = []
 
     def fake(url, poll):
@@ -373,16 +413,44 @@ def test_conftest_heals_once_and_records_the_note(monkeypatch):
         return sur.Outcome(True, "rescued")
 
     monkeypatch.setattr(mod.sim_usb_reset, "ensure_reachable", fake)
-    assert mod._sim_reachable(_Client(False))
-    assert not mod._sim_reachable(_Client(False))  # once per session
+    monkeypatch.setattr(mod.sim_usb_reset, "probe", lambda url: sur.TRANSPORT)
+    client = _Client(True)
+    assert mod._sim_reachable(client)
+    # Later checks only re-probe (briefly); never a second heal.
+    assert not mod._sim_reachable(client)
+    monkeypatch.setattr(mod.sim_usb_reset, "probe", lambda url: sur.OK)
+    assert mod._sim_reachable(client)
     assert calls == [URL] and mod._sim_heal_notes == ["rescued"]
+    # Opted in: the probe is the only authority, the client's check unused.
+    assert client.calls == 0
+
+
+def test_conftest_opted_in_rejects_a_non_simulator_answer(monkeypatch):
+    # Something that isn't the simulator answers at the URL: the client's
+    # lenient check would pass, the opted-in path must not, and no reset.
+    mod = _load_conftest(monkeypatch)
+    _fake_get(monkeypatch, _Resp(body={"firmware": "something-else"}))
+    resets = []
+    monkeypatch.setattr(mod.sim_usb_reset, "try_reset",
+                        lambda *a, **k: resets.append(1) or ("reset", "x"))
+    assert not mod._sim_reachable(_Client(True))
+    assert resets == []
+
+
+def test_conftest_not_opted_in_uses_the_client_check(monkeypatch):
+    monkeypatch.delenv(sur.ENABLE_ENV)
+    mod = _load_conftest(monkeypatch)
+    monkeypatch.setattr(mod.sim_usb_reset, "ensure_reachable",
+                        lambda *a, **k: pytest.fail("must not heal"))
+    assert mod._sim_reachable(_Client(True))
+    assert not mod._sim_reachable(_Client(False))
 
 
 def test_conftest_unreachable_still_fails_ci(monkeypatch):
     mod = _load_conftest(monkeypatch)
     monkeypatch.setattr(mod.sim_usb_reset, "ensure_reachable",
                         lambda url, poll: sur.Outcome(False))
-    assert not mod._sim_reachable(_Client(False))
+    assert not mod._sim_reachable(_Client(True))
     with pytest.raises(pytest.exit.Exception):
         mod._unavailable(f"Simulator not reachable at {URL}")
 
