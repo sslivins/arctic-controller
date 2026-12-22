@@ -17,6 +17,11 @@ Env:
   ARCTIC_URL       controller base URL (default http://arctic.local)
   ARCTIC_API_KEY   controller API key
   ARCTIC_SIM_URL   simulator base URL (default http://arctic-sim.local)
+  ARCTIC_SIM_SERIAL_ID
+                   USB serial number of the simulator on the runner (default
+                   48:CA:43:B6:50:18). If the simulator is unreachable and a
+                   /dev/serial/by-id port matches, it is USB-reset once and
+                   polled for up to 60 s before the suite gives up.
   CI               when set, an unreachable simulator/controller FAILS the run
                    instead of skipping it (a silent skip would hide a dead rig)
 """
@@ -28,14 +33,18 @@ import uuid
 from pathlib import Path
 
 import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "device"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from device_client import DeviceClient  # noqa: E402
 from simulator_client import ArcticSimClient  # noqa: E402
+import sim_usb_reset  # noqa: E402
 
 # The master polls every ~800 ms; allow a few cycles plus HTTP latency.
 BUS_TIMEOUT = 10.0
+# After a USB reset the simulator boots and rejoins Wi-Fi in ~10 s.
+SIM_RESET_TIMEOUT = 60.0
 
 SIM_URL = os.environ.get("ARCTIC_SIM_URL", "http://arctic-sim.local")
 IN_CI = bool(os.environ.get("CI"))
@@ -73,6 +82,64 @@ def wait_until(fn, timeout: float = BUS_TIMEOUT, poll: float = 0.4, desc: str = 
 
 
 # ---------------------------------------------------------------------------
+# Simulator reachability, with one USB reset as a safety net
+# ---------------------------------------------------------------------------
+
+_sim_reset_tried = False
+_sim_reset_notes: list = []
+
+
+def _annotate(msg: str) -> None:
+    # Collection runs under pytest's fd-level capture, which swallows even
+    # sys.__stdout__; pytest_terminal_summary prints these where the runner sees them.
+    print(f"\n⚠️ {msg}")
+    _sim_reset_notes.append(msg)
+
+
+def pytest_terminal_summary(terminalreporter):
+    for msg in _sim_reset_notes:
+        terminalreporter.write_line(f"⚠️ {msg}")
+        if os.environ.get("GITHUB_ACTIONS"):
+            terminalreporter.write_line(f"::warning title=RS-485 simulator reset::{msg}")
+
+
+def _sim_reachable(client: ArcticSimClient) -> bool:
+    """True if the simulator answers, USB-resetting it first (once per session)
+    when it doesn't and its serial port is on this machine."""
+    global _sim_reset_tried
+    if client.is_reachable():
+        return True
+    if _sim_reset_tried:
+        return False
+    _sim_reset_tried = True
+    port = sim_usb_reset.find_port()
+    if not port:
+        print(f"\nSimulator unreachable and no serial port matching "
+              f"{sim_usb_reset.serial_id()}; not resetting it")
+        return False
+    try:
+        sim_usb_reset.reset(port)
+    except Exception as e:
+        _annotate(f"Simulator at {SIM_URL} unreachable; USB reset via {port} failed: {e!r}")
+        return False
+    start = time.monotonic()
+    try:
+        # A bare GET: the client's own retries would stretch each poll to ~25 s
+        # while the simulator is still booting.
+        wait_until(lambda: requests.get(f"{SIM_URL}/api/status", timeout=3).ok,
+                   timeout=SIM_RESET_TIMEOUT, poll=2.0,
+                   desc=f"simulator at {SIM_URL} after a USB reset")
+    except pytest.fail.Exception:
+        _annotate(f"Simulator at {SIM_URL} still unreachable {SIM_RESET_TIMEOUT:.0f} s "
+                  f"after a USB reset via {port}")
+        return False
+    _annotate(f"Simulator at {SIM_URL} was unreachable; a USB reset via {port} "
+              f"brought it back after {time.monotonic() - start:.0f} s. Check its "
+              "Wi-Fi (/api/status wifi) if this recurs.")
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Catalog-driven parametrization
 # ---------------------------------------------------------------------------
 
@@ -84,7 +151,10 @@ def _catalog():
     global _catalog_cache
     if _catalog_cache is None:
         try:
-            _catalog_cache = ArcticSimClient(base_url=SIM_URL).fault_catalog()
+            client = ArcticSimClient(base_url=SIM_URL)
+            # Collection is the first contact; reset a stuck simulator here so
+            # the catalog-driven tests are generated rather than "no-catalog".
+            _catalog_cache = client.fault_catalog() if _sim_reachable(client) else []
         except Exception:
             _catalog_cache = []
     return _catalog_cache
@@ -132,7 +202,7 @@ def _set_demo_mode(dev: DeviceClient, enabled: bool) -> None:
 @pytest.fixture(scope="session")
 def sim() -> ArcticSimClient:
     client = ArcticSimClient(base_url=SIM_URL)
-    if not client.is_reachable():
+    if not _sim_reachable(client):
         _unavailable(f"Simulator not reachable at {SIM_URL}")
     try:
         client.acquire_lease(LEASE_OWNER, ttl_s=1800)
