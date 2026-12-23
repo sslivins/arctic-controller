@@ -189,11 +189,15 @@ def test_repeat_trip_within_post_window_extends(device: DeviceClient, capture_on
                     reason="needs ARCTIC_FIRMWARE_BIN (this build) to OTA with the commit held")
 def test_capture_waits_for_ota_commit(device: DeviceClient, capture_on):
     """Captures are written only after the OTA commits (the gate). With the
-    commit held the image runs pending_verify: a trip is counted in
-    gate_dropped and nothing is written; releasing the hold opens the gate."""
+    commit held the image runs pending_verify: the region is present
+    (available) but not recording, a trip is counted in gate_dropped and the
+    writer performs no region operation at all. Releasing the hold commits
+    the image, the gate opens on positive evidence (ready + recording), and a
+    trip after that is written."""
     s = device.session
     r = s.post(f"{device.base_url}/api/test/ota-hold-commit", json={"hold": True}, timeout=device.timeout)
     assert r.status_code == 200, r.text
+    released = False
     try:
         with open(os.environ["ARCTIC_FIRMWARE_BIN"], "rb") as fh:
             r = s.post(f"{device.base_url}/api/ota/upload", data=fh,
@@ -202,16 +206,38 @@ def test_capture_waits_for_ota_commit(device: DeviceClient, capture_on):
         device.wait_until("pending_verify after OTA", lambda: _info(device)["fault_capture"]["gate"]
                           == "pending_verify", timeout=180.0, poll=3.0)
         info = _info(device)
-        assert info["fault_capture"]["available"] is False
+        fc = info["fault_capture"]
+        assert info["ota"]["image_state"] == "pending_verify"
+        assert info["ota"]["hold"] is True
+        assert fc["available"] is True and fc["recording"] is False, fc
+        assert fc["reason"], fc
+        device.wait_until("region scan finished", lambda: _list(device)["ready"], timeout=60.0, poll=1.0)
         listing = _list(device)
-        used, dropped = listing["region"]["used"], listing["gate_dropped"]
-        _config(device, pre_s=2, post_s=3)
+        assert listing["recording"] is False
+        used, dropped, ops = listing["region"]["used"], listing["gate_dropped"], listing["region_ops"]
+        _config(device, pre_s=2, post_s=3, close_grace_ms=0, max_full_starts=100, quiet_s=1)
         device.inject_fault("P06", True)
         device.wait_until("trip dropped by the gate",
                           lambda: _list(device)["gate_dropped"] > dropped, timeout=20.0, poll=1.0)
-        assert _list(device)["region"]["used"] == used
+        after = _list(device)
+        assert after["region_ops"] == ops, "the writer touched the region before the commit"
+        assert after["region"]["used"] == used
+        assert not any(c["open"] for c in after["captures"])
+        device.clear_all_faults()
+
+        r = s.post(f"{device.base_url}/api/test/ota-hold-commit", json={"hold": False}, timeout=device.timeout)
+        assert r.status_code == 200, r.text
+        released = True
+        device.wait_until("committed and recording", lambda: (lambda i: i["ota"]["image_state"] == "valid"
+                          and i["fault_capture"]["recording"] is True)(_info(device)), timeout=120.0, poll=2.0)
+        assert _info(device)["fault_capture"]["gate"] == "valid"
+
+        _config(device, pre_s=2, post_s=3, keyframe_s=2, close_grace_ms=0, max_full_starts=100, quiet_s=1)
+        before = {c["id"] for c in _list(device)["captures"]}
+        device.inject_fault("P06", True)
+        cap = _wait_new_closed(device, before, 45.0)[0]
+        assert cap["code"] == "P06" and cap["frames"] > 0, cap
+        assert _list(device)["region_ops"] > ops
     finally:
-        s.post(f"{device.base_url}/api/test/ota-hold-commit", json={"hold": False}, timeout=device.timeout)
-    device.wait_until("gate open after commit",
-                      lambda: _info(device)["fault_capture"]["available"], timeout=120.0, poll=2.0)
-    assert _info(device)["fault_capture"]["gate"] == "valid"
+        if not released:
+            s.post(f"{device.base_url}/api/test/ota-hold-commit", json={"hold": False}, timeout=device.timeout)
