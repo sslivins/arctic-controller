@@ -91,7 +91,8 @@ def test_info_reports_partitions_history_and_capture_state(device: DeviceClient)
         assert geo == "legacy_2m", info["history"]
         assert (hist["offset"], hist["size"]) == (0x910000, 0x200000)
     assert info["history"]["telemetry_sectors"] > 0
-    assert info["history"]["telemetry_retention_days"] >= 14
+    # 52-byte v3 records: ~9 days in the legacy 2 MB partition, >= 14 on the new table.
+    assert info["history"]["telemetry_retention_days"] >= (14 if geo == "current" else 7)
     fc = info["fault_capture"]
     assert isinstance(fc["available"], bool)
     assert fc["gate"]
