@@ -224,7 +224,7 @@ def test_home_assistant_controls_are_allowlisted_and_scope_guarded() -> None:
     assert "auth_mgr_begin_control_write" in auth
     assert "valid = client->scope == AUTH_INTEGRATION_SCOPE_CONTROL;" in auth
     assert api.count("require_integration_control(req, &credential_id)") >= 4
-    assert "return state.connected && arctic::isDemoMode();" in api
+    assert "return state.connected && arctic::unitPowerSupported();" in api
     assert "macon_master::is_active()" in api
     assert "supported_modes" in capabilities
     assert "setpoint_controls" in capabilities
@@ -236,7 +236,7 @@ def test_home_assistant_command_validation_rejects_ambiguous_controls() -> None:
 
     assert "command_id was already used with a different command" in api
     assert "Setpoint is outside the advertised inclusive range" in api
-    assert "Power control is unsupported by the active runtime" in api
+    assert "Power control isn't available on this unit." in api
     assert "Selected-mode control is unsupported by the active runtime" in api
     assert '"heating") == 0' in api
     assert "parseSelectableWorkingMode" in api

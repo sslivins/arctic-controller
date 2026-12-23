@@ -70,6 +70,12 @@ rather than matching the surrounding legacy layout.
 - **Make controls view-only instead of failing.** If an action can't
   succeed (a write while disconnected), hide or disable it rather than
   letting the user try and then showing an error.
+- **A control the controller can't perform in its current setup is
+  view-only, with the reason shown under it.** Keep showing the current
+  value, explain in plain words, and say what to do instead. Tapping it
+  repeats the explanation; it never pretends to act.
+- **A failed write always shows an error.** Never show a success message
+  or change the displayed state before the controller confirms the write.
 - Every new view needs a design for: loading, empty, disconnected,
   active fault, and demo mode.
 

@@ -2322,6 +2322,17 @@ static esp_err_t set_demo_field_post_handler(httpd_req_t* req)
             continue;
         }
         int32_t value = (int32_t)item->valuedouble;
+        // Control hooks (#433): force "power control not available", or make
+        // every control write fail as a NAK would, without a real bus.
+        if (strcmp(item->string, "power_unsupported") == 0 ||
+            strcmp(item->string, "writes_fail") == 0) {
+            const bool unsupported = strcmp(item->string, "power_unsupported") == 0;
+            arctic::setControlTestOverrides(unsupported ? (value ? 1 : 0) : -1,
+                                            unsupported ? -1 : (value ? 1 : 0));
+            cJSON_AddStringToObject(results, item->string, "ok");
+            success_count++;
+            continue;
+        }
 #if CONFIG_DEMO_MODE
         if (arctic::setDemoField(item->string, value)) {
             cJSON_AddStringToObject(results, item->string, "ok");

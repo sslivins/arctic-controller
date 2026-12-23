@@ -2321,6 +2321,14 @@ paths:
                     type: boolean
                     description: Whether the unit is powered on
                     example: true
+                  power_control:
+                    type: boolean
+                    description: >-
+                      Whether PUT /api/heatpump/power can switch the unit in
+                      the controller's current setup (connected and power
+                      control available on this unit). The web UI and the
+                      touch screen show power as view-only when false.
+                    example: false
                   mode:
                     type: string
                     enum: [cooling, heating, freeze_protection, mode_3, mode_4, hot_water, hot_water_cooling, unknown]
@@ -2906,6 +2914,8 @@ paths:
       summary: Set power on/off
       description: |
         Turn the heat pump unit on or off. Works in demo mode (logs action but doesn't control real hardware).
+        Check `power_control` in GET /api/heatpump/status first: when it is
+        false the request is refused with 409. A refusal is never a 200.
       operationId: setHeatpumpPower
       security:
       - apiKey: []
@@ -2937,6 +2947,25 @@ paths:
                     type: boolean
                   demo_mode:
                     type: boolean
+        '409':
+          description: >-
+            Power control isn't available on this unit (for example when the
+            controller is the bus master: the power write has not been
+            verified on a real unit). The error says what to do instead.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Power control isn't available on this unit. Use the shut-off switch beside the heat pump, or its circuit breaker.
+        '502':
+          description: The heat pump didn't accept the power command.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: The heat pump didn't accept the power command.
         '503':
           description: Heat pump not connected
           content:
@@ -2980,6 +3009,13 @@ paths:
                     aliases for heating and hot_water_cooling.
                   example: heating
       responses:
+        '502':
+          description: >-
+            The heat pump didn't accept the mode change (NAK or no answer), or it couldn't be sent. Nothing is reported as applied; the next status shows the real mode.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '200':
           description: Mode set
           content:
@@ -3044,6 +3080,24 @@ paths:
                   description: Hot water setpoint in °C
                   example: 50
       responses:
+        '502':
+          description: >-
+            The heat pump didn't accept at least one setpoint. The body is the usual result with `success: false` and `error`; other setpoints in the same request may have applied, so read /api/heatpump/status for the real values.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  error:
+                    type: string
+                    example: The heat pump didn't accept the change.
+                  setpoints:
+                    type: object
+                  demo_mode:
+                    type: boolean
         '200':
           description: Setpoints updated
           content:
@@ -4021,6 +4075,13 @@ paths:
                   type: integer
             example: {"flag": true, "magnitude": 1}
       responses:
+        '502':
+          description: >-
+            The heat pump didn't accept the write (NAK or no answer), or it couldn't be sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '200':
           description: Value set successfully
           content:
@@ -6648,13 +6709,37 @@ components:
             `param_changed`: the old value, in the same space as the advanced
             parameter's `value` (option id for a choice), or null if it could
             not be read.
+            `param_changed` with `diag: register_written`: the register's cached
+            byte before the write, or null if it was unknown.
           example: 50
         to:
           type: integer
           description: |
             `setpoint_changed`: the new setpoint in °C.
             `param_changed`: the new value, same space as `from`.
+            `param_changed` with `diag: register_written`: the byte written.
           example: 45
+        diag:
+          type: string
+          description: |
+            `param_changed` only, and only on records from the admin raw-write /
+            pause-polling diagnostics: `register_written`, `bus_paused` or
+            `bus_resumed`. The parameter fields are then absent.
+          enum: [register_written, bus_paused, bus_resumed]
+        addr:
+          type: integer
+          description: "`diag: register_written` only: the wire address written (@N)."
+          example: 36
+        result:
+          type: string
+          description: "`diag: register_written` only: the write result."
+          enum: [ack, nak, timeout, bad_response, write_failed, unsupported_register]
+        acked:
+          type: boolean
+          description: "`diag: register_written` only: whether the unit ACKed the write."
+        seconds:
+          type: integer
+          description: "`diag: bus_paused`: seconds requested; `bus_resumed`: seconds paused."
         param:
           type: string
           description: |

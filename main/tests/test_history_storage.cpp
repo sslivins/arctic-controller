@@ -252,6 +252,37 @@ void expect_corrupt_record_rejected_after_reboot() {
     }
 }
 
+// A record of an event type this build doesn't know (written by newer
+// firmware before a rollback) is intact: it must be skipped, not treated as a
+// corrupt tail that drops every later event.
+void write_known_unknown_known_events() {
+    fresh_device();
+    event_entry_t a = make_event(1000, 11);
+    event_entry_t future = make_event(1500, 99);
+    future.type = (event_type_t)(EVENT_TYPE_COUNT + 3);
+    event_entry_t b = make_event(2000, 22);
+    CHECK_ERR(history_storage_append_event(1, &a), ESP_OK);
+    CHECK_ERR(history_storage_append_event(2, &future), ESP_OK);
+    CHECK_ERR(history_storage_append_event(3, &b), ESP_OK);
+}
+
+void expect_unknown_type_skipped_and_later_history_kept() {
+    boot();
+    LoadResult r = load_events();
+    CHECK(r.count == 2);
+    if (r.count == 2) {
+        CHECK(r.ids[0] == 1 && r.entries[0].payload == 11);
+        CHECK(r.ids[1] == 3 && r.entries[1].payload == 22);
+    }
+    CHECK(r.next_id > 3);  // the skipped record's id stays reserved
+    // Appending continues after the last record instead of overwriting it.
+    event_entry_t c = make_event(3000, 33);
+    CHECK_ERR(history_storage_append_event(r.next_id, &c), ESP_OK);
+    LoadResult r2 = load_events();
+    CHECK(r2.count == 3);
+    if (r2.count == 3) CHECK(r2.entries[2].payload == 33 && r2.entries[1].payload == 22);
+}
+
 void write_an_event_then_wipe_the_journal() {
     fresh_device();
     event_entry_t a = make_event(1000, 11);
@@ -832,6 +863,9 @@ int main() {
     SCENARIO("a corrupt record is rejected, not returned",
              write_two_events_then_corrupt_the_first_record,
              expect_corrupt_record_rejected_after_reboot);
+    SCENARIO("an unknown event type is skipped, later history kept",
+             write_known_unknown_known_events,
+             expect_unknown_type_skipped_and_later_history_kept);
     SCENARIO("a wiped journal reinitialises instead of failing",
              write_an_event_then_wipe_the_journal,
              expect_wiped_journal_reinitialises_and_is_usable);

@@ -245,6 +245,17 @@ static esp_err_t web_logout_handler(httpd_req_t* req);
 static esp_err_t favicon_handler(httpd_req_t* req);
 static void send_json_error(httpd_req_t* req, const char* status, const char* message);
 
+// Power control errors (English; HA shows the same text).
+static constexpr const char* POWER_UNAVAILABLE_MESSAGE =
+    "Power control isn't available on this unit. Use the shut-off switch beside "
+    "the heat pump, or its circuit breaker.";
+static constexpr const char* POWER_REJECTED_MESSAGE =
+    "The heat pump didn't accept the power command.";
+// Mode, setpoint and advanced-parameter writes the unit refused (NAK, no
+// answer) or the controller couldn't send. Answered with 502.
+static constexpr const char* WRITE_REJECTED_MESSAGE =
+    "The heat pump didn't accept the change.";
+
 // API handlers
 static esp_err_t health_get_handler(httpd_req_t* req);
 static esp_err_t status_get_handler(httpd_req_t* req);
@@ -3496,7 +3507,7 @@ static bool read_integration_body(
     static bool ha_supports_power()
     {
         const arctic::HeatPumpState state = arctic::getState();
-        return state.connected && arctic::isDemoMode();
+        return state.connected && arctic::unitPowerSupported();
     }
 
     static bool ha_supports_mode()
@@ -3534,7 +3545,7 @@ static bool read_integration_body(
             return "Heat pump not connected";
         }
         if (strcmp(operation, "power") == 0) {
-            return "Power control is unsupported by the active runtime";
+            return POWER_UNAVAILABLE_MESSAGE;
         }
         if (strcmp(operation, "mode") == 0) {
             return "Selected-mode control is unsupported by the active runtime";
@@ -3941,7 +3952,7 @@ static esp_err_t ha_power_put_handler(httpd_req_t* req)
     if (!written) {
         ha_command_finish(slot, false, command_id, "power", payload);
         send_json_error(
-            req, "503 Service Unavailable", "Power command was not accepted");
+            req, "503 Service Unavailable", POWER_REJECTED_MESSAGE);
         return ESP_OK;
     }
     ha_command_finish(slot, true, command_id, "power", payload);
@@ -4952,6 +4963,8 @@ static esp_err_t heatpump_status_handler(httpd_req_t* req)
     
     // Unified path — demo mode populates hp state at the arctic:: level
     cJSON_AddBoolToObject(root, "unit_on", hp.unit_on);
+    // Whether PUT /api/heatpump/power can work right now (same check as HA).
+    cJSON_AddBoolToObject(root, "power_control", hp.connected && arctic::unitPowerSupported());
     cJSON_AddStringToObject(root, "mode", arctic::workingModeToString(hp.working_mode));
     cJSON_AddStringToObject(root, "operation", arctic::heatPumpOperationToString(hp.operation));
     cJSON_AddBoolToObject(root, "defrosting", hp.isDefrosting());
@@ -5677,16 +5690,18 @@ static esp_err_t heatpump_advanced_put_handler(httpd_req_t* req)
         return ESP_OK;
     }
     
+    // A refusal is an error status, never 200 + success:false (#433).
+    if (!bus_ok) {
+        send_json_error(req, "502 Bad Gateway", WRITE_REJECTED_MESSAGE);
+        return ESP_OK;
+    }
+
     set_json_content_type(req);
     cJSON* resp = cJSON_CreateObject();
     cJSON_AddBoolToObject(resp, "success", bus_ok);
     cJSON_AddNumberToObject(resp, "ap", ap);
     cJSON_AddNumberToObject(resp, "value", value);
     cJSON_AddBoolToObject(resp, "demo_mode", arctic::isDemoMode());
-    
-    if (!bus_ok) {
-        cJSON_AddStringToObject(resp, "error", "Write failed");
-    }
     
     char* json_str = cJSON_PrintUnformatted(resp);
     httpd_resp_sendstr(req, json_str);
@@ -6720,8 +6735,18 @@ static esp_err_t heatpump_power_put_handler(httpd_req_t* req)
     
     bool power_on = cJSON_IsTrue(on_val);
     cJSON_Delete(root);
-    
+
+    // Say why up front rather than failing quietly (#433).
+    if (!arctic::unitPowerSupported()) {
+        send_json_error(req, "409 Conflict", POWER_UNAVAILABLE_MESSAGE);
+        return ESP_OK;
+    }
+
     bool success = arctic::setUnitPower(power_on);
+    if (!success) {
+        send_json_error(req, "502 Bad Gateway", POWER_REJECTED_MESSAGE);
+        return ESP_OK;
+    }
     
     set_json_content_type(req);
     cJSON* resp = cJSON_CreateObject();
@@ -6789,6 +6814,11 @@ static esp_err_t heatpump_mode_put_handler(httpd_req_t* req)
     cJSON_Delete(root);
     
     bool success = arctic::setWorkingMode(mode);
+    // A refusal is an error status, never 200 + success:false (#433).
+    if (!success) {
+        send_json_error(req, "502 Bad Gateway", WRITE_REJECTED_MESSAGE);
+        return ESP_OK;
+    }
     
     set_json_content_type(req);
     cJSON* resp = cJSON_CreateObject();
@@ -6877,9 +6907,13 @@ static esp_err_t heatpump_setpoints_put_handler(httpd_req_t* req)
         return ESP_OK;
     }
     
+    // A refusal is an error status, never 200 + success:false (#433). The body
+    // still lists what was asked for; other fields in it may have applied.
+    if (!all_success) httpd_resp_set_status(req, "502 Bad Gateway");
     set_json_content_type(req);
     cJSON* resp = cJSON_CreateObject();
     cJSON_AddBoolToObject(resp, "success", all_success);
+    if (!all_success) cJSON_AddStringToObject(resp, "error", WRITE_REJECTED_MESSAGE);
     
     cJSON* setpoints = cJSON_AddObjectToObject(resp, "setpoints");
     if (cooling_val != -999) cJSON_AddNumberToObject(setpoints, "cooling", cooling_val);

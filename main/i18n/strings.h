@@ -778,6 +778,12 @@ typedef enum {
     STR_HISTORY_VIEW_OUTDOOR,
     STR_HISTORY_COIL,
     STR_HISTORY_AIR,
+    STR_HP_POWER_CTRL_UNAVAIL_TITLE,
+    STR_HP_POWER_CTRL_UNAVAIL_NOTE,
+    STR_HP_POWER_ON_FAILED,
+    STR_HP_POWER_OFF_FAILED,
+    STR_HP_POWER_FAILED_BODY,
+    STR_HP_WRITE_REJECTED,
 
     // ========================================================================
     // Must be last - used for array sizing

@@ -734,6 +734,12 @@ static const char* const strings_en[STR_COUNT] = {
     [STR_HISTORY_VIEW_OUTDOOR] = "Outdoor",
     [STR_HISTORY_COIL] = "Coil",
     [STR_HISTORY_AIR] = "Air",
+    [STR_HP_POWER_CTRL_UNAVAIL_TITLE] = "Power control not available on this unit",
+    [STR_HP_POWER_CTRL_UNAVAIL_NOTE] = "Turning the heat pump on or off isn't available on this unit. Use the shut-off switch beside the heat pump, or its circuit breaker.",
+    [STR_HP_POWER_ON_FAILED] = "Couldn't turn the heat pump on",
+    [STR_HP_POWER_OFF_FAILED] = "Couldn't turn the heat pump off",
+    [STR_HP_POWER_FAILED_BODY] = "The heat pump didn't accept the command. Use the shut-off switch beside the heat pump, or its circuit breaker.",
+    [STR_HP_WRITE_REJECTED] = "The heat pump didn't accept the change.",
 };
 
 // French strings
@@ -1449,6 +1455,12 @@ static const char* const strings_fr[STR_COUNT] = {
     [STR_HISTORY_VIEW_OUTDOOR] = "Ext" "\xc3\xa9" "rieur",
     [STR_HISTORY_COIL] = "Échangeur",
     [STR_HISTORY_AIR] = "Air",
+    [STR_HP_POWER_CTRL_UNAVAIL_TITLE] = "Marche/arrêt non disponible sur cet appareil",
+    [STR_HP_POWER_CTRL_UNAVAIL_NOTE] = "La mise en marche et l'arrêt ne sont pas disponibles sur cet appareil. Utilisez l'interrupteur de sectionnement près de la pompe à chaleur, ou son disjoncteur.",
+    [STR_HP_POWER_ON_FAILED] = "Impossible de mettre la pompe à chaleur en marche",
+    [STR_HP_POWER_OFF_FAILED] = "Impossible d'arrêter la pompe à chaleur",
+    [STR_HP_POWER_FAILED_BODY] = "La pompe à chaleur n'a pas accepté la commande. Utilisez l'interrupteur de sectionnement près de la pompe à chaleur, ou son disjoncteur.",
+    [STR_HP_WRITE_REJECTED] = "La pompe à chaleur n'a pas accepté la modification.",
 };
 
 // Spanish strings
@@ -2164,6 +2176,12 @@ static const char* const strings_es[STR_COUNT] = {
     [STR_HISTORY_VIEW_OUTDOOR] = "Exterior",
     [STR_HISTORY_COIL] = "Intercambiador",
     [STR_HISTORY_AIR] = "Aire",
+    [STR_HP_POWER_CTRL_UNAVAIL_TITLE] = "Encendido y apagado no disponibles en esta unidad",
+    [STR_HP_POWER_CTRL_UNAVAIL_NOTE] = "Encender o apagar la bomba de calor no está disponible en esta unidad. Use el interruptor de desconexión junto a la bomba de calor, o su interruptor automático (breaker).",
+    [STR_HP_POWER_ON_FAILED] = "No se pudo encender la bomba de calor",
+    [STR_HP_POWER_OFF_FAILED] = "No se pudo apagar la bomba de calor",
+    [STR_HP_POWER_FAILED_BODY] = "La bomba de calor no aceptó la orden. Use el interruptor de desconexión junto a la bomba de calor, o su interruptor automático (breaker).",
+    [STR_HP_WRITE_REJECTED] = "La bomba de calor no aceptó el cambio.",
 };
 
 // Language names in their own language (native names)

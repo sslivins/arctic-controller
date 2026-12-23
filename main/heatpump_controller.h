@@ -284,6 +284,21 @@ bool takeAveragePerformance(uint16_t* heat_w, uint16_t* cop_x100);
 // Turn unit on/off
 bool setUnitPower(bool on);
 
+// True when this controller can switch the unit on/off in its current setup
+// (demo mode only today). The web UI, touch screen and HA all use this.
+bool unitPowerSupported();
+
+#if CONFIG_TEST_ENDPOINTS
+// Test firmware only: force power control unavailable, or make every control
+// write (power, mode, setpoints, advanced parameters) fail as a NAK would.
+// -1 leaves a setting unchanged.
+void setControlTestOverrides(int power_unsupported, int writes_fail);
+// True while the writes_fail override is set (demo-mode writers that never
+// reach the controller setters honour it too).
+bool controlWritesForcedToFail();
+#endif
+
+
 // Set working mode
 bool setWorkingMode(WorkingMode mode);
 

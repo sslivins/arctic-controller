@@ -782,6 +782,44 @@ void second_boot_restores_them_and_adds_its_own_start() {
     CHECK(all[2].boot_id == all[1].boot_id);
 }
 
+// A newer firmware's event type in the journal (as after a rollback). The
+// known event written AFTER it must still be replayed and shown (#433): v3.16.0
+// took the unknown record for a corrupt tail and dropped everything after it.
+void first_boot_records_known_unknown_known() {
+    time_fake::set(time_fake::DEFAULT_NOW);
+    fresh_boot(1);
+    event_log_record(EVENT_POWER_ON, 77);
+    event_entry_t future{};
+    future.timestamp = (uint32_t)time_fake::DEFAULT_NOW;
+    future.boot_id = event_log_current_boot_id();
+    future.type = (event_type_t)(EVENT_TYPE_COUNT + 5);
+    future.payload = 0xDEAD;
+    CHECK(history_storage_append_event(100000, &future) == ESP_OK);
+    event_log_record(EVENT_POWER_OFF, 88);
+    CHECK_EQ_INT(event_log_count(), 3);
+}
+
+void second_boot_shows_the_known_event_after_the_unknown_one() {
+    time_fake::set(time_fake::DEFAULT_NOW);
+    boot(999);
+    // Restored: SYSTEM_START, POWER_ON, POWER_OFF (the unknown one skipped),
+    // plus this boot's SYSTEM_START.
+    std::vector<event_entry_t> all = read_all();
+    CHECK_EQ_INT(all.size(), 4);
+    for (const event_entry_t& e : all) CHECK(e.type < EVENT_TYPE_COUNT);
+    if (all.size() != 4) return;
+    CHECK(all[0].type == EVENT_SYSTEM_START);
+    CHECK(all[1].type == EVENT_POWER_OFF);   // written after the unknown record
+    CHECK_EQ_INT(all[1].payload, 88);
+    CHECK(all[2].type == EVENT_POWER_ON);
+    CHECK_EQ_INT(all[2].payload, 77);
+    CHECK(all[3].type == EVENT_SYSTEM_START);
+    // New events still append (and survive) after the skipped record.
+    event_log_record(EVENT_MODE_CHANGED, 5);
+    CHECK(newest().type == EVENT_MODE_CHANGED);
+    CHECK_EQ_INT(event_log_count(), 5);
+}
+
 void first_boot_leaves_unstamped_events_behind() {
     time_fake::set(1000);  // clock never set during this boot
     fresh_boot(1);
@@ -1113,6 +1151,9 @@ int main() {
     // Persistence
     SCENARIO("events survive a reboot", first_boot_records_two_events,
              second_boot_restores_them_and_adds_its_own_start);
+    SCENARIO("a known event after an unknown event type is still shown",
+             first_boot_records_known_unknown_known,
+             second_boot_shows_the_known_event_after_the_unknown_one);
     SCENARIO("a backfill must not rewrite a previous boot's events",
              first_boot_leaves_unstamped_events_behind,
              a_backfill_must_not_rewrite_a_previous_boots_events);

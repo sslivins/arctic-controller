@@ -693,6 +693,164 @@ class TestHeatpumpPower:
         r = _put("/api/heatpump/power", json={"on": "maybe"})
         assert r.status_code == 400
 
+    def test_status_advertises_power_control(self):
+        """Demo mode can switch the unit, and says so (#433)."""
+        data = _get("/api/heatpump/status").json()
+        assert data["power_control"] is True
+
+
+# A refused write must not be retried by the shared session (it retries 502/503).
+_plain = requests.Session()
+
+
+def _put_once(path, json=None, data=None, api_key=None):
+    return _plain.put(f"{BASE_URL}{path}", headers=_headers(api_key), json=json,
+                      data=data, timeout=15)
+
+
+def _set_power_hooks(unsupported=None, write_fails=None):
+    fields = {}
+    if unsupported is not None:
+        fields["power_unsupported"] = 1 if unsupported else 0
+    if write_fails is not None:
+        fields["writes_fail"] = 1 if write_fails else 0
+    r = _post("/api/test/set-demo-field", json=fields)
+    assert r.status_code == 200, r.text
+    assert r.json()["success"] is True, r.text
+
+
+class TestHeatpumpPowerRefused:
+    """#433: a power write that can't or didn't happen is never a 200.
+
+    HP2's web Power off silently "succeeded" because the handler answered
+    200 {success:false} in master mode. The test-firmware hooks force the two
+    refusal paths on the demo bench controller.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _reset_hooks(self):
+        yield
+        _set_power_hooks(unsupported=False, write_fails=False)
+
+    def test_unavailable_is_409_with_reason_and_capability_false(self):
+        before = _get("/api/heatpump/status").json()["unit_on"]
+        _set_power_hooks(unsupported=True)
+        status = _get("/api/heatpump/status").json()
+        assert status["power_control"] is False
+        r = _put_once("/api/heatpump/power", json={"on": not before})
+        assert r.status_code == 409, r.text
+        assert r.json()["error"].startswith("Power control isn't available on this unit.")
+        assert _get("/api/heatpump/status").json()["unit_on"] == before
+
+    def test_rejected_write_is_502_and_state_unchanged(self):
+        before = _get("/api/heatpump/status").json()["unit_on"]
+        _set_power_hooks(write_fails=True)
+        assert _get("/api/heatpump/status").json()["power_control"] is True
+        r = _put_once("/api/heatpump/power", json={"on": not before})
+        assert r.status_code == 502, r.text
+        assert r.json()["error"] == "The heat pump didn't accept the power command."
+        assert _get("/api/heatpump/status").json()["unit_on"] == before
+
+
+class TestControlWritesRefused:
+    """#433: every web control write the unit refuses answers 502 with a reason
+    and changes nothing. Before, mode, setpoints and advanced parameters
+    answered 200 {success:false}, which the web UI showed as saved."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_hooks(self):
+        yield
+        _set_power_hooks(write_fails=False)
+
+    def test_mode_refused_is_502_and_mode_unchanged(self):
+        before = _get("/api/heatpump/status").json()["mode"]
+        target = "cooling" if before != "cooling" else "heating"
+        _set_power_hooks(write_fails=True)
+        r = _put_once("/api/heatpump/mode", json={"mode": target})
+        assert r.status_code == 502, r.text
+        assert r.json()["error"] == "The heat pump didn't accept the change."
+        assert _get("/api/heatpump/status").json()["mode"] == before
+
+    @pytest.mark.parametrize("key", ["cooling", "heating", "hot_water"])
+    def test_setpoint_refused_is_502_and_setpoint_unchanged(self, key):
+        before = _get("/api/heatpump/status").json()["setpoints"][key]
+        _set_power_hooks(write_fails=True)
+        r = _put_once("/api/heatpump/setpoints", json={key: before + 1})
+        assert r.status_code == 502, r.text
+        body = r.json()
+        assert body["success"] is False
+        assert body["error"] == "The heat pump didn't accept the change."
+        assert _get("/api/heatpump/status").json()["setpoints"][key] == before
+
+    def test_advanced_refused_is_502_and_value_unchanged(self):
+        params = _get("/api/heatpump/advanced").json()["params"]
+        key, param = next((k, p) for k, p in params.items()
+                          if p.get("writable") and not p.get("sign_flag")
+                          and not p.get("options") and p["max"] > p["min"])
+        before = param["value"]
+        target = param["min"] if before != param["min"] else param["max"]
+        _set_power_hooks(write_fails=True)
+        r = _put_once(f"/api/heatpump/advanced/{key}", data=str(target))
+        assert r.status_code == 502, r.text
+        assert r.json()["error"] == "The heat pump didn't accept the change."
+        assert _get(f"/api/heatpump/advanced/{key}").json()["value"] == before
+
+
+class TestHeatpumpRawWrite:
+    """PUT /api/heatpump/raw-write — admin single-register write (#433).
+
+    The demo bench has no bus, so every well-formed, allowlisted request ends
+    at 409 (not the bus master). Validation, auth and the allowlist all run
+    before that check, so they are fully covered here; the ACK/re-read path is
+    covered by the native test_raw_write_diag and the RS-485 bench.
+    """
+
+    def test_requires_api_key(self):
+        r = _plain.put(f"{BASE_URL}/api/heatpump/raw-write", json={"addr": 36, "value": 0},
+                       timeout=10)
+        assert r.status_code == 401
+
+    def test_wrong_api_key(self):
+        r = _put_once("/api/heatpump/raw-write", json={"addr": 36, "value": 0},
+                      api_key="not-the-key")
+        assert r.status_code == 401
+
+    @pytest.mark.parametrize("addr", [0, 34, 38, 50, 56, 58, 107, 300])
+    def test_address_outside_allowlist_is_400(self, addr):
+        r = _put_once("/api/heatpump/raw-write", json={"addr": addr, "value": 0})
+        assert r.status_code == 400, r.text
+        assert "35, 36, 37 or 57" in r.json()["error"]
+
+    @pytest.mark.parametrize("body", [
+        {"addr": 36, "value": 256},
+        {"addr": 36, "value": -1},
+        {"addr": 36, "value": 1.5},
+        {"addr": 36, "value": "0"},
+        {"addr": "36", "value": 0},
+        {"addr": -36, "value": 0},
+        {"addr": 36},
+        {"value": 0},
+        {},
+    ])
+    def test_bad_body_is_400(self, body):
+        r = _put_once("/api/heatpump/raw-write", json=body)
+        assert r.status_code == 400, r.text
+        assert r.json()["error"]
+
+    def test_invalid_json_is_400(self):
+        r = _put_once("/api/heatpump/raw-write", data="{not json")
+        assert r.status_code == 400
+        assert r.json()["error"] == "Invalid JSON"
+
+    @pytest.mark.parametrize("addr", [35, 36, 37, 57])
+    def test_not_master_is_409_and_nothing_logged(self, addr):
+        r = _put_once("/api/heatpump/raw-write", json={"addr": addr, "value": 0})
+        assert r.status_code == 409, r.text
+        assert "bus master" in r.json()["error"]
+        # Refused before the bus: no raw-write record (param_changed + diag).
+        events = _get("/api/events?limit=5").json()["events"]
+        assert all(e.get("diag") != "register_written" for e in events)
+
 
 class TestHeatpumpMode:
     """PUT /api/heatpump/mode — operating mode control."""
