@@ -180,7 +180,11 @@ inline BodyVerdict body_verdict(size_t got, size_t content_len, int64_t now_us, 
 }
 
 // A request rejected before its body was read (401) closes the session
-// rather than letting the server drain the body without a bound.
-inline bool close_after_reject(size_t content_len) { return content_len > 0; }
+// rather than letting the server drain the body without a bound, unless the
+// handler already consumed a small body within the deadline (then the session
+// stays open so the 401 is not lost to a TCP reset).
+inline bool close_after_reject(size_t content_len, bool drained) {
+    return content_len > 0 && !drained;
+}
 
 }  // namespace raw_write_diag

@@ -5981,6 +5981,33 @@ static void diag_set_rcvtimeo(httpd_req_t* req, int ms)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 }
 
+// Largest rejected body (401/413) still read and discarded before replying.
+static constexpr size_t kDiagDrainMax = 4096;
+
+// Read and discard a request body (at most `max` bytes, same 3 s bound as
+// diag_read_json_body). True when the whole body was consumed: the session
+// can then stay open, so the client reliably gets the reply. Closing with
+// unread bytes makes lwIP send a RST that can destroy the 401/413 in flight.
+static bool diag_drain_body(httpd_req_t* req, size_t max)
+{
+    if (req->content_len == 0) return true;
+    if (req->content_len > max) return false;
+    char buf[128];
+    const int64_t deadline = esp_timer_get_time() + kDiagBodyTotalUs;
+    diag_set_rcvtimeo(req, kDiagBodyRecvMs);
+    size_t got = 0;
+    while (got < req->content_len && esp_timer_get_time() < deadline) {
+        const size_t want = req->content_len - got;
+        const int r = httpd_req_recv(req, buf, want < sizeof(buf) ? want : sizeof(buf));
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    diag_set_rcvtimeo(req, API_RECV_TIMEOUT * 1000);
+    return raw_write_diag::body_verdict(got, req->content_len, esp_timer_get_time(), deadline) ==
+           raw_write_diag::BodyVerdict::Ok;
+}
+
 // Returns ESP_OK with *out set (parsed body, or nullptr after a 400/413 the
 // caller just returns ESP_OK for), or ESP_FAIL after a 408/400 for a body that
 // did not arrive in time (the caller returns ESP_FAIL to close the session).
@@ -5992,8 +6019,11 @@ static esp_err_t diag_read_json_body(httpd_req_t* req, size_t max, cJSON** out)
         return ESP_OK;
     }
     if (req->content_len > max) {
+        // Discard a moderately sized body (bounded) so the 413 is not lost to
+        // a TCP reset; a huge or slow one closes the session unread.
+        const bool drained = diag_drain_body(req, kDiagDrainMax);
         send_json_error(req, "413 Payload Too Large", "Request body too large");
-        return ESP_FAIL;  // unread body: close rather than parse it as a request
+        return drained ? ESP_OK : ESP_FAIL;
     }
     char body[160];
     const int64_t deadline = esp_timer_get_time() + kDiagBodyTotalUs;
@@ -6110,10 +6140,11 @@ static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
         return heatpump_raw_write_finish(req);
     }
     if (!check_api_auth(req)) {
+        // Consume a small body first (bounded), then answer. A large, late or
+        // partial body closes the session instead of an unbounded drain.
+        const bool drained = diag_drain_body(req, kDiagDrainMax);
         send_json_error(req, "401 Unauthorized", "API key required");
-        // An unread body would be drained on the server thread with no bound:
-        // close the session instead.
-        return raw_write_diag::close_after_reject(req->content_len) ? ESP_FAIL : ESP_OK;
+        return raw_write_diag::close_after_reject(req->content_len, drained) ? ESP_FAIL : ESP_OK;
     }
     cJSON* root = nullptr;
     if (diag_read_json_body(req, 128, &root) != ESP_OK) return ESP_FAIL;
@@ -6185,10 +6216,11 @@ static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
 static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
+        // Consume a small body first (bounded), then answer. A large, late or
+        // partial body closes the session instead of an unbounded drain.
+        const bool drained = diag_drain_body(req, kDiagDrainMax);
         send_json_error(req, "401 Unauthorized", "API key required");
-        // An unread body would be drained on the server thread with no bound:
-        // close the session instead.
-        return raw_write_diag::close_after_reject(req->content_len) ? ESP_FAIL : ESP_OK;
+        return raw_write_diag::close_after_reject(req->content_len, drained) ? ESP_FAIL : ESP_OK;
     }
     cJSON* root = nullptr;
     if (diag_read_json_body(req, 64, &root) != ESP_OK) return ESP_FAIL;

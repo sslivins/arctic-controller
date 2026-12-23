@@ -247,8 +247,9 @@ int main()
     CHECK(body_verdict(5, 21, 1000, 3000) == BodyVerdict::Incomplete);      // peer closed
     CHECK(body_verdict(5, 21, 3000, 3000) == BodyVerdict::Timeout);
     CHECK(body_verdict(21, 21, 3001, 3000) == BodyVerdict::Timeout);        // complete but late: refused
-    CHECK(raw_write_diag::close_after_reject(20));                           // 401 with a body: close
-    CHECK(!raw_write_diag::close_after_reject(0));
+    CHECK(raw_write_diag::close_after_reject(20, false));   // 401, body not consumed: close
+    CHECK(!raw_write_diag::close_after_reject(20, true));   // 401, small body drained: keep
+    CHECK(!raw_write_diag::close_after_reject(0, false));
 
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

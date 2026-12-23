@@ -815,6 +815,17 @@ class TestHeatpumpRawWrite:
                       api_key="not-the-key")
         assert r.status_code == 401
 
+    @pytest.mark.parametrize("path", ["/api/heatpump/raw-write",
+                                      "/api/heatpump/diag/pause-polling"])
+    def test_oversized_body_gets_413_not_a_reset(self, path):
+        # The rejected body is drained (bounded) before the reply, so the
+        # client sees the 413 rather than a TCP reset; same for a 401.
+        body = '{"addr": 36, "value": 1, "pad": "' + "x" * 1000 + '"}'
+        r = _put_once(path, data=body)
+        assert r.status_code == 413, r.text
+        r = _put_once(path, data=body, api_key="not-the-key")
+        assert r.status_code == 401, r.text
+
     @pytest.mark.parametrize("addr", [0, 34, 38, 50, 56, 58, 107, 300])
     def test_address_outside_allowlist_is_400(self, addr):
         r = _put_once("/api/heatpump/raw-write", json={"addr": addr, "value": 0})
