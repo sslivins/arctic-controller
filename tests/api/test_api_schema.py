@@ -180,6 +180,25 @@ def _probe_device() -> bool:
 
 _DEVICE_REACHABLE = _probe_device()
 
+
+def _probe_fault_capture() -> bool:
+    """Is fault capture available? On the legacy partition table (and while the
+    OTA commit gate is closed) the download answers a documented 503
+    {"available":false,"reason":...}; that is the designed degraded state, not
+    a server fault, so only then is schemathesis's 5xx check lifted for it."""
+    try:
+        return bool(_auth_session.get(f"{BASE_URL}/api/info", timeout=5)
+                    .json().get("fault_capture", {}).get("available", True))
+    except Exception:
+        return True
+
+
+_FAULT_CAPTURE_AVAILABLE = _probe_fault_capture()
+_CAPTURE_DOWNLOAD = "/api/heatpump/fault-captures/{id}"
+_EXCLUDED_WHEN_CAPTURE_OFF = _EXCLUDED_PROBES + [
+    check for check in CHECKS.get_all() if check.__name__ == "not_a_server_error"
+]
+
 # Number of generated cases actually dispatched to the device. Guarded by
 # test_schema_fuzz_actually_ran below — see that test for why.
 _CASES_EXECUTED = 0
@@ -230,7 +249,9 @@ def test_production_api_schema(case):
         case.call_and_validate(
             base_url=BASE_URL,
             session=_auth_session,
-            excluded_checks=_EXCLUDED_PROBES,
+            excluded_checks=(_EXCLUDED_WHEN_CAPTURE_OFF
+                             if case.path == _CAPTURE_DOWNLOAD and not _FAULT_CAPTURE_AVAILABLE
+                             else _EXCLUDED_PROBES),
             # The device serves a self-signed certificate. Schemathesis issues
             # its requests with the per-request default (verify=True), which
             # overrides _auth_session.verify, so this must be passed explicitly.
