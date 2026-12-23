@@ -676,8 +676,9 @@ def test_esptool_5_is_accepted(out):
     assert um.esptool_version(out)[0] == 5
 
 
-@pytest.mark.parametrize("out", ["esptool.py v4.12.0\n4.12.0\n", "esptool.py v3.3\n"])
-def test_older_esptool_is_refused_with_the_install_line(out):
+@pytest.mark.parametrize("out", ["esptool.py v4.12.0\n4.12.0\n", "esptool.py v3.3\n",
+                                 "esptool v6.0.0\n6.0.0\n"])
+def test_other_esptool_majors_are_refused_with_the_install_line(out):
     with pytest.raises(um.Abort) as exc:
         um.esptool_version(out)
     assert 'pip install "esptool>=5,<6"' in str(exc.value)
@@ -688,45 +689,89 @@ def test_unparseable_esptool_version_is_refused():
         um.esptool_version("command not found\n")
 
 
-def _doc_bash_blocks(section: str) -> list[list[str]]:
-    """Commands of every ```bash block in a docs/usb-migration.md section,
-    with continuation lines joined and `E="..."` expanded."""
+APPENDIX = "## Appendix: raw esptool sequence (recovery reference only, not a field procedure)"
+V4_SPELLINGS = ("esptool.py", "hard_reset", "no_reset", "read_mac", "flash_id", "read_flash",
+                "write_flash", "verify_flash", "erase_region", "--flash_mode")
+
+
+def _doc() -> tuple[str, str]:
+    """docs/usb-migration.md split into (field procedure, appendix)."""
     text = (ROOT / "docs" / "usb-migration.md").read_text(encoding="utf-8").replace("\r\n", "\n")
-    body = text.split(f"\n## {section}\n", 1)[1].split("\n## ", 1)[0]
+    assert f"\n{APPENDIX}\n" in text
+    main, appendix = text.split(f"\n{APPENDIX}\n", 1)
+    return main, appendix
+
+
+def _bash_blocks(text: str) -> list[list[str]]:
+    """Lines of every ```bash block: continuations joined, comments and blank
+    lines dropped, whitespace normalised."""
     blocks = []
-    for raw in body.split("```bash\n")[1:]:
+    for raw in text.split("```bash\n")[1:]:
         code = raw.split("```", 1)[0].replace("\\\n", " ")
-        env, cmds = {}, []
+        lines = []
         for line in code.splitlines():
-            line = line.split("#", 1)[0].strip()
-            if not line:
+            line = line.strip()
+            if not line or line.startswith("#"):
                 continue
-            if line.startswith("E="):
-                env["$E"] = line[2:].strip('"')
-                continue
-            for k, v in env.items():
-                if line.startswith(k + " "):
-                    line = v + line[len(k):]
-            cmds.append(" ".join(line.split()))
-        blocks.append(cmds)
+            lines.append(" ".join(line.split()))
+        blocks.append(lines)
     return blocks
 
 
-@pytest.mark.parametrize("section,index", [("Manual commands", 0), ("Recovery", 1)])
-def test_documented_sequence_resets_only_at_the_end(section, index):
-    """Every esptool step but the last keeps the P4 in download mode, so the
-    new firmware cannot boot and touch otadata before the readback."""
-    cmds = [c for c in _doc_bash_blocks(section)[index] if c.startswith("esptool ")]
-    assert len(cmds) >= 3
-    for c in cmds[:-1]:
-        assert "--after no-reset" in c, c
-    assert "--after hard-reset" in cmds[-1]
-    joined = "\n".join(cmds)
-    for v4 in ("esptool.py", "hard_reset", "no_reset", "read_mac", "flash_id", "read_flash",
-               "write_flash", "verify_flash", "erase_region", "--flash_mode"):
-        assert v4 not in joined, v4
-    if section == "Manual commands":
-        order = [next(i for i, c in enumerate(cmds) if f" {op} " in c + " ")
-                 for op in ("erase-region", "write-flash", "verify-flash 0x8000")]
-        assert order == sorted(order)
-        assert "0x2000 boot.bin" in joined and " 0x0 bootloader" not in joined
+def test_field_procedure_is_the_script_only():
+    """The field procedure never pastes raw esptool flash mutations; those
+    live only in the recovery appendix."""
+    main, _ = _doc()
+    joined = "\n".join(line for block in _bash_blocks(main) for line in block)
+    for op in ("erase-region", "write-flash", "erase-flash", "erase_region", "write_flash", "erase_flash"):
+        assert op not in joined, op
+    assert "usb_migrate.py migrate" in joined and "usb_migrate.py restore" in joined
+    assert "Recovery reference only, not a field procedure" in _doc()[1]
+
+
+def test_appendix_blocks_fail_closed():
+    """Each appendix block is one fail-fast script: set -euo pipefail first,
+    every esptool step in download mode, only the last command resets."""
+    _, appendix = _doc()
+    blocks = _bash_blocks(appendix)
+    assert len(blocks) == 2                               # migrate, restore
+    for lines in blocks:
+        assert lines[0] == "set -euo pipefail"
+        e_def = next(l for l in lines if l.startswith("E=("))
+        assert "--after no-reset" in e_def
+        direct = [l for l in lines if l.startswith("esptool ")]
+        assert direct and direct[-1].startswith("esptool --chip esp32p4 -p \"$P\" --after hard-reset")
+        assert lines.index(direct[-1]) >= len(lines) - 2   # the reset is the last step
+        for l in lines:
+            if l.startswith('"${E[@]}"') or l.startswith("esptool ") or l.startswith("espefuse "):
+                assert not any(v in l for v in V4_SPELLINGS), l
+        flash_ops = [i for i, l in enumerate(lines) if l.startswith('"${E[@]}" erase-region')
+                     or l.startswith('"${E[@]}" write-flash')]
+        assert flash_ops
+        # identity is checked before anything is written
+        mac = next(i for i, l in enumerate(lines) if "read-mac" in l and "MAC" in l)
+        assert mac < flash_ops[0]
+
+
+def test_appendix_migration_stops_before_the_erase():
+    lines = _bash_blocks(_doc()[1])[0]
+    idx = {k: next(i for i, l in enumerate(lines) if l.startswith(f'"${{E[@]}}" {k}'))
+           for k in ("read-flash 0 0x1000000", "verify-flash 0x0", "erase-region", "write-flash",
+                     "verify-flash 0x8000", "verify-flash 0x9000")}
+    assert (idx["read-flash 0 0x1000000"] < idx["verify-flash 0x0"] < idx["erase-region"]
+            < idx["write-flash"] < idx["verify-flash 0x8000"] < idx["verify-flash 0x9000"])
+    # the backup verify has an explicit stop, and the pre-write reset trap is
+    # dropped only after it, so a failed backup never reaches the erase
+    assert "|| die" in lines[idx["verify-flash 0x0"]]
+    trap_off = lines.index("trap - EXIT")
+    assert idx["verify-flash 0x0"] < trap_off < idx["erase-region"]
+    assert any(l.startswith("mkdir -m 700") and "|| die" in l for l in lines[:idx["read-flash 0 0x1000000"]])
+    assert '"$BK/boot.bin"' in lines[idx["verify-flash 0x9000"]]
+    assert not any("bootloader.bin" in l for l in lines)
+
+
+def test_appendix_restore_checks_before_writing():
+    lines = _bash_blocks(_doc()[1])[1]
+    write = next(i for i, l in enumerate(lines) if l.startswith('"${E[@]}" write-flash'))
+    assert any("sha256sum -c" in l and "|| die" in l for l in lines[:write])
+    assert "|| die" in lines[write + 1] and lines[write + 1].startswith('"${E[@]}" verify-flash 0x0')

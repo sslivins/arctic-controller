@@ -27,7 +27,7 @@ Run restore from the recorded backup first; a verified restore or a
 verified migration removes the lock.
 
 Needs esptool 5.x (the version bundled with ESP-IDF v6.1, and the only one
-tested on hardware): `pip install "esptool>=5,<6"`. Older esptool is refused.
+tested on hardware): `pip install "esptool>=5,<6"`. Any other major is refused.
 """
 
 from __future__ import annotations
@@ -88,14 +88,14 @@ ESPTOOL_INSTALL = 'pip install "esptool>=5,<6"'
 
 
 def esptool_version(out: str) -> tuple[int, int]:
-    """Parse `esptool version` output; refuse anything older than 5.x."""
+    """Parse `esptool version` output; accept only 5.x (the tested contract)."""
     m = re.search(r"(?:esptool(?:\.py)?\s+v?|^)(\d+)\.(\d+)", out, re.M)
     if not m:
         raise Abort(f"cannot tell the esptool version from: {out.strip()[:200]}\n"
                     f"Install esptool 5.x: {ESPTOOL_INSTALL}")
     major, minor = int(m.group(1)), int(m.group(2))
-    if major < 5:
-        raise Abort(f"esptool {major}.{minor} is too old: this tool needs esptool 5.x "
+    if major != 5:
+        raise Abort(f"esptool {major}.{minor} is not supported: this tool needs esptool 5.x "
                     f"(the version bundled with ESP-IDF v6.1). Install it with: {ESPTOOL_INSTALL}")
     return major, minor
 

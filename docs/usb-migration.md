@@ -122,40 +122,6 @@ backup whose directory entries were lost). If any of those syncs fails, nothing
 is written, the unit is reset untouched and the backup is kept. `restore`
 refuses a backup that the lock does not name.
 
-## Manual commands
-
-Only if the script cannot be used. Same order, same checks. `$P` is the port.
-If you stop before the erase, run the last line (`--after hard-reset read-mac`)
-anyway: `espefuse` leaves the P4 in download mode, and the controller stays
-offline until it is reset or power-cycled.
-
-esptool 5.x. Every step but the last uses `--after no-reset`, so the P4 stays
-in download mode until the readback has finished; only the last line resets it
-into the new firmware (otherwise the firmware could boot and write otadata
-before the verify):
-
-```bash
-E="esptool --chip esp32p4 -p $P -b 460800 --after no-reset"
-$E read-mac
-$E flash-id                                               # 16MB
-espefuse --chip esp32p4 -p $P summary --format json       # SPI_BOOT_CRYPT_CNT 0, SECURE_BOOT_EN false
-$E read-flash 0x8000 0xC00 cur_table.bin                  # sha256 = transition "from"
-$E read-flash 0 0x1000000 full.bin
-$E verify-flash 0x0 full.bin
-$E erase-region 0x910000 0x6F0000
-$E write-flash --flash-mode keep --flash-freq keep --flash-size keep \
-  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
-$E verify-flash \
-  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
-dd if=full.bin of=nvs.bin bs=4096 skip=9 count=64
-dd if=full.bin of=boot.bin bs=4096 skip=2 count=6
-$E verify-flash 0x9000 nvs.bin 0x2000 boot.bin
-esptool --chip esp32p4 -p $P --after hard-reset read-mac
-```
-
-No bootloader is written. These are esptool 5.x spellings (hyphens); older
-esptool is not supported.
-
 ## Recovery
 
 Any failure after the first write leaves the unit in download mode; the
@@ -167,18 +133,14 @@ python tools/usb_migrate.py restore --port /dev/ttyACM0 --backup-dir ~/arctic-ba
 
 This works after any interruption too, including one that killed the script
 itself. It checks the backup against `backup.json`, the MAC and flash ID, writes the
-whole image back with `keep` header flags, verifies it and resets. Manually:
-
-```bash
-E="esptool --chip esp32p4 -p $P -b 460800 --after no-reset"
-$E write-flash --flash-mode keep --flash-freq keep --flash-size keep 0x0 full.bin
-$E verify-flash 0x0 full.bin
-esptool --chip esp32p4 -p $P --after hard-reset read-mac
-```
+whole image back with `keep` header flags, verifies it and resets.
 
 To go back to 3.16 after a successful migration, restore the backup (that
 brings back the old table, otadata and both app slots exactly). Writing a
 3.16 app onto the new table is not supported.
+
+`usb_migrate.py` is the only field procedure. The raw esptool commands are in
+the appendix for recovery reference only.
 
 ## CI
 
@@ -199,3 +161,95 @@ brings back the old table, otadata and both app slots exactly). Writing a
   with `usb_migrate.py restore --backup-dir <dir>/backup` and deletes the
   directory. The bench lease is a flock on ghr-mi only; it does not lock across
   hosts.
+
+## Appendix: raw esptool sequence (recovery reference only, not a field procedure)
+
+**Recovery reference only, not a field procedure.** Use `usb_migrate.py`
+(above) on a real unit. These blocks document what the script does, for
+recovering a unit when the script itself cannot run. Each block is one script:
+save it to a file and run it with `bash`, never line by line. It stops at the
+first failure (`set -euo pipefail`). Before the erase, a failure resets the
+unit back into its unchanged firmware. After the erase, a failure leaves the
+unit in download mode; run the restore block. esptool 5.x only. Every esptool
+step uses `--after no-reset`, so the P4 stays in download mode until all
+readback has finished. Only the final step resets it.
+
+Migration (fill in the five variables; the two table digests come from
+`tests/partition_table/manifest.json`, the app digest from the release's
+`arctic_controller.bin.sha256`; run it in the directory holding the three
+release files):
+
+```bash
+set -euo pipefail
+P=/dev/ttyACM0                 # port
+MAC=aa:bb:cc:dd:ee:ff          # from the unit's label or /api/info
+BK="$HOME/arctic-backup-HP2"   # must not exist yet
+FROM_TABLE=...                 # manifest transitions[].from
+EXPECTED_TABLE=...             # manifest expected
+APP_SHA=...                    # release arctic_controller.bin.sha256
+E=(esptool --chip esp32p4 -p "$P" -b 460800 --after no-reset)
+die() { echo "STOP: $*" >&2; exit 1; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+# Phase 1: checks and backup. Nothing is written to the unit; any failure
+# resets it back into its own firmware.
+trap 'esptool --chip esp32p4 -p "$P" --after hard-reset read-mac >/dev/null 2>&1 || true' EXIT
+[ "$(sha partition-table.bin)" = "$EXPECTED_TABLE" ] || die "partition-table.bin is not the approved table"
+[ "$(sha arctic_controller.bin)" = "$APP_SHA" ] || die "arctic_controller.bin digest mismatch"
+[ "$(sha ota_data_initial.bin)" = "$(head -c 8192 /dev/zero | tr '\0' '\377' | sha256sum | cut -d' ' -f1)" ] \
+  || die "ota_data_initial.bin is not 8192 bytes of 0xFF"
+out=$("${E[@]}" read-mac); grep -qi "MAC: *$MAC" <<<"$out" || die "wrong unit (expected $MAC)"
+out=$("${E[@]}" flash-id); grep -q "16MB" <<<"$out" || die "flash is not 16MB"
+out=$(espefuse --chip esp32p4 -p "$P" summary --format json)
+python3 -c 'import json,sys; t=sys.stdin.read(); d=json.loads(t[t.find("{"):t.rfind("}")+1]);
+c=d["SPI_BOOT_CRYPT_CNT"]["value"]; s=d["SECURE_BOOT_EN"]["value"];
+sys.exit(0 if c in ("Disable",0,"0") and s in (False,0,"False") else 1)' <<<"$out" \
+  || die "flash encryption or secure boot is enabled"
+mkdir -m 700 "$BK" || die "$BK exists; a backup is never overwritten"
+"${E[@]}" read-flash 0x8000 0xC00 "$BK/cur_table.bin"
+[ "$(sha "$BK/cur_table.bin")" = "$FROM_TABLE" ] || die "the unit is not on the approved 'from' table"
+"${E[@]}" read-flash 0 0x1000000 "$BK/full.bin"
+"${E[@]}" verify-flash 0x0 "$BK/full.bin" || die "the backup does not verify; nothing was written"
+(cd "$BK" && sha256sum full.bin > full.bin.sha256 && chmod 400 full.bin full.bin.sha256 && sync)
+
+# Phase 2: write. From here a failure leaves the unit in download mode:
+# run the restore block below with the same P, MAC and BK.
+trap - EXIT
+trap 'echo "FAILED after the first write: run the restore block with BK=$BK" >&2' ERR
+"${E[@]}" erase-region 0x910000 0x6F0000
+"${E[@]}" write-flash --flash-mode keep --flash-freq keep --flash-size keep \
+  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
+"${E[@]}" verify-flash \
+  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
+dd if="$BK/full.bin" of="$BK/nvs.bin" bs=4096 skip=9 count=64 status=none
+dd if="$BK/full.bin" of="$BK/boot.bin" bs=4096 skip=2 count=6 status=none
+"${E[@]}" verify-flash 0x9000 "$BK/nvs.bin" 0x2000 "$BK/boot.bin"
+trap - ERR
+esptool --chip esp32p4 -p "$P" --after hard-reset read-mac
+echo "migrated; check /api/info (history.geometry current, fault_capture.gate valid)"
+```
+
+No bootloader is written. The NVS and bootloader slices are verified
+unchanged against the backup before the unit is reset.
+
+Restore from the backup made by the block above (for a backup made by
+`usb_migrate.py`, use `usb_migrate.py restore`):
+
+```bash
+set -euo pipefail
+P=/dev/ttyACM0
+MAC=aa:bb:cc:dd:ee:ff
+BK="$HOME/arctic-backup-HP2"
+E=(esptool --chip esp32p4 -p "$P" -b 460800 --after no-reset)
+die() { echo "STOP: $*" >&2; exit 1; }
+
+(cd "$BK" && sha256sum -c --quiet full.bin.sha256) || die "the backup does not match its digest"
+[ "$(stat -c %s "$BK/full.bin")" = 16777216 ] || die "the backup is not a 16 MiB image"
+out=$("${E[@]}" read-mac); grep -qi "MAC: *$MAC" <<<"$out" || die "wrong unit (expected $MAC)"
+out=$("${E[@]}" flash-id); grep -q "16MB" <<<"$out" || die "flash is not 16MB"
+"${E[@]}" write-flash --flash-mode keep --flash-freq keep --flash-size keep 0x0 "$BK/full.bin"
+"${E[@]}" verify-flash 0x0 "$BK/full.bin" \
+  || die "the restore does not verify; the unit stays in download mode, run this block again"
+esptool --chip esp32p4 -p "$P" --after hard-reset read-mac
+echo "restored"
+```

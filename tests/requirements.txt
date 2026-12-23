@@ -26,7 +26,7 @@ pyyaml>=6.0
 # Also imported directly: the fault-capture OpenAPI contract test
 # (tests/tools/test_fault_capture_openapi.py).
 jsonschema>=4.0
-esptool>=4.0
+esptool>=5,<6
 pyserial>=3.5
 esp-idf-nvs-partition-gen>=0.1
 python-dotenv>=1.0
