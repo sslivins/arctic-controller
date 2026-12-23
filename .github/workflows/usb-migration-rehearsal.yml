@@ -82,8 +82,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Take the bench lease
+        id: lease
         run: bash .github/scripts/bench_lease.sh take 3600
       - name: No unrecovered USB migration on the bench
+        id: bench_ok
         run: python3 .github/scripts/migration_backup.py preflight
       - uses: actions/download-artifact@v8
         with:
@@ -203,7 +205,7 @@ jobs:
       - name: Restore (reverse)
         # Also after a failed forward step, once a backup exists: the
         # rehearsal always ends on the verified pre-USB state when it can.
-        if: always() && steps.forward.outcome != 'skipped' && env.MIG != ''
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.forward.outcome != 'skipped' && env.MIG != ''
         run: |
           set -euo pipefail
           [ -f "$MIG/backup/backup.json" ] || { echo "no backup was taken; nothing to restore"; exit 0; }
@@ -235,12 +237,12 @@ jobs:
         # interrupted migration or restore is restored and verified first;
         # otherwise kept on the runner, failing this step and blocking the
         # next destructive bench run until someone recovers the bench.
-        if: always() && env.MIG != ''
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && env.MIG != ''
         run: python3 .github/scripts/migration_backup.py finish --dir "$MIG" --port "$CONTROLLER_PORT"
 
       - name: Release the bench lease
-        if: always()
-        run: bash .github/scripts/bench_lease.sh release
+        if: always() && steps.lease.outputs.token != ''
+        run: bash .github/scripts/bench_lease.sh release "${{ steps.lease.outputs.token }}"
 
       - uses: actions/upload-artifact@v7
         if: always()

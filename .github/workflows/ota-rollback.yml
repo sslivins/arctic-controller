@@ -210,6 +210,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Take the bench lease
+        id: lease
         # Same host lease and recovery preflight as device-tests and the USB
         # migration rehearsal (#429): this job reflashes the bench, so it
         # must not start while other bench work or hand work holds it, or
@@ -217,6 +218,7 @@ jobs:
         run: bash .github/scripts/bench_lease.sh take 3600
 
       - name: No unrecovered USB migration on the bench
+        id: bench_ok
         run: python3 .github/scripts/migration_backup.py preflight
 
       - name: Download poison firmware
@@ -411,7 +413,7 @@ jobs:
       - name: Stop serial capture
         # Must happen before esptool: the controller port has a single owner and
         # a live capture would make any recovery flash fail.
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           if [ -n "${SERIAL_CAPTURE_PID:-}" ]; then
             kill "$SERIAL_CAPTURE_PID" 2>/dev/null || true
@@ -429,7 +431,7 @@ jobs:
         # baseline SHA is what answers at the end. The serial log is the only
         # place the poison image's own execution is visible, because it dies
         # long before the network comes up.
-        if: always() && steps.rollback.outcome != 'skipped'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.rollback.outcome != 'skipped'
         run: |
           set -euo pipefail
           if [ ! -f rollback-serial.log ]; then
@@ -469,7 +471,7 @@ jobs:
         # Last line of defence. `if: always()` cannot cover runner death, job
         # cancellation or a USB drop, so the preflight above also refuses to
         # start when it finds a device left on a poison image.
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           set -uo pipefail
           # /api/ota/status is auth-gated. Probing it without a key returns
@@ -560,5 +562,5 @@ jobs:
           RECOVERY_API_KEY: ${{ secrets.ARCTIC_API_KEY }}
 
       - name: Release the bench lease
-        if: always()
-        run: bash .github/scripts/bench_lease.sh release
+        if: always() && steps.lease.outputs.token != ''
+        run: bash .github/scripts/bench_lease.sh release "${{ steps.lease.outputs.token }}"

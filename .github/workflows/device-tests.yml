@@ -327,6 +327,7 @@ jobs:
           submodules: 'recursive'
 
       - name: Take the bench lease
+        id: lease
         # One job on the bench at a time, across workflows (device-tests,
         # usb-migration-rehearsal) and hand work on the runner host. See
         # .github/scripts/bench_lease.sh for why this is not a shared
@@ -334,6 +335,7 @@ jobs:
         run: bash .github/scripts/bench_lease.sh take 3600
 
       - name: No unrecovered USB migration on the bench
+        id: bench_ok
         # A failed or cancelled migration keeps its backup on the runner
         # (.github/scripts/migration_backup.py); nothing destructive runs
         # until someone has recovered the bench and removed it.
@@ -779,7 +781,7 @@ jobs:
       - name: Stop OTA-window serial capture
         # Must run even when the OTA failed — that is precisely when the log is
         # worth having — and must complete before anything touches the USB port.
-        if: always() && steps.ota_serial.outcome == 'success'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.ota_serial.outcome == 'success'
         run: |
           if [ -n "${OTA_SERIAL_PID:-}" ]; then
             kill "$OTA_SERIAL_PID" 2>/dev/null || true
@@ -1315,7 +1317,7 @@ jobs:
         # written; an interrupted migration is restored and verified first;
         # otherwise the backup stays on the runner and this step fails, so
         # the next run's preflight blocks until the bench is recovered.
-        if: always() && env.MIG_DIR != ''
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && env.MIG_DIR != ''
         run: python3 .github/scripts/migration_backup.py finish --dir "$MIG_DIR" --port "$CONTROLLER_PORT"
 
       - name: Upload migration hashes
@@ -1474,7 +1476,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
 
       - name: Restore RS-485 bench baseline
-        if: always() && steps.rs485_tests.outcome != 'skipped'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.rs485_tests.outcome != 'skipped'
         # Safety net if the suite died before its own teardown: simulator idle
         # with no faults and no lease, controller back in demo mode.
         run: |
@@ -1507,7 +1509,7 @@ jobs:
 
       - name: Run Wi-Fi recovery tests (UniFi kick / block)
         id: wifi_tests
-        if: always() && steps.ui_tests.outcome != 'skipped'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.ui_tests.outcome != 'skipped'
         # Runs after every other suite: it knocks the bench controller off
         # Wi-Fi through the UniFi controller (one kick, one 75 s block) and
         # checks it reconnects on its own, counts the drops and logs
@@ -1529,11 +1531,11 @@ jobs:
         # if the controller is not in HTTPS mode by then (test_https.py puts
         # the certificate back after its own round trip).
         id: tls_revert
-        if: always() && steps.tls_transition.outcome == 'success'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.tls_transition.outcome == 'success'
         run: python .github/scripts/tls_mode.py to-http
 
       - name: Reset device to baseline TLS/auth state
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           # Safety net for finding F-12 (shared TLS/auth state across suites):
           # regardless of how the steps above exited, force the device back to
@@ -1588,7 +1590,7 @@ jobs:
         # dump before the reboot. The coredump-decode job turns it into a
         # backtrace for every task.
         id: coredump_after
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           set +e -uo pipefail
           mkdir -p coredump
@@ -1607,7 +1609,7 @@ jobs:
           retention-days: 14
 
       - name: Stop controller serial capture
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           if [ -n "${SERIAL_CAPTURE_PID:-}" ] && kill -0 "$SERIAL_CAPTURE_PID" 2>/dev/null; then
             kill "$SERIAL_CAPTURE_PID"
@@ -1626,7 +1628,7 @@ jobs:
           retention-days: 14
 
       - name: Assert serial capture produced usable output
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         env:
           PT_MIGRATION_OUTCOME: ${{ steps.pt_migration.outcome }}
         run: |
@@ -1684,7 +1686,7 @@ jobs:
           fi
 
       - name: Assert no httpd handler-registration failures
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           # Catch httpd URI-handler table overflow early. When the handler
           # table fills up, httpd_register_uri_handler silently drops the tail
@@ -1706,7 +1708,7 @@ jobs:
           echo "OK: no httpd URI-handler registration failures in serial log."
 
       - name: Check internal heap headroom
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         # Internal (non-PSRAM) RAM is the controller's scarcest resource:
         # steady-state free internal heap is ~30-40 KB, while PSRAM sits at
         # ~23 MB. That asymmetry is what makes this failure mode deceptive -- a
@@ -1744,7 +1746,7 @@ jobs:
           bash .github/scripts/scan_heap_floor.sh controller-serial.log "$HEAP_FLOOR_BYTES"
 
       - name: Report web server stalls
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         # main/httpd_watch.cpp logs "Web server thread stuck" with a task
         # snapshot when the active web server stops answering for 3 s or more
         # (outside OTA uploads). Not a failure on its own -- the tests decide
@@ -1760,7 +1762,7 @@ jobs:
           fi
 
       - name: Report UI thread stalls
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         # main/ui_watch.cpp logs "UI thread stuck" when the LVGL thread stops
         # for 2 s or more, with a task snapshot, the holders of the shared
         # locks and the UI thread's code addresses (decode them with
@@ -1776,7 +1778,7 @@ jobs:
           fi
 
       - name: Detect firmware crashes on device
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         # Distinguish a *crash* reboot from an *intentional* reboot (OTA /
         # cert-swap / settings tests call esp_restart(), recorded by the
         # bootloader as a clean SW_CPU_RESET). The ONLY trustworthy crash
@@ -2223,8 +2225,8 @@ jobs:
           echo "All test suites passed"
 
       - name: Release the bench lease
-        if: always()
-        run: bash .github/scripts/bench_lease.sh release
+        if: always() && steps.lease.outputs.token != ''
+        run: bash .github/scripts/bench_lease.sh release "${{ steps.lease.outputs.token }}"
 
   # On a dedup hit (push to main whose tree an earlier same-repo run already
   # validated) re-emit that validation attestation under the new commit SHA, so

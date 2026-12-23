@@ -243,13 +243,23 @@ checks, and `--expect restored` (the pre-USB events are back).
 **Bench lease.** Every job that drives the bench (device-tests, the rehearsal,
 the OTA rollback and resilience workflows) first takes a host-side lease,
 `.github/scripts/bench_lease.sh take`, then runs the "No unrecovered USB
-migration" preflight before any flash, OTA or test step, and releases the
-lease in an `if: always()` step at the end (`tests/test_ci_policy.py` checks
-this order for every job on the bench runner). The lease is a `flock` on
-`/var/tmp/arctic-bench.lock` held by a background process (the owner is in
-`arctic-bench.lock.owner`); the runner
-kills a job's leftover processes, which also frees it. People working on the
-bench by hand from ghr-mi take the same lease. It is not a shared
+migration" preflight (step ids `lease` and `bench_ok`) before any flash, OTA
+or test step. Every `always()` step that can touch the bench after that
+(TLS/auth reset, core dump collection, recovery reflash, migration restore)
+also requires `steps.lease.outcome == 'success' && steps.bench_ok.outcome ==
+'success'`, so a job that never got the lease, or found an unrecovered
+migration, leaves the bench alone; after any later failure the cleanup still
+runs. `take` prints a token (step output `token`) and the last step,
+`if: always() && steps.lease.outputs.token != ''`, runs `release TOKEN`,
+which frees the lock only if that token is the current owner's; otherwise it
+just stops this job's own waiting process. `tests/test_ci_policy.py` checks the
+order, the gates (for failed, skipped and cancelled lease/preflight outcomes)
+and the token release for every job on the bench runner. The lease is a
+`flock` on `/var/tmp/arctic-bench.lock` held by a background process (the
+owner is in `arctic-bench.lock.owner`); the runner kills a job's leftover
+processes, which also frees it. People working on the bench by hand from
+ghr-mi take the same lease (`bench_lease.sh take`, then `bench_lease.sh
+release <token it printed>`). It is not a shared
 `concurrency` group because GitHub keeps one pending run per group and
 cancels the older pending one, which would drop queued merge-queue and push
 runs.

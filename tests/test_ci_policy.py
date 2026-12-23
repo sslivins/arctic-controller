@@ -448,4 +448,118 @@ def test_every_bench_job_takes_the_lease_and_checks_recovery_first():
         assert take < pre, (wf, job_id)
         assert not device or pre < min(device), (wf, job_id)
         rel = [s for s in job["steps"] if "bench_lease.sh release" in str(s.get("run", ""))]
-        assert rel and rel[-1].get("if") == "always()", (wf, job_id)
+        assert len(rel) == 1, (wf, job_id)
+        # Released whatever happens, but only the acquisition this job made.
+        assert rel[0].get("if") == "always() && steps.lease.outputs.token != ''", (wf, job_id)
+        assert 'release "${{ steps.lease.outputs.token }}"' in rel[0]["run"], (wf, job_id)
+
+
+# Steps that run after a failed lease or recovery preflight must not touch the
+# bench. Only these host-only reporting steps may run on always() ungated; the
+# test also checks they do not reach the device.
+_HOST_ONLY_ALWAYS = {
+    "Enforce executed-test floor",
+    "Extract test results for badges",
+    "Update all test badges",
+    "Fail job if any tests failed",
+}
+_DEVICE_WORDS = ("curl", "esptool", "usb_migrate", "migration_backup", "serial",
+                 "CONTROLLER_PORT", "ARCTIC_URL", "DEVICE_IP", "192.168.", "ota/",
+                 "python -m pytest", "python3 -m pytest", "ssh ", "idf.py")
+_BENCH_GATE = "always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'"
+
+
+def _if_runs(cond: str, outcomes: dict[str, str]) -> bool:
+    """Evaluate the leading `always() && a == 'x' && b == 'y'` conjunction of
+    a step condition for the given lease/preflight outcomes. Anything after
+    the gate only narrows it further, so a False here means never runs."""
+    terms = [t.strip() for t in cond.split("&&")]
+    if terms[0] != "always()":
+        # No always(): GitHub's implicit success() skips it after any failure.
+        return all(v == "success" for v in outcomes.values())
+    for t in terms[1:]:
+        for step, outcome in outcomes.items():
+            if t == f"steps.{step}.outcome == 'success'" and outcome != "success":
+                return False
+    return True
+
+
+@pytest.mark.parametrize("lease,preflight", [
+    ("failure", "skipped"), ("cancelled", "skipped"),
+    ("success", "failure"), ("success", "skipped"), ("success", "cancelled"),
+])
+def test_bench_cleanup_needs_the_lease_and_a_passed_preflight(lease, preflight):
+    """#429 diff review item 4: an always() cleanup (TLS/auth reset, core dump
+    collection, recovery reflash, migration restore) must not reach the bench
+    when this job never got the lease or the recovery preflight failed, while
+    still running after later failures (gate on those two steps only)."""
+    outcomes = {"lease": lease, "bench_ok": preflight}
+    for wf, job_id, job in _bench_jobs():
+        steps = job["steps"]
+        ids = [s.get("id") for s in steps]
+        assert "lease" in ids and "bench_ok" in ids, (wf, job_id)
+        assert "bench_lease.sh take" in steps[ids.index("lease")]["run"], (wf, job_id)
+        assert "migration_backup.py preflight" in steps[ids.index("bench_ok")]["run"], (wf, job_id)
+        for s in steps[ids.index("bench_ok") + 1:]:
+            run = str(s.get("run", ""))
+            if not run or "bench_lease.sh release" in run:
+                continue
+            cond = str(s.get("if", ""))
+            name = s.get("name", "")
+            if name in _HOST_ONLY_ALWAYS:
+                assert not any(w in run for w in _DEVICE_WORDS), (wf, job_id, name)
+                continue
+            assert not _if_runs(cond, outcomes), (wf, job_id, name, cond)
+            if cond.startswith("always()"):
+                assert cond.startswith(_BENCH_GATE), (wf, job_id, name, cond)
+
+
+def test_bench_cleanup_still_runs_after_a_later_failure():
+    """The gate must not swallow cleanup after a failure past the preflight."""
+    for wf, job_id, job in _bench_jobs():
+        gated = [s for s in job["steps"] if str(s.get("if", "")).startswith(_BENCH_GATE)]
+        assert gated, (wf, job_id)
+        for s in gated:
+            assert _if_runs(s["if"], {"lease": "success", "bench_ok": "success"}), (wf, job_id, s.get("name"))
+
+
+_LEASE = Path(__file__).parents[1] / ".github" / "scripts" / "bench_lease.sh"
+
+
+@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("flock")),
+                    reason="needs bash and flock (Linux runner/builder)")
+def test_bench_lease_release_only_frees_its_own_acquisition(tmp_path):
+    """A release with another acquisition's token (or none) leaves the lock
+    held; the owner's token frees it."""
+    env = dict(os.environ, ARCTIC_BENCH_LOCK=str(tmp_path / "lock"),
+               RUNNER_TEMP=str(tmp_path), GITHUB_OUTPUT=str(tmp_path / "out"))
+
+    def lease(*args, timeout=30):
+        return subprocess.run(["bash", str(_LEASE), *args], env=env, capture_output=True,
+                              text=True, timeout=timeout)
+
+    def held() -> bool:
+        r = subprocess.run(["flock", "-n", str(tmp_path / "lock"), "true"], timeout=10)
+        return r.returncode != 0
+
+    a = lease("take", "5")
+    assert a.returncode == 0, a.stdout + a.stderr
+    tok_a = a.stdout.split("token=")[1].split()[0]
+    assert (tmp_path / "out").read_text().strip() == f"token={tok_a}"
+    try:
+        b = lease("take", "1")                      # times out: A holds it
+        assert b.returncode == 1, b.stdout + b.stderr
+        tok_b = b.stdout.split("token=")[1].split()[0]
+        assert lease("release", tok_b).returncode == 0
+        assert held(), "a failed take's release freed someone else's lease"
+        assert lease("release").returncode == 0     # no token: no-op
+        assert held()
+        assert lease("release", "123-456").returncode == 0
+        assert held()
+        r = lease("release", tok_a)
+        assert r.returncode == 0 and "Bench lease released" in r.stdout, r.stdout
+        # The killed holder's fd closes asynchronously: take it to prove it is free.
+        assert subprocess.run(["flock", "-w", "5", str(tmp_path / "lock"), "true"],
+                              timeout=10).returncode == 0
+    finally:
+        lease("release", tok_a)
