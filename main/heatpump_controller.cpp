@@ -24,6 +24,7 @@
 #include "time_manager.h"
 #include "task_report.h"
 #include "fault_capture.h"
+#include "telemetry_feed.h"
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -79,14 +80,11 @@ static uint64_t s_migrate_ws = 0;
 static SemaphoreHandle_t s_persist_mutex = nullptr;
 static energy::Day s_ledger_day = {};
 static constexpr uint32_t TELEMETRY_FRESHNESS_MS = 90000;
-// 30 s averages. A reading counts only until the snapshot would call the
-// unit disconnected (TELEMETRY_FRESHNESS_MS after the window that carried it),
-// so a dead feed stops contributing at the same moment it goes invalid.
-static energy::PowerAverager s_power_avg(TELEMETRY_FRESHNESS_MS);
-static energy::PerfAverager s_perf_avg(TELEMETRY_FRESHNESS_MS);
-// Telemetry v3 averages (#429): compressor Hz x10 and AC current x10.
-static energy::PowerAverager s_hz_avg(TELEMETRY_FRESHNESS_MS);
-static energy::PowerAverager s_amps_avg(TELEMETRY_FRESHNESS_MS);
+static_assert(TELEMETRY_FRESHNESS_MS == TelemetryFeed::kFreshnessMs,
+              "snapshot and per-field freshness must agree");
+// Per-field freshness (each reading ages on the window that carried it) and
+// the 30 s averages, under s_state_mutex.
+static TelemetryFeed s_telemetry_feed;
 // 30 s sample cuts, under s_state_mutex. The queue is PSRAM; the recorder
 // drains it within one interval, so 4 entries only cover a stalled recorder.
 static constexpr uint32_t kTelemetryCutMs = HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC * 1000;
@@ -712,10 +710,13 @@ static void cutIfDueLocked(uint32_t now) {
             const uint32_t late_s = (now - b) / 1000;
             if (t > (time_t)late_s) c.unix_s = (uint32_t)t - late_s;
         }
-        c.power_valid = s_power_avg.take(b, &c.power_w) && c.snap.connected;
-        c.perf_valid = s_perf_avg.take(b, &c.heat_w, &c.cop_x100) && c.snap.connected;
-        c.hz_valid = s_hz_avg.take(b, &c.compressor_deci_hz) && c.snap.connected;
-        c.amps_valid = s_amps_avg.take(b, &c.ac_deci_a) && c.snap.connected;
+        // Power, heat and COP keep their pre-v3 contract: valid only while the
+        // unit is connected at the deadline. Hz and current are v3 fields: they
+        // average whatever valid time the interval had (each reading expires
+        // TELEMETRY_FRESHNESS_MS after its own window), so a feed that drops
+        // mid-interval still reports the part it covered, and only an interval
+        // with no valid time at all is null.
+        s_telemetry_feed.take(b, &c);
         if (s_cut_count == kCutQueue) {
             s_cut_head = (uint8_t)((s_cut_head + 1) % kCutQueue);
             s_cut_count--;
@@ -758,9 +759,9 @@ uint32_t telemetryCutsDropped() { return s_cuts_dropped; }
 
 static void applyMaconMapping(const MaconCoverage* cov, uint32_t now) {
     if (now == 0) now = getTimeMs();
-    // Readings carried only by the telemetry window: a holding-only update
-    // must not re-add (and so re-age) the cached values.
-    const bool telemetry_fresh = cov == nullptr || cov->telemetry_updated;
+    // `cov` says which readings this call brings in (null: a demo tick, or a
+    // local write echo that brings none). TelemetryFeed::ingest uses it so a
+    // window that didn't carry a field never re-ages that field's value.
     // The arctic-macon library owns the register->field mapping. Copy the opaque
     // image under its own lock, release it, then decode the copy — so the image
     // lock and the state lock are never held simultaneously. This adapter only
@@ -917,14 +918,10 @@ static void applyMaconMapping(const MaconCoverage* cov, uint32_t now) {
     // Preferred over the old V*I/10 estimate, which is now 10x low because the
     // library normalises ac_current to whole amps.
     s_state.realtime_power_w    = ms.realtime_power_w;
-    if (telemetry_fresh) {
-        s_power_avg.add(now, ms.realtime_power_valid, ms.realtime_power_w);
-        s_perf_avg.add(now, perf.valid && ms.realtime_power_valid,
-                       (uint32_t)(perf.thermal_w < 0 ? -perf.thermal_w : perf.thermal_w),
-                       ms.realtime_power_w);
-        s_hz_avg.add(now, ms.compressor_freq_valid, (uint32_t)ms.compressor_freq * 10u);
-        s_amps_avg.add(now, ms.ac_current_valid, (uint32_t)ms.ac_current * 10u);
-    }
+    // Stamps each covered field and feeds each average only when its own
+    // field arrived (a write echo brings no new reading).
+    s_telemetry_feed.ingest(cov, s_demo_mode, ms, perf.valid,
+                  (uint32_t)(perf.thermal_w < 0 ? -perf.thermal_w : perf.thermal_w), now);
     bookEnergy(ms, perf_cfg, sel, external, perf_in, perf);
     s_state.thermal_w = perf.valid ? perf.thermal_w : 0;
     s_state.cop_x100  = perf.valid ? perf.cop_x100 : 0;
@@ -1024,6 +1021,12 @@ static void applyIngestResult(const MaconCoverage& cov, uint32_t now) {
 }
 
 void feedListenerBytes(const uint8_t* data, size_t len) {
+    // Passive LISTEN (Kconfig ARCTIC_TUYA_MASTER off) is a sniffing aid, not
+    // a field mode: it feeds the image but publishes no fault-capture frames
+    // (fault_capture::push_frame runs only on the MASTER cycle, which knows
+    // when a whole image refresh is done). Trips are still detected, so a
+    // capture made in LISTEN holds trip records and GAPs only. Unsupported
+    // for fault capture by design (#429); see docs/openapi.yaml.
     if (!s_feed_mode || data == nullptr || len == 0) {
         return;
     }
@@ -1076,10 +1079,10 @@ TelemetrySnapshot getTelemetrySnapshot() {
     return snapshot;
 }
 
-// Plausible range for refrigerant-side temperatures (suction, discharge, IPM).
-static bool refrigerant_temp_ok(int16_t c) { return c >= -60 && c <= 200; }
+// Caller holds s_state_mutex. True while the last window that carried `f` is
+// younger than TELEMETRY_FRESHNESS_MS.
+static bool field_fresh(uint32_t now, MaconField f) { return s_telemetry_feed.fresh(f, now); }
 
-// Caller holds s_state_mutex.
 static TelemetrySnapshot buildTelemetrySnapshotLocked(uint32_t now) {
         TelemetrySnapshot snapshot;
         if (s_demo_mode) {
@@ -1138,47 +1141,39 @@ static TelemetrySnapshot buildTelemetrySnapshotLocked(uint32_t now) {
         const bool telemetry_fresh =
             elapsed_within(now, s_telemetry_window_ms, TELEMETRY_FRESHNESS_MS);
         snapshot.connected = telemetry_fresh;
-        snapshot.inlet_valid = telemetry_fresh && s_inlet_valid &&
+        snapshot.inlet_valid = field_fresh(now, MaconField::InletWaterTemp) && s_inlet_valid &&
             !macon_has_fault_id(s_state.fault_run, s_state.fault_ee,
                                 s_state.fault_comp, s_state.fault_elec,
                                 s_state.fault_ref, MaconFaultId::InletWaterSensor) &&
             s_state.inlet_water_temp >= -50 && s_state.inlet_water_temp <= 150;
-        snapshot.outlet_valid = telemetry_fresh && s_outlet_valid &&
+        snapshot.outlet_valid = field_fresh(now, MaconField::OutletWaterTemp) && s_outlet_valid &&
             !macon_has_fault_id(s_state.fault_run, s_state.fault_ee,
                                 s_state.fault_comp, s_state.fault_elec,
                                 s_state.fault_ref, MaconFaultId::OutletWaterSensor) &&
             s_state.outlet_water_temp >= -50 && s_state.outlet_water_temp <= 150;
-        snapshot.compressor_valid = telemetry_fresh && s_compressor_valid;
+        snapshot.compressor_valid = field_fresh(now, MaconField::CompressorFreq) && s_compressor_valid;
         snapshot.compressor_running =
             snapshot.compressor_valid && s_state.compressor_freq > 0;
         snapshot.inlet_c = s_state.inlet_water_temp;
         snapshot.outlet_c = s_state.outlet_water_temp;
-        snapshot.tank_valid = telemetry_fresh && s_tank_valid &&
+        snapshot.tank_valid = field_fresh(now, MaconField::WaterTankTemp) && s_tank_valid &&
             s_state.water_tank_temp >= -50 && s_state.water_tank_temp <= 150;
         snapshot.tank_c = s_state.water_tank_temp;
-        snapshot.outdoor_coil_valid = telemetry_fresh && s_outdoor_coil_valid &&
+        snapshot.outdoor_coil_valid = field_fresh(now, MaconField::OutdoorCoilTemp) && s_outdoor_coil_valid &&
             s_state.outdoor_coil_temp >= -50 && s_state.outdoor_coil_temp <= 100;
         snapshot.outdoor_coil_c = s_state.outdoor_coil_temp;
-        snapshot.outdoor_air_valid = telemetry_fresh && s_outdoor_air_valid &&
+        snapshot.outdoor_air_valid = field_fresh(now, MaconField::OutdoorAmbientTemp) && s_outdoor_air_valid &&
             s_state.outdoor_ambient_temp >= -50 && s_state.outdoor_ambient_temp <= 70;
         snapshot.outdoor_air_c = s_state.outdoor_ambient_temp;
-        snapshot.suction_valid = telemetry_fresh && s_suction_valid &&
-            refrigerant_temp_ok(s_state.suction_temp);
-        snapshot.suction_c = s_state.suction_temp;
-        snapshot.discharge_valid = telemetry_fresh && s_discharge_valid &&
-            refrigerant_temp_ok(s_state.discharge_temp);
-        snapshot.discharge_c = s_state.discharge_temp;
-        snapshot.ipm_valid = telemetry_fresh && s_ipm_valid &&
-            refrigerant_temp_ok(s_state.ipm_temp);
-        snapshot.ipm_c = s_state.ipm_temp;
-        snapshot.fan_valid = telemetry_fresh;
-        snapshot.fan_rpm = s_state.fan_speed;
-        snapshot.eev_valid = telemetry_fresh && s_state.primary_eev_valid;
-        snapshot.eev_steps = s_state.primary_eev_opening;
-        snapshot.eev_aux_valid = telemetry_fresh && s_state.aux_eev_valid;
-        snapshot.eev_aux_steps = s_state.aux_eev_opening;
-        snapshot.dc_bus_valid = telemetry_fresh && s_state.dc_voltage_valid;
-        snapshot.dc_bus_v = s_state.dc_voltage;
+        TelemetryFeed::Readings r;
+        r.suction_c = s_state.suction_temp;        r.suction_valid = s_suction_valid;
+        r.discharge_c = s_state.discharge_temp;    r.discharge_valid = s_discharge_valid;
+        r.ipm_c = s_state.ipm_temp;                r.ipm_valid = s_ipm_valid;
+        r.fan_rpm = s_state.fan_speed;
+        r.eev_steps = s_state.primary_eev_opening; r.eev_valid = s_state.primary_eev_valid;
+        r.eev_aux_steps = s_state.aux_eev_opening; r.eev_aux_valid = s_state.aux_eev_valid;
+        r.dc_bus_v = s_state.dc_voltage;           r.dc_bus_valid = s_state.dc_voltage_valid;
+        s_telemetry_feed.fill_snapshot(r, now, &snapshot);
 
         if (telemetry_fresh) {
             if (s_state.operation == HeatPumpOperation::COOLING) {

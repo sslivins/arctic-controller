@@ -2,6 +2,7 @@
 
 #include "heatpump_controller.h"
 #include "history_storage.h"
+#include "telemetry_sample.h"
 #include "fault_capture.h"
 #include "time_manager.h"
 #include <atomic>
@@ -16,98 +17,11 @@ static TaskHandle_t s_task = nullptr;
 static SemaphoreHandle_t s_stopped = nullptr;
 static std::atomic_bool s_stop_requested{false};
 
-static uint8_t storage_mode(arctic::TelemetryOperation operation) {
-    switch (operation) {
-        case arctic::TelemetryOperation::HEATING:
-            return HISTORY_TELEMETRY_MODE_HEATING;
-        case arctic::TelemetryOperation::COOLING:
-            return HISTORY_TELEMETRY_MODE_COOLING;
-        case arctic::TelemetryOperation::HOT_WATER:
-            return HISTORY_TELEMETRY_MODE_HOT_WATER;
-        default:
-            return HISTORY_TELEMETRY_MODE_UNKNOWN;
-    }
-}
-
-static int16_t deci(int16_t whole) { return (int16_t)(whole * 10); }
-
 static void append_cut(const arctic::TelemetryCut& c, uint32_t* last_timestamp) {
     // Unsynced cuts have no wall time; the ring is ordered by timestamp.
     if (c.unix_s == 0 || c.unix_s <= *last_timestamp) return;
-    const arctic::TelemetrySnapshot& s = c.snap;
-    history_telemetry_sample_t sample = {};
-    sample.timestamp = c.unix_s;
-    sample.inlet_deci_c = deci(s.inlet_c);
-    sample.outlet_deci_c = deci(s.outlet_c);
-    sample.setpoint_deci_c = deci(s.active_setpoint_c);
-    sample.mode = storage_mode(s.operation);
-    if (s.connected) sample.flags |= HISTORY_TELEMETRY_CONNECTED;
-    if (s.compressor_valid) sample.flags |= HISTORY_TELEMETRY_COMPRESSOR_VALID;
-    if (s.compressor_running) sample.flags |= HISTORY_TELEMETRY_COMPRESSOR_RUNNING;
-    if (s.inlet_valid) sample.flags |= HISTORY_TELEMETRY_INLET_VALID;
-    if (s.outlet_valid) sample.flags |= HISTORY_TELEMETRY_OUTLET_VALID;
-    if (s.setpoint_valid) sample.flags |= HISTORY_TELEMETRY_SETPOINT_VALID;
-    if (s.tank_valid) {
-        sample.flags |= HISTORY_TELEMETRY_TANK_VALID;
-        sample.tank_deci_c = deci(s.tank_c);
-    }
-    if (c.power_valid) {
-        sample.average_power_w = c.power_w;
-        sample.flags |= HISTORY_TELEMETRY_POWER_VALID;
-    }
-    if (c.perf_valid) {
-        sample.average_heat_w = c.heat_w;
-        sample.average_cop_x100 = c.cop_x100;
-        sample.flags2 |= HISTORY_TELEMETRY_HEAT_VALID | HISTORY_TELEMETRY_COP_VALID;
-    }
-    if (s.outdoor_coil_valid) {
-        sample.flags2 |= HISTORY_TELEMETRY_OUTDOOR_COIL_VALID;
-        sample.outdoor_coil_deci_c = deci(s.outdoor_coil_c);
-    }
-    if (s.outdoor_air_valid) {
-        sample.flags2 |= HISTORY_TELEMETRY_OUTDOOR_AIR_VALID;
-        sample.outdoor_air_deci_c = deci(s.outdoor_air_c);
-    }
-    // Format 3 (#429). Values that don't fit (0xFFFF is the erased marker)
-    // drop their valid bit rather than wrap.
-    auto u16ok = [](uint32_t v) { return v < 0xFFFFu; };
-    if (s.suction_valid) {
-        sample.flags3 |= HISTORY_TELEMETRY_SUCTION_VALID;
-        sample.suction_deci_c = deci(s.suction_c);
-    }
-    if (s.discharge_valid) {
-        sample.flags3 |= HISTORY_TELEMETRY_DISCHARGE_VALID;
-        sample.discharge_deci_c = deci(s.discharge_c);
-    }
-    if (s.ipm_valid) {
-        sample.flags3 |= HISTORY_TELEMETRY_IPM_VALID;
-        sample.ipm_deci_c = deci(s.ipm_c);
-    }
-    if (c.hz_valid && u16ok(c.compressor_deci_hz)) {
-        sample.flags3 |= HISTORY_TELEMETRY_COMPRESSOR_HZ_VALID;
-        sample.compressor_deci_hz = c.compressor_deci_hz;
-    }
-    if (s.fan_valid && u16ok(s.fan_rpm)) {
-        sample.flags3 |= HISTORY_TELEMETRY_FAN_VALID;
-        sample.fan_rpm = s.fan_rpm;
-    }
-    if (s.eev_valid && u16ok(s.eev_steps)) {
-        sample.flags3 |= HISTORY_TELEMETRY_EEV_VALID;
-        sample.eev_steps = s.eev_steps;
-    }
-    if (s.eev_aux_valid && u16ok(s.eev_aux_steps)) {
-        sample.flags3 |= HISTORY_TELEMETRY_EEV_AUX_VALID;
-        sample.eev_aux_steps = s.eev_aux_steps;
-    }
-    if (c.amps_valid && u16ok(c.ac_deci_a)) {
-        sample.flags3 |= HISTORY_TELEMETRY_AC_CURRENT_VALID;
-        sample.ac_deci_a = c.ac_deci_a;
-    }
-    if (s.dc_bus_valid && u16ok((uint32_t)s.dc_bus_v * 10u)) {
-        sample.flags3 |= HISTORY_TELEMETRY_DC_BUS_VALID;
-        sample.dc_bus_deci_v = (uint16_t)(s.dc_bus_v * 10u);
-    }
-
+    history_telemetry_sample_t sample;
+    telemetry_cut_to_sample(c, &sample);
     esp_err_t err = history_storage_append_telemetry(&sample);
     if (err == ESP_OK) {
         *last_timestamp = sample.timestamp;

@@ -80,6 +80,8 @@ idf_component_register(
         "event_json.cpp"
         "history_storage.cpp"
         "telemetry_history.cpp"
+        "telemetry_feed.cpp"
+        "telemetry_sample.cpp"
         "fault_capture.cpp"
         "fault_capture_format.cpp"
         "fault_capture_store.cpp"

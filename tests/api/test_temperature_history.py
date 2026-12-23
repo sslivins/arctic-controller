@@ -49,6 +49,9 @@ def test_recorder_uses_validity_flags_and_thirty_second_cadence():
     controller = (MAIN / "heatpump_controller.cpp").read_text(encoding="utf-8")
     assert "HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC * 1000" in controller
     assert "popTelemetryCut" in source
+    # The flags are set where a cut becomes a stored sample.
+    assert "telemetry_cut_to_sample" in source
+    sample = (MAIN / "telemetry_sample.cpp").read_text(encoding="utf-8")
     for flag in (
         "HISTORY_TELEMETRY_INLET_VALID",
         "HISTORY_TELEMETRY_OUTLET_VALID",
@@ -56,7 +59,7 @@ def test_recorder_uses_validity_flags_and_thirty_second_cadence():
         "HISTORY_TELEMETRY_COMPRESSOR_VALID",
         "HISTORY_TELEMETRY_COMPRESSOR_RUNNING",
     ):
-        assert flag in source
+        assert flag in sample
 
 
 def test_device_history_is_zoomable_custom_draw_page():

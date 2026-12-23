@@ -23,8 +23,10 @@
 #define HISTORY_PARTITION_CURRENT_SIZE 0x6F0000
 #define HISTORY_PARTITION_LEGACY_SIZE (2 * 1024 * 1024)
 #define HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC 30
-// Nominal retention, used for the screens' look-back windows. The real figure
-// depends on the partition table: history_storage_telemetry_retention_s().
+// Nominal look-back for the screens and the seed fallback, not the stored
+// span. The 64 B format-3 ring really holds 15.0 days on the current table
+// (687 x 63 samples) and 9.8 days on the legacy 2 MiB one (447 x 63):
+// history_storage_telemetry_retention_s() reports the real figure.
 #define HISTORY_TELEMETRY_RETENTION_DAYS 14
 #define HISTORY_TELEMETRY_PAGE_CAPACITY 1024
 // Format 3: 64 B records after a 32 B sector header.
