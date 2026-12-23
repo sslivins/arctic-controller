@@ -4324,12 +4324,15 @@ static esp_err_t info_get_handler(httpd_req_t* req)
     cJSON_AddStringToObject(hist, "geometry", history_storage_geometry_name(history_storage_geometry()));
     cJSON_AddNumberToObject(hist, "partition_size", (double)history_storage_partition_size());
     cJSON_AddNumberToObject(hist, "telemetry_sectors", (double)history_storage_telemetry_sectors());
+    // One decimal (the journal's span is not a whole number of days).
     cJSON_AddNumberToObject(hist, "telemetry_retention_days",
-                            (double)(history_storage_telemetry_retention_s() / 86400));
+                            (double)((history_storage_telemetry_retention_s() + 4320) / 8640) / 10.0);
 
     const fault_capture::Status fcs = fault_capture::status();
     cJSON* fco = cJSON_AddObjectToObject(root, "fault_capture");
     cJSON_AddBoolToObject(fco, "available", fcs.available);
+    cJSON_AddBoolToObject(fco, "ready", fcs.ready);
+    cJSON_AddBoolToObject(fco, "recording", fcs.recording);
     if (fcs.reason) cJSON_AddStringToObject(fco, "reason", fcs.reason);
     else cJSON_AddNullToObject(fco, "reason");
     cJSON_AddStringToObject(fco, "gate", fcs.gate);
@@ -5396,6 +5399,8 @@ static esp_err_t heatpump_windows_handler(httpd_req_t* req)
 // (~1 KB of JSON per frame), so it runs on the slow_req worker. That worker
 // has a PSRAM stack and must not touch flash: fault_capture::dl_next() hands
 // each chunk read to the telemetry writer task, which owns all capture I/O.
+// The list and the download's header come from the RAM snapshot the writer
+// publishes, so neither waits on flash work.
 
 static const char* fc_kind_name(uint8_t kind)
 {
@@ -5441,6 +5446,12 @@ static void fc_send_unavailable(httpd_req_t* req, const fault_capture::Status& s
     httpd_resp_sendstr(req, body);
 }
 
+static void fc_send_busy(httpd_req_t* req, const char* msg)
+{
+    httpd_resp_set_hdr(req, "Retry-After", "5");
+    send_json_error(req, "503 Service Unavailable", msg);
+}
+
 static esp_err_t fault_captures_list_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
@@ -5449,8 +5460,8 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
     }
     // Web server thread only (one full-size server at a time), like /raw.
     EXT_RAM_BSS_ATTR static fc::FileSummary files[fc::kMaxFiles];
-    const fault_capture::Status st = fault_capture::status();
-    const size_t n = st.available ? fault_capture::list(files, fc::kMaxFiles) : 0;
+    fault_capture::Status st;
+    const size_t n = fault_capture::list(files, fc::kMaxFiles, &st);
 
     set_json_content_type(req);
     DiagJsonStream out(req);
@@ -5459,6 +5470,7 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
     } else {
         out.add("{\"available\":%s,\"reason\":null,", st.available ? "true" : "false");
     }
+    out.add("\"ready\":%s,\"recording\":%s,", st.ready ? "true" : "false", st.recording ? "true" : "false");
     out.add("\"gate\":\"%s\",\"region\":{\"size\":%lu,\"used\":%lu,\"free\":%lu},", st.gate,
             (unsigned long)st.usage.region_bytes, (unsigned long)st.usage.used_bytes,
             (unsigned long)st.usage.free_bytes);
@@ -5470,6 +5482,9 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
     out.add("\"producer_drops\":%lu,\"ring_overruns\":%lu,\"trip_queue_drops\":%lu,\"op_errors\":%lu,",
             (unsigned long)st.producer_drops, (unsigned long)st.counters.ring_overruns,
             (unsigned long)st.counters.trip_queue_drops, (unsigned long)st.counters.op_errors);
+    out.add("\"read_errors\":%lu,\"region_ops\":%lu,\"writer_stack_free\":%lu,",
+            (unsigned long)st.counters.read_errors, (unsigned long)st.counters.region_ops,
+            (unsigned long)st.writer_stack_free);
     out.add("\"config\":{\"pre_s\":%lu,\"post_s\":%lu,\"frame_ms\":%lu,\"keyframe_s\":%lu},\"captures\":[",
             (unsigned long)st.pre_s, (unsigned long)st.post_s, (unsigned long)st.frame_ms,
             (unsigned long)st.keyframe_s);
@@ -5478,8 +5493,8 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
         out.add("%s{\"id\":%lu,\"code\":\"%s\",\"site\":%u,\"trip_unix\":%lu,\"synced\":%s,", i ? "," : "",
                 (unsigned long)f.id, fault_capture::code_name(f.site), (unsigned)f.site,
                 (unsigned long)f.trip_unix, f.trip_unix ? "true" : "false");
-        out.add("\"episode\":%u,\"newest\":%s,\"kind\":\"%s\",\"frames\":%lu,\"bytes\":%lu,", (unsigned)f.episode,
-                f.newest ? "true" : "false", fc_kind_name(f.kind), (unsigned long)f.frames,
+        out.add("\"episode\":%lu,\"newest\":%s,\"kind\":\"%s\",\"frames\":%lu,\"bytes\":%lu,",
+                (unsigned long)f.episode, f.newest ? "true" : "false", fc_kind_name(f.kind), (unsigned long)f.frames,
                 (unsigned long)f.bytes);
         out.add("\"open\":%s,\"complete\":%s,\"damaged\":%s,\"close_reason\":", f.open ? "true" : "false",
                 f.complete ? "true" : "false", f.damaged ? "true" : "false");
@@ -5513,8 +5528,12 @@ static esp_err_t fault_capture_get_handler(httpd_req_t* req)
         fc_send_unavailable(req, st);
         return ESP_OK;
     }
+    if (!st.ready) {
+        fc_send_busy(req, "fault captures are still being scanned");
+        return ESP_OK;
+    }
     fc::FileSummary sum;
-    if (!fault_capture::header(id, &sum, nullptr)) {
+    if (!fault_capture::header(id, &sum)) {
         send_json_error(req, "404 Not Found", "not found");
         return ESP_OK;
     }
@@ -5531,14 +5550,16 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
     // One download at a time (single worker); PSRAM, the stack stays small.
     EXT_RAM_BSS_ATTR static Ctx ctx;
     const uint32_t id = fc_parse_id(req);
-    // The summary is RAM-only; the descriptor (fw) is read by the writer.
-    if (!fault_capture::header(id, &ctx.sum, nullptr)) {
+    // The summary is the RAM snapshot; the descriptor (fw) is read by the writer.
+    if (!fault_capture::header(id, &ctx.sum)) {
         send_json_error(req, "404 Not Found", "not found");
         return ESP_OK;
     }
-    fault_capture::Download* dl = fault_capture::dl_begin(id);
+    fault_capture::BeginResult why = fault_capture::BeginResult::NotFound;
+    fault_capture::Download* dl = fault_capture::dl_begin(id, &why);
     if (!dl) {
-        send_json_error(req, "404 Not Found", "not found");
+        if (why == fault_capture::BeginResult::NotFound) send_json_error(req, "404 Not Found", "not found");
+        else fc_send_busy(req, "another fault capture download is running");
         return ESP_OK;
     }
     const fc::FileSummary& s = ctx.sum;
@@ -5550,27 +5571,39 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
     out.add("{\"id\":%lu,\"header\":{\"code\":\"%s\",\"site\":%u,\"trip_unix\":%lu,\"synced\":%s,\"kind\":\"%s\",",
             (unsigned long)s.id, fault_capture::code_name(s.site), (unsigned)s.site, (unsigned long)s.trip_unix,
             s.trip_unix ? "true" : "false", fc_kind_name(s.kind));
-    out.add("\"fw\":\"%s\",\"pre_s\":%lu,\"post_s\":%lu,\"episode\":%u,\"complete\":%s,\"damaged\":%s,"
+    out.add("\"fw\":\"%s\",\"pre_s\":%lu,\"post_s\":%lu,\"episode\":%lu,\"complete\":%s,\"damaged\":%s,"
             "\"open\":%s},\"frames\":[",
-            fw, (unsigned long)s.pre_s, (unsigned long)s.post_s, (unsigned)s.episode,
+            fw, (unsigned long)s.pre_s, (unsigned long)s.post_s, (unsigned long)s.episode,
             s.complete ? "true" : "false", s.damaged ? "true" : "false", s.open ? "true" : "false");
 
     ctx.dec.reset(s.base_mono);
     const int64_t trip = (int64_t)s.trip_mono;
+    // Bounds: 30 s per chunk (writer answer + client send); a queued
+    // screenshot preempts the download after it has had 5 s of the worker.
+    constexpr int64_t kChunkDeadlineUs = 30LL * 1000 * 1000;
+    constexpr int64_t kPreemptAfterUs = 5LL * 1000 * 1000;
     const int64_t t0 = esp_timer_get_time();
+    int64_t last_chunk = t0;
     bool first = true;
     bool trigger_sent = false;
     uint32_t frames = 0;
     const char* reason = nullptr;
     for (;;) {
         if (slow_request_aborting()) { reason = "aborted"; break; }
-        if (esp_timer_get_time() - t0 > 120LL * 1000 * 1000) { reason = "timeout"; break; }
+        const int64_t now = esp_timer_get_time();
+        if (now - last_chunk > kChunkDeadlineUs) { reason = "timeout"; break; }
+        if (now - t0 > kPreemptAfterUs && slow_request_waiting()) { reason = "preempted"; break; }
+        last_chunk = now;
         const uint8_t* data = nullptr;
         uint16_t len = 0;
         uint8_t flags = 0;
         const fc::Store::Step step = fault_capture::dl_next(dl, &data, &len, &flags);
         if (step == fc::Store::Step::End) break;
         if (step == fc::Store::Step::Gone) { reason = "evicted"; break; }
+        if (step == fc::Store::Step::ReadError) {
+            reason = fault_capture::dl_abandoned(dl) ? "timeout" : "read_error";
+            break;
+        }
         if (step != fc::Store::Step::Chunk) { reason = "damaged"; break; }
         // The walk stops at the first unverified chunk, so the decoder's
         // clock chains across every chunk it sees.
@@ -7841,8 +7874,10 @@ static esp_err_t heatpump_temperature_history_get_handler(httpd_req_t* req)
         return ESP_OK;
     }
 
-    constexpr uint32_t kRetentionSeconds =
-        (uint32_t)HISTORY_TELEMETRY_RETENTION_DAYS * 24 * 60 * 60;
+    // What the journal really holds on this partition table (legacy ~14 d,
+    // current ~31 d), not a fixed constant.
+    uint32_t kRetentionSeconds = history_storage_telemetry_retention_s();
+    if (kRetentionSeconds == 0) kRetentionSeconds = (uint32_t)HISTORY_TELEMETRY_RETENTION_DAYS * 24 * 60 * 60;
 
     char query[64];
     const bool have_query =
@@ -7957,7 +7992,7 @@ static esp_err_t heatpump_temperature_history_get_handler(httpd_req_t* req)
              (unsigned)start, (unsigned)end, (unsigned)latest_end,
              (unsigned)earliest, (unsigned)window_seconds,
              (unsigned)HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC,
-             (unsigned)HISTORY_TELEMETRY_RETENTION_DAYS);
+             (unsigned)(kRetentionSeconds / 86400));   // whole days inside `earliest`
     if (n < 0) n = 0;
     if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
     emit(line, (size_t)n);

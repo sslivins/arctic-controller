@@ -8,9 +8,17 @@
  *   EVENT_ERROR_APPEARED) calls trip(): lock-free, then a task notify.
  * - The telemetry_history task is the only writer: it calls service() and
  *   serve_requests(), so every flash operation runs on its internal stack.
- * - API readers: status()/list()/header() take the store lock briefly;
- *   downloads run on the slow_req worker (PSRAM stack), which may not touch
- *   flash, so each verified chunk read is handed to the writer task.
+ * - API readers: status()/list()/header() copy a PSRAM snapshot that the
+ *   writer publishes (at most every 250 ms while busy, 1 s otherwise, and
+ *   right after scan/gate changes); they never wait on the store lock.
+ *   Downloads run on the slow_req worker (PSRAM stack), which may not touch
+ *   flash, so each verified chunk read is handed to the writer task with a
+ *   bounded wait; a timed-out request is abandoned and the writer frees the
+ *   slot when it finishes.
+ *
+ * Frames come from the MASTER poll loop only. In LISTEN (sniffer) mode the
+ * controller never assembles a complete image, so nothing is captured
+ * (unsupported by design).
  *
  * Available only on the current partition table (history 0x6F0000); on the
  * legacy table the module reports available:false, reason "partition_table".
@@ -44,8 +52,10 @@ void serve_requests();
 void shutdown();
 
 struct Status {
-    bool available;
-    const char* reason;           // nullptr when available
+    bool available;               // capability: current table, memory allocated
+    bool ready;                   // the region scan finished
+    bool recording;               // the OTA gate is open: new trips are written
+    const char* reason;           // why not recording; nullptr when recording
     const char* gate;             // ota gate state name
     fc::Usage usage;
     fc::Counters counters;
@@ -57,25 +67,31 @@ struct Status {
     uint32_t post_s;
     uint32_t frame_ms;
     uint32_t keyframe_s;
+    uint32_t writer_stack_free;   // bytes, last sample
 };
 Status status();
 
-// Fills up to `max` summaries (oldest first). Returns the count.
-size_t list(fc::FileSummary* out, size_t max);
-// One file's summary and descriptor (reads flash: call from a task with an
-// internal stack, e.g. the web server thread).
-bool header(uint32_t id, fc::FileSummary* out, fc::Descriptor* desc);
+// Fills up to `max` summaries (oldest first) from the snapshot, plus the
+// status of the same snapshot when `st` is set. Returns the count.
+size_t list(fc::FileSummary* out, size_t max, Status* st = nullptr);
+// One file's summary from the snapshot.
+bool header(uint32_t id, fc::FileSummary* out);
 
 // Downloads. One at a time (the slow_req worker is a single task).
 struct Download;
-// Returns nullptr when the file does not exist (or another download holds
-// the slot). The buffers live in PSRAM.
-Download* dl_begin(uint32_t id);
+enum class BeginResult { Ok, NotFound, Busy, Unavailable };
+// Returns nullptr and the reason when the download can't start: NotFound,
+// or Busy (another download holds the slot, or the writer did not answer in
+// time: retry later). The buffers live in PSRAM.
+Download* dl_begin(uint32_t id, BeginResult* why);
 // Next verified chunk; `data`/`len`/`flags` point into the download's buffer.
 // Blocks until the writer task has read it (bounded).
 // The writer's firmware version from the file's descriptor (JSON-safe).
 bool dl_fw(Download* d, char* out, size_t n);
+// ReadError when the writer did not answer in time (dl_abandoned() then
+// says so) or the flash read failed.
 fc::Store::Step dl_next(Download* d, const uint8_t** data, uint16_t* len, uint8_t* flags);
+bool dl_abandoned(const Download* d);
 void dl_end(Download* d);
 
 // Code label for a capture (as the OEM display shows it), "unknown" when

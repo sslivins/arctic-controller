@@ -14,6 +14,29 @@ bool comparable(const Key& a, const Key& b) {
     return !a.is_unix && !b.is_unix && a.boot == b.boot;
 }
 
+CodeKeys* key_for(FileInfo* f, uint8_t c) {
+    for (uint8_t k = 0; k < f->nkeys; ++k) {
+        if (f->keys[k].code == c) return &f->keys[k];
+    }
+    return nullptr;
+}
+
+const CodeKeys* key_for(const FileInfo* f, uint8_t c) { return key_for(const_cast<FileInfo*>(f), c); }
+
+// A file with no key for a code (more than kMaxCodeKeys codes) is a
+// one-file episode of that code.
+uint8_t code_role(const FileInfo* f, uint8_t c) {
+    const CodeKeys* ck = key_for(f, c);
+    return ck ? ck->role : (uint8_t)(kEpisodeFirst | kEpisodeLatest);
+}
+
+bool within_quiet(const Key& prev_last, const Key& next_first, uint32_t quiet_s) {
+    return comparable(prev_last, next_first) && next_first.ms >= prev_last.ms &&
+           next_first.ms - prev_last.ms < (uint64_t)quiet_s * 1000ull;
+}
+
+bool by_id(const FileInfo* a, const FileInfo* b) { return a->file_id < b->file_id; }
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -53,7 +76,7 @@ bool Store::init(Flash* flash, Env* env, FrameRing* ring, const Config& cfg,
 }
 
 void Store::open_gate(uint64_t now_mono) {
-    if (gate_open_) return;
+    if (gate_open_ || !scanned_ || !scan_ok_) return;
     gate_open_ = true;
     gate_open_mono_ = now_mono;
 }
@@ -138,15 +161,28 @@ void Store::note_record(FileInfo* f, const TripRecord& r) {
     roles_dirty_ = true;
 }
 
-// Episode roles and newest-per-code, from stored files only (no clock).
+// Episodes are per code: the files holding a record of code c, in id order,
+// split wherever the gap from one file's last c record to the next file's
+// first c record is quiet_s or more (or the keys are not comparable). From
+// stored files only (no clock). For each file and code this sets the role
+// (first/latest), the episode id (its first file's id), whether the episode
+// is protected (holds c's newest published file or an open file) and whether
+// deleting the file would keep the episode in one piece.
 void Store::compute_roles() {
     if (!roles_dirty_) return;
     roles_dirty_ = false;
     FileInfo** order = order_;
     for (size_t i = 0; i < kMaxFiles; ++i) {
-        files_[i].role = 0;
-        files_[i].newest = false;
-        if (files_[i].used && files_[i].overflow) files_[i].role = kEpisodeFirst | kEpisodeLatest;
+        FileInfo& f = files_[i];
+        f.role = 0;
+        f.newest = false;
+        for (uint8_t k = 0; k < f.nkeys; ++k) {
+            f.keys[k].role = 0;
+            f.keys[k].prot = false;
+            f.keys[k].mid_ok = false;
+            f.keys[k].episode = f.file_id;
+        }
+        if (f.used && f.overflow) f.role = kEpisodeFirst | kEpisodeLatest;
     }
     for (uint8_t c = 0; c < kCodeBuckets; ++c) {
         size_t n = 0;
@@ -155,61 +191,66 @@ void Store::compute_roles() {
             if (f.used && (f.published || f.open) && (f.codes >> c) & 1ull) order[n++] = &f;
         }
         if (!n) continue;
-        std::sort(order, order + n,
-                  [](const FileInfo* a, const FileInfo* b) { return a->file_id < b->file_id; });
+        std::sort(order, order + n, by_id);
+        size_t newest = n;
         for (size_t i = n; i-- > 0;) {
             if (order[i]->published) {
+                newest = i;
                 order[i]->newest = true;
                 break;
             }
         }
-        FileInfo* prev = nullptr;
-        Key prev_last{};
-        bool prev_have = false;
-        for (size_t i = 0; i < n; ++i) {
-            FileInfo* f = order[i];
-            const CodeKeys* ck = nullptr;
-            for (uint8_t k = 0; k < f->nkeys; ++k) {
-                if (f->keys[k].code == c) ck = &f->keys[k];
+        size_t start = 0;
+        for (size_t i = 1; i <= n; ++i) {
+            if (i < n) {
+                const CodeKeys* a = key_for(order[i - 1], c);
+                const CodeKeys* b = key_for(order[i], c);
+                if (a && b && within_quiet(a->last, b->first, cfg_.quiet_s)) continue;
             }
-            bool same = false;
-            if (ck && prev && prev_have && comparable(prev_last, ck->first) &&
-                ck->first.ms >= prev_last.ms &&
-                ck->first.ms - prev_last.ms < (uint64_t)cfg_.quiet_s * 1000ull) {
-                same = true;
+            // Episode [start, i).
+            bool prot = false;
+            for (size_t k = start; k < i; ++k) prot |= k == newest || order[k]->open;
+            for (size_t k = start; k < i; ++k) {
+                const uint8_t r = (uint8_t)((k == start ? kEpisodeFirst : 0) | (k + 1 == i ? kEpisodeLatest : 0));
+                order[k]->role |= r;
+                CodeKeys* ck = key_for(order[k], c);
+                if (!ck) continue;
+                ck->role = r;
+                ck->prot = prot;
+                ck->episode = order[start]->file_id;
+                if (!r) {
+                    const CodeKeys* a = key_for(order[k - 1], c);
+                    const CodeKeys* b = key_for(order[k + 1], c);
+                    ck->mid_ok = a && b && within_quiet(a->last, b->first, cfg_.quiet_s);
+                }
             }
-            if (!same) {
-                f->role |= kEpisodeFirst;
-                if (prev) prev->role |= kEpisodeLatest;
-            }
-            prev = f;
-            prev_have = ck != nullptr;
-            if (ck) prev_last = ck->last;
+            start = i;
         }
-        if (prev) prev->role |= kEpisodeLatest;
     }
 }
 
 // ---------------------------------------------------------------------------
 // Deletion, expiry, eviction, allocation
 // ---------------------------------------------------------------------------
-void Store::push_kill(uint16_t sector, uint8_t what) {
+void Store::push_kill(uint16_t sector, uint8_t what, uint32_t file_id) {
     if (kill_count_ >= kill_cap_) return;   // cannot happen: one entry per sector + 2 per file
-    kills_[(kill_head_ + kill_count_) % kill_cap_] = Kill{sector, what};
+    kills_[(kill_head_ + kill_count_) % kill_cap_] = Kill{sector, what, file_id};
     kill_count_++;
 }
 
 void Store::delete_file(FileInfo* f) {
     // Tomb first, then the head's identity, then every data sector's: an
     // interrupted delete can only leave orphans, never a live-looking file.
+    // Its sectors stay Dying (not reusable) until run_kill() has made the
+    // deletion durable.
     const uint32_t id = f->file_id;
     drop_ops_for(id);
-    push_kill(f->head, kKillTomb);
-    push_kill(f->head, kKillZero);
+    push_kill(f->head, kKillTomb, id);
+    push_kill(f->head, kKillZeroHead, id);
     for (uint32_t s = 0; s < nsectors_; ++s) {
         if (sec_[s].state == kSecOwned && sec_[s].file_id == id) {
-            if (s != f->head) push_kill((uint16_t)s, kKillZero);
-            sec_[s] = SecInfo{kSecDirty, 0, 0, 0};
+            if (s != f->head) push_kill((uint16_t)s, kKillZero, id);
+            sec_[s].state = kSecDying;
         }
     }
     free_file(f);
@@ -237,24 +278,32 @@ bool Store::expire(uint64_t now_mono) {
 bool Store::evict_one(uint64_t now_mono) {
     if (expire(now_mono)) return true;
     compute_roles();
-    // Mid-episode files: not first or latest of any episode, not the newest
-    // file of any code, not open.
+    // Mid-episode files: inside an episode of every code they hold (never
+    // first or latest), not the newest of any code, not open, and removable
+    // without splitting any of those episodes.
     FileInfo* best = nullptr;
     for (size_t i = 0; i < kMaxFiles; ++i) {
         FileInfo& f = files_[i];
         if (!f.used || f.open || !f.published || f.newest || f.role) continue;
-        if (!best || f.file_id < best->file_id) best = &f;
+        bool ok = true;
+        for (uint8_t c = 0; c < kCodeBuckets && ok; ++c) {
+            if (!((f.codes >> c) & 1ull)) continue;
+            const CodeKeys* ck = key_for(&f, c);
+            ok = ck && ck->mid_ok;
+        }
+        if (ok && (!best || f.file_id < best->file_id)) best = &f;
     }
     if (best) {
         delete_file(best);
         counters_.early_evictions++;
         return true;
     }
-    // Oldest whole episode with no newest file and no open file.
+    // The oldest whole episode of some code, if it is unprotected and none of
+    // its files belongs to another code's protected episode (deleting it
+    // must not cut into an episode that holds a newest or open file).
     FileInfo** order = order_;
     uint32_t best_first = 0;
     uint8_t best_code = 0xFF;
-    size_t best_start = 0, best_len = 0;
     for (uint8_t c = 0; c < kCodeBuckets; ++c) {
         size_t n = 0;
         for (size_t i = 0; i < kMaxFiles; ++i) {
@@ -262,37 +311,43 @@ bool Store::evict_one(uint64_t now_mono) {
             if (f.used && (f.published || f.open) && (f.codes >> c) & 1ull) order[n++] = &f;
         }
         if (!n) continue;
-        std::sort(order, order + n,
-                  [](const FileInfo* a, const FileInfo* b) { return a->file_id < b->file_id; });
+        std::sort(order, order + n, by_id);
         size_t start = 0;
-        for (size_t i = 0; i <= n; ++i) {
-            if (i == n || (i > start && (order[i]->role & kEpisodeFirst))) {
-                bool ok = true;
-                for (size_t k = start; k < i; ++k) {
-                    if (order[k]->newest || order[k]->open) ok = false;
+        for (size_t i = 1; i <= n; ++i) {
+            if (i < n && !(code_role(order[i], c) & kEpisodeFirst)) continue;
+            bool ok = true;
+            for (size_t k = start; k < i && ok; ++k) {
+                const FileInfo* m = order[k];
+                if (m->open || !m->published) ok = false;
+                for (uint8_t d = 0; d < kCodeBuckets && ok; ++d) {
+                    if (!((m->codes >> d) & 1ull)) continue;
+                    const CodeKeys* dk = key_for(m, d);
+                    if (dk ? dk->prot : (m->newest || m->open)) ok = false;
                 }
-                if (ok && i > start && (best_code == 0xFF || order[start]->file_id < best_first)) {
-                    best_code = c;
-                    best_first = order[start]->file_id;
-                    best_start = start;
-                    best_len = i - start;
-                }
-                start = i;
             }
+            if (ok && (best_code == 0xFF || order[start]->file_id < best_first)) {
+                best_code = c;
+                best_first = order[start]->file_id;
+            }
+            start = i;
         }
     }
     if (best_code == 0xFF) return false;
-    // Rebuild the chosen episode's members, then delete them.
+    // Collect the chosen episode's ids, then delete them.
     uint32_t* ids = ids_;
-    size_t n = 0;
+    size_t n = 0, len = 0;
     for (size_t i = 0; i < kMaxFiles; ++i) {
         FileInfo& f = files_[i];
         if (f.used && (f.published || f.open) && (f.codes >> best_code) & 1ull) order[n++] = &f;
     }
-    std::sort(order, order + n,
-              [](const FileInfo* a, const FileInfo* b) { return a->file_id < b->file_id; });
-    for (size_t k = 0; k < best_len; ++k) ids[k] = order[best_start + k]->file_id;
-    for (size_t k = 0; k < best_len; ++k) {
+    std::sort(order, order + n, by_id);
+    bool in = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (order[i]->file_id == best_first) in = true;
+        else if (in && (code_role(order[i], best_code) & kEpisodeFirst)) break;
+        if (in) ids[len++] = order[i]->file_id;
+    }
+    for (size_t k = 0; k < len; ++k) {
         FileInfo* f = find_file(ids[k]);
         if (f) {
             delete_file(f);
@@ -320,6 +375,14 @@ int Store::alloc_sector(uint64_t now_mono) {
             }
         }
         if (!evict_one(now_mono)) return -1;
+        // The evicted sectors are Dying until their kills land: run them now
+        // (small writes) so the next pass can reuse what became durable.
+        while (kill_count_) {
+            const Kill k = kills_[kill_head_];
+            kill_head_ = (kill_head_ + 1) % kill_cap_;
+            kill_count_--;
+            run_kill(k);
+        }
     }
     return -1;
 }
@@ -351,13 +414,20 @@ Store::Step Store::walk_step(Walk* w, uint8_t* buf, uint16_t* len, uint8_t* flag
         if (w->bounded && w->bytes >= w->limit_bytes) return Step::End;
         if (w->pos + kChunkHeaderSize < kSectorSize) {
             ChunkHeader h;
-            if (!flash_->read(w->sector * kSectorSize + w->pos, &h, sizeof(h))) return Step::Fail;
+            if (!flash_->read(w->sector * kSectorSize + w->pos, &h, sizeof(h))) {
+                counters_.read_errors++;
+                return Step::ReadError;
+            }
             if (h.len != 0xFFFF) {
                 if (h.len == 0 || h.zero != 0 || w->pos + kChunkHeaderSize + h.len > kSectorSize) {
                     return Step::Fail;
                 }
+                // A chunk that would cross the committed (or durable) length
+                // is not part of the file: never hand out bytes past it.
+                if (w->bounded && w->bytes + kChunkHeaderSize + h.len > w->limit_bytes) return Step::Fail;
                 if (!flash_->read(w->sector * kSectorSize + w->pos + kChunkHeaderSize, buf, h.len)) {
-                    return Step::Fail;
+                    counters_.read_errors++;
+                    return Step::ReadError;
                 }
                 if (chunk_crc(h, buf) != h.crc) return Step::Fail;
                 size_t p = 0;
@@ -405,7 +475,11 @@ Store::Step Store::walk_step(Walk* w, uint8_t* buf, uint16_t* len, uint8_t* flag
 // ---------------------------------------------------------------------------
 void Store::scan_head(uint16_t s, const SectorHeader& h) {
     uint8_t* head = scratch_;
-    if (!flash_->read(s * kSectorSize, head, kHeadPayloadOff)) return;
+    if (!flash_->read(s * kSectorSize, head, kHeadPayloadOff)) {
+        counters_.read_errors++;
+        scan_ok_ = false;
+        return;
+    }
     Descriptor d;
     memcpy(&d, head + kHeadDescOff, sizeof(d));
     if (!descriptor_valid(d) || d.file_id != h.file_id) return;
@@ -491,6 +565,7 @@ void Store::scan_head(uint16_t s, const SectorHeader& h) {
             uint8_t flags = 0;
             st = walk_step(w, scratch_ + 0, &len, &flags);
             // scratch_ held the head; it is no longer needed past this point.
+            if (st == Step::ReadError) scan_ok_ = false;
             if (st != Step::Chunk) break;
             if (!boundary && have_prew) {
                 if (!(flags & kChunkPre)) all_pre = false;
@@ -528,13 +603,21 @@ void Store::scan_head(uint16_t s, const SectorHeader& h) {
     }
 }
 
+// Read-only. A failed read leaves the sector Bad and the scan incomplete:
+// open_gate() then refuses, so nothing whose ownership is unknown is ever
+// written, erased or reused. The glue may call scan() again (it starts over).
 void Store::scan(uint64_t now_mono) {
+    if (gate_open_) return;   // the index is live once writing has started
     uint32_t seen_max = 0;
+    scan_ok_ = true;
+    for (size_t i = 0; i < kMaxFiles; ++i) files_[i] = FileInfo{};
     for (uint32_t s = 0; s < nsectors_; ++s) {
         SectorHeader h;
         sec_[s] = SecInfo{};
         if (!flash_->read(s * kSectorSize, &h, sizeof(h))) {
-            sec_[s].state = kSecDirty;
+            sec_[s].state = kSecBad;
+            counters_.read_errors++;
+            scan_ok_ = false;
             continue;
         }
         if (sector_header_valid(h)) {
@@ -553,17 +636,32 @@ void Store::scan(uint64_t now_mono) {
             }
         }
         bool erased = true;
+        bool readable = true;
         for (uint32_t off = 0; off < kSectorSize && erased; off += 1024) {
-            if (!flash_->read(s * kSectorSize + off, scratch_, 1024) || !record_erased(scratch_, 1024)) {
+            if (!flash_->read(s * kSectorSize + off, scratch_, 1024)) {
+                readable = false;
+                erased = false;
+            } else if (!record_erased(scratch_, 1024)) {
                 erased = false;
             }
+        }
+        if (!readable) {
+            counters_.read_errors++;
+            scan_ok_ = false;
+            sec_[s].state = kSecBad;
+            continue;
         }
         sec_[s].state = erased ? kSecErased : kSecDirty;
     }
     for (uint32_t s = 0; s < nsectors_; ++s) {
         if (sec_[s].state == kSecOwned && sec_[s].kind == kKindHead) {
             SectorHeader h;
-            if (flash_->read(s * kSectorSize, &h, sizeof(h))) scan_head((uint16_t)s, h);
+            if (flash_->read(s * kSectorSize, &h, sizeof(h))) {
+                scan_head((uint16_t)s, h);
+            } else {
+                counters_.read_errors++;
+                scan_ok_ = false;
+            }
         }
     }
     // Everything not reached by a published file's prefix is garbage.
@@ -590,14 +688,19 @@ void Store::rebuild_limiter(uint64_t now_mono, uint32_t now_unix) {
     const size_t cap = kLimRecs;
     Rec* recs = lim_;
     size_t n = 0;
+    // Every record of every published file (the array holds the region's
+    // maximum), so the result does not depend on the order of the index.
     for (size_t i = 0; i < kMaxFiles && n < cap; ++i) {
         const FileInfo& f = files_[i];
         if (!f.used || !f.published) continue;
+        if (!flash_->read(f.head * kSectorSize + kHeadTripOff, scratch_, kMaxTripRecords * kTripRecordSize)) {
+            counters_.read_errors++;
+            scan_ok_ = false;
+            continue;
+        }
         for (uint32_t k = 0; k < kMaxTripRecords && n < cap; ++k) {
             TripRecord r;
-            if (!flash_->read(f.head * kSectorSize + kHeadTripOff + k * kTripRecordSize, &r, sizeof(r))) {
-                break;
-            }
+            memcpy(&r, scratch_ + k * kTripRecordSize, sizeof(r));
             if (record_erased(&r, sizeof(r))) break;
             if (!trip_valid(r) || !r.unix_s || r.unix_s > now_unix) continue;
             recs[n++] = Rec{r.unix_s, (uint8_t)(r.code_idx < kCodeBuckets ? r.code_idx : kCodeBuckets - 1),
@@ -671,11 +774,7 @@ void Store::run_one_op() {
         const Kill k = kills_[kill_head_];
         kill_head_ = (kill_head_ + 1) % kill_cap_;
         kill_count_--;
-        static const uint8_t zeros[24] = {};
-        bool ok;
-        if (k.what == kKillTomb) ok = flash_->write(k.sector * kSectorSize + kTombOff, zeros, 4);
-        else ok = flash_->write(k.sector * kSectorSize, zeros, 24);
-        if (!ok) counters_.op_errors++;
+        run_kill(k);
         return;
     }
     while (op_count_) {
@@ -686,6 +785,7 @@ void Store::run_one_op() {
             continue;
         }
         bool ok;
+        counters_.region_ops++;
         if (op.type == kOpErase) {
             ok = flash_->erase_sector(op.sector);
         } else {
@@ -704,6 +804,28 @@ void Store::run_one_op() {
         op_complete(*done_op_, ok);
         return;
     }
+}
+
+void Store::run_kill(const Kill& k) {
+    if (k.file_id != kill_file_) {
+        kill_file_ = k.file_id;
+        kill_head_dead_ = false;
+    }
+    SecInfo& si = sec_[k.sector];
+    if (k.what == kKillZero && !kill_head_dead_) {
+        // The head is still live on flash: leave the data untouched (Dying
+        // for this boot) so the file comes back whole at the next scan.
+        return;
+    }
+    static const uint8_t zeros[24] = {};
+    counters_.region_ops++;
+    const bool ok = k.what == kKillTomb ? flash_->write(k.sector * kSectorSize + kTombOff, zeros, 4)
+                                        : flash_->write(k.sector * kSectorSize, zeros, 24);
+    if (!ok) counters_.op_errors++;
+    if (k.what != kKillZero) kill_head_dead_ |= ok;
+    if (k.what == kKillTomb) return;
+    const bool dead = k.what == kKillZeroHead ? kill_head_dead_ : ok;
+    if (dead && si.state == kSecDying) si = SecInfo{kSecDirty, 0, 0, 0};
 }
 
 void Store::op_complete(const Op& op, bool ok) {
@@ -1072,11 +1194,14 @@ bool Store::append_bytes(const uint8_t* data, size_t n, bool pre, bool key, uint
 
 void Store::append_frame(const RegFrame& f, bool pre, uint64_t now_mono) {
     OpenFile& o = *o_;
-    const bool producer_gap = ring_->take_pending_gap();
     if (o.enc.has_key() && o.last_frame_t && f.t_ms > o.last_frame_t) {
         const uint64_t dt = f.t_ms - o.last_frame_t;
+        // A known loss (ring overrun, producer drop) is recorded whatever the
+        // spacing; otherwise a spacing over gap_ms means the bus gave no
+        // refresh (the unit or the link was out).
         uint8_t reason = o.gap_reason;
-        if (!reason && dt > cfg_.gap_ms) reason = producer_gap ? kGapProducerDrop : kGapNoFrames;
+        if (!reason && f.after_drop) reason = kGapProducerDrop;
+        if (!reason && dt > cfg_.gap_ms) reason = kGapNoFrames;
         if (reason) {
             const size_t n = o.enc.encode_gap(o.last_frame_t, (uint32_t)dt, reason, frame_buf_);
             if (!append_bytes(frame_buf_, n, pre, false, kWhatGap, now_mono)) return;
@@ -1127,6 +1252,15 @@ void Store::close_file(uint16_t reason, uint64_t now_mono) {
         abandon_file();
         return;
     }
+    if (reason == kClosePostDone && o.enc.has_key() && o.last_frame_t &&
+        o.post_end > o.last_frame_t + cfg_.gap_ms) {
+        // No frame reached the end of the post window (bus out): say so,
+        // rather than let the file look complete up to its end.
+        const size_t n = o.enc.encode_gap(o.last_frame_t, (uint32_t)(o.post_end - o.last_frame_t),
+                                          kGapNoFrames, frame_buf_);
+        append_bytes(frame_buf_, n, false, false, kWhatGap, now_mono);
+        if (!o.active) return;   // the gap could not be stored: the file was closed on error
+    }
     flush_chunk();
     CommitRecord c;
     memset(&c, 0, sizeof(c));
@@ -1165,13 +1299,16 @@ bool Store::feed_frames(uint64_t now_mono, const TripEvent* next_trip) {
     RegFrame& f = *frame_;
     const FrameRing::Read r = ring_->read(o.cursor, &f);
     if (r == FrameRing::Read::Overwritten) {
+        // Resume at the oldest frame still held: nothing readable is skipped.
+        // If the producer laps it again first, the next read lands here again.
         counters_.ring_overruns++;
-        uint32_t c = ring_->oldest() + 8;
+        uint32_t c = ring_->oldest();
         if ((int32_t)(c - o.cursor) <= 0) c = o.cursor + 1;
         o.cursor = c;
         o.gap_reason = kGapRingOverrun;
         return true;
     }
+    if (r == FrameRing::Read::Busy) return false;   // being rewritten: retry on the next pass
     if (r != FrameRing::Read::Ok) {
         if (o.pre_phase) {
             end_pre(now_mono);
@@ -1200,7 +1337,11 @@ bool Store::feed_frames(uint64_t now_mono, const TripEvent* next_trip) {
         return true;
     }
     if (!o.pre_phase && next_trip && f.t_ms >= next_trip->t_mono) return false;
-    if (o.last_frame_t && f.t_ms + 50 < o.last_frame_t + cfg_.min_frame_ms) {
+    // One frame per min_frame_ms. The bus refresh that produces frames has a
+    // few tens of ms of jitter, so a frame up to kFrameJitterMs early still
+    // counts: the effective minimum spacing is min_frame_ms - 50 ms (950 ms
+    // by default), never two frames from one refresh.
+    if (o.last_frame_t && f.t_ms + kFrameJitterMs < o.last_frame_t + cfg_.min_frame_ms) {
         o.cursor++;
         return true;
     }
@@ -1359,7 +1500,9 @@ static void fill_summary(const FileInfo& f, FileSummary* s) {
     s->pre_s = f.pre_s;
     s->post_s = f.post_s;
     s->sectors = f.max_sectors;
-    s->episode = f.role;
+    s->role = f.role;
+    const CodeKeys* ck = key_for(&f, f.code_idx);
+    s->episode = ck ? ck->episode : f.file_id;
     s->newest = f.newest;
     s->nrecords = f.nrecords;
     s->base_mono = f.base_mono;
@@ -1404,7 +1547,8 @@ Usage Store::usage() const {
     Usage u{};
     u.region_bytes = nsectors_ * kSectorSize;
     for (uint32_t s = 0; s < nsectors_; ++s) {
-        if (sec_[s].state == kSecOwned) u.used_bytes += kSectorSize;
+        const uint8_t st = sec_[s].state;
+        if (st == kSecOwned || st == kSecDying || st == kSecBad) u.used_bytes += kSectorSize;
     }
     u.free_bytes = u.region_bytes - u.used_bytes;
     for (size_t i = 0; i < kMaxFiles; ++i) {
@@ -1435,6 +1579,7 @@ Store::Step Store::dl_next(Walk* w, uint8_t* buf, uint16_t* len, uint8_t* flags)
     w->max_sectors = f->open && o_->active && o_->file_id == f->file_id ? o_->nsec : f->max_sectors;
     if (w->bytes >= w->limit_bytes) return Step::End;
     const Step s = walk_step(w, buf, len, flags);
+    if (s == Step::ReadError) return s;   // nothing learned about the file
     if (s == Step::Fail || (s == Step::End && w->bytes < w->limit_bytes)) {
         // Bit rot since the scan: shorten the prefix so the list agrees.
         f->prefix_bytes = w->bytes;

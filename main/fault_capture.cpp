@@ -129,34 +129,69 @@ struct Download {
     uint16_t len;
     uint8_t flags;
     fc::Store::Step result;
-    uint8_t op;                // kOpNext / kOpDesc
+    uint8_t op;                // kOpBegin / kOpNext / kOpDesc
     uint32_t id;
+    bool begin_ok;
     bool desc_ok;
+    bool abandoned;            // the last request timed out: the writer releases the slot
     fc::Descriptor desc;
 };
 
+// The list/info snapshot: published by the writer, read under a short lock.
+struct Snapshot {
+    Status st;
+    size_t n;
+    fc::FileSummary files[fc::kMaxFiles];
+};
+
 namespace {
-enum : uint8_t { kOpNext = 0, kOpDesc = 1 };
-}
+enum : uint8_t { kOpBegin = 0, kOpNext = 1, kOpDesc = 2 };
+// Download request handshake between the slow_req worker and the writer.
+enum : uint8_t { kReqIdle = 0, kReqPending, kReqDone, kReqAbandoned };
+constexpr uint32_t kPublishBusyMs = 250;   // snapshot refresh while work is queued
+constexpr uint32_t kRescanMs = 60000;      // retry an incomplete scan (read-only meanwhile)
+constexpr int kMaxRescans = 3;
+constexpr size_t kMaxAllocs = 24;
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // State. Large objects are placement-constructed in PSRAM at init.
 // ---------------------------------------------------------------------------
 static fc::Store* s_store = nullptr;
-static fc::FrameRing* s_ring = nullptr;
+static fc::FrameRing* s_ring = nullptr;     // set only once init succeeded: no producer before
 static FlashImpl s_flash;
 static EnvImpl s_env;
-static SemaphoreHandle_t s_lock = nullptr;
+static SemaphoreHandle_t s_lock = nullptr;  // writer task vs test knobs
 static SemaphoreHandle_t s_dl_done = nullptr;
+static SemaphoreHandle_t s_snap_lock = nullptr;
 static TaskHandle_t s_writer = nullptr;
-static bool s_available = false;
 static const char* s_reason = "not_initialized";
 static fc::GateState s_gate = fc::GateState::Unknown;
 static uint64_t s_gate_next = 0;
+static uint64_t s_rescan_at = 0;
+static int s_rescans = 0;
 static uint8_t* s_otadata = nullptr;
 static Download* s_dl = nullptr;
+static Snapshot* s_snap[2] = {nullptr, nullptr};
+static Snapshot* s_front = nullptr;         // under s_snap_lock
+static uint64_t s_snap_at = 0;
+static uint32_t s_stack_free = 0;
 static std::atomic_bool s_dl_busy{false};
-static std::atomic_bool s_dl_pending{false};
+static std::atomic<uint8_t> s_req{kReqIdle};
+static void* s_allocs[kMaxAllocs];
+static size_t s_nallocs = 0;
+
+static void* tracked_alloc(size_t n) {
+    if (s_nallocs >= kMaxAllocs) return nullptr;
+    void* p = psram_alloc(n);
+    if (p) s_allocs[s_nallocs++] = p;
+    return p;
+}
+
+static void free_tracked() {
+    for (size_t i = 0; i < s_nallocs; ++i) heap_caps_free(s_allocs[i]);
+    s_nallocs = 0;
+}
 
 static fc::Config default_config() {
     fc::Config c;
@@ -165,6 +200,19 @@ static fc::Config default_config() {
     c.min_frame_ms = CONFIG_ARCTIC_FAULT_CAPTURE_MIN_FRAME_MS;
     c.keyframe_s = CONFIG_ARCTIC_FAULT_CAPTURE_KEYFRAME_S;
     return c;
+}
+
+static void fail_init(const char* reason) {
+    s_reason = reason;
+    free_tracked();
+    if (s_lock) vSemaphoreDelete(s_lock);
+    if (s_dl_done) vSemaphoreDelete(s_dl_done);
+    if (s_snap_lock) vSemaphoreDelete(s_snap_lock);
+    s_lock = s_dl_done = s_snap_lock = nullptr;
+    s_otadata = nullptr;
+    s_dl = nullptr;
+    s_snap[0] = s_snap[1] = s_front = nullptr;
+    ESP_LOGE(TAG, "Fault capture unavailable: out of memory");
 }
 
 void init() {
@@ -186,45 +234,60 @@ void init() {
     }
     s_lock = xSemaphoreCreateMutex();
     s_dl_done = xSemaphoreCreateBinary();
-    void* sm = psram_alloc(sizeof(fc::Store));
-    void* rm = psram_alloc(sizeof(fc::FrameRing));
-    auto* slots = static_cast<fc::RingSlot*>(psram_alloc(sizeof(fc::RingSlot) * kRingSlots));
-    s_otadata = static_cast<uint8_t*>(psram_alloc(2 * 4096));
-    void* dm = psram_alloc(sizeof(Download));
-    if (!s_lock || !s_dl_done || !sm || !rm || !slots || !s_otadata || !dm) {
-        s_reason = "no_memory";
-        ESP_LOGE(TAG, "Fault capture unavailable: out of PSRAM");
+    s_snap_lock = xSemaphoreCreateMutex();
+    void* sm = tracked_alloc(sizeof(fc::Store));
+    void* rm = tracked_alloc(sizeof(fc::FrameRing));
+    auto* slots = static_cast<fc::RingSlot*>(tracked_alloc(sizeof(fc::RingSlot) * kRingSlots));
+    s_otadata = static_cast<uint8_t*>(tracked_alloc(2 * 4096));
+    void* dm = tracked_alloc(sizeof(Download));
+    s_snap[0] = static_cast<Snapshot*>(tracked_alloc(sizeof(Snapshot)));
+    s_snap[1] = static_cast<Snapshot*>(tracked_alloc(sizeof(Snapshot)));
+    if (!s_lock || !s_dl_done || !s_snap_lock || !sm || !rm || !slots || !s_otadata || !dm || !s_snap[0] ||
+        !s_snap[1]) {
+        fail_init("no_memory");
         return;
     }
-    s_ring = new (rm) fc::FrameRing();
-    s_ring->init(slots, kRingSlots);
+    fc::FrameRing* ring = new (rm) fc::FrameRing();
+    ring->init(slots, kRingSlots);
     s_dl = new (dm) Download();
     fc::Store* st = new (sm) fc::Store();
     s_flash.bind(static_cast<const esp_partition_t*>(part), (uint32_t)off);
     uint32_t boot_id = esp_random();
     if (!boot_id) boot_id = 1;
-    if (!st->init(&s_flash, &s_env, s_ring, default_config(), (uint32_t)(size / fc::kSectorSize), boot_id,
-                  psram_alloc)) {
-        s_reason = "no_memory";
-        ESP_LOGE(TAG, "Fault capture unavailable: out of PSRAM");
+    if (!st->init(&s_flash, &s_env, ring, default_config(), (uint32_t)(size / fc::kSectorSize), boot_id,
+                  tracked_alloc)) {
+        st->~Store();
+        fail_init("no_memory");
         return;
     }
-    s_store = st;
-    s_available = true;
+    size_t bytes = sizeof(fc::Store) + sizeof(fc::FrameRing) + sizeof(fc::RingSlot) * kRingSlots + 2 * 4096 +
+                   sizeof(Download) + 2 * sizeof(Snapshot);
     s_reason = nullptr;
-    ESP_LOGI(TAG, "Fault capture ready: %u KiB region, ring %u frames", (unsigned)(size / 1024),
-             (unsigned)kRingSlots);
+    Status& s0 = s_snap[0]->st;
+    s0.available = true;
+    s0.ready = false;
+    s0.recording = false;
+    s0.reason = "scanning";
+    s0.gate = fc::ota_gate_name(s_gate);
+    s0.usage.region_bytes = (uint32_t)size;
+    s0.ring_capacity = kRingSlots;
+    s_front = s_snap[0];
+    s_store = st;
+    s_ring = ring;   // last: the producer starts pushing from here on
+    ESP_LOGI(TAG, "Fault capture ready: %u KiB region, ring %u frames, %u KiB PSRAM in %u blocks + store tables",
+             (unsigned)(size / 1024), (unsigned)kRingSlots, (unsigned)(bytes / 1024), (unsigned)s_nallocs);
 }
 
 void set_writer_task(TaskHandle_t task) { s_writer = task; }
 
 void push_frame(uint8_t mask, bool connected, uint16_t base, uint16_t count, const uint16_t* regs) {
-    if (!s_ring) return;
-    s_ring->push(now_ms(), mask, connected, base, count, regs);
+    fc::FrameRing* r = s_ring;
+    if (!r) return;
+    r->push(now_ms(), mask, connected, base, count, regs);
 }
 
 void trip(uint16_t site) {
-    if (!s_store) return;
+    if (!s_store || !s_ring) return;
     s_store->trip(site, now_ms(), s_env.unix_now());
     TaskHandle_t w = s_writer;
     if (w) xTaskNotifyGive(w);
@@ -249,20 +312,63 @@ static fc::GateState evaluate_gate() {
     return fc::ota_gate_evaluate(in);
 }
 
+// Writer task, under s_lock: copy the store's state into the back buffer,
+// then swap it in under the snapshot lock (a pointer swap).
+static void publish(uint64_t now) {
+    Snapshot* back = s_front == s_snap[0] ? s_snap[1] : s_snap[0];
+    Status& s = back->st;
+    s = Status{};
+    s.available = true;
+    s.ready = s_store->scanned();
+    s.recording = s_store->gate_open();
+    if (!s.ready) s.reason = "scanning";
+    else if (!s_store->scan_complete()) s.reason = "scan_incomplete";
+    else if (!s.recording) s.reason = "ota_gate";
+    else s.reason = nullptr;
+    s.gate = fc::ota_gate_name(s_gate);
+    s.ring_capacity = s_ring->capacity();
+    s.producer_drops = s_ring->producer_drops();
+    s.usage = s_store->usage();
+    s.counters = s_store->counters();
+    s.next_id = s_store->next_id();
+    s.open = s_store->open_active();
+    const fc::Config& c = s_store->config();
+    s.pre_s = c.pre_s;
+    s.post_s = c.post_s;
+    s.frame_ms = c.min_frame_ms;
+    s.keyframe_s = c.keyframe_s;
+    s.writer_stack_free = s_stack_free;
+    back->n = s.ready ? s_store->list(back->files, fc::kMaxFiles) : 0;
+    xSemaphoreTake(s_snap_lock, portMAX_DELAY);
+    s_front = back;
+    xSemaphoreGive(s_snap_lock);
+    s_snap_at = now ? now : 1;
+}
+
 uint32_t service() {
     if (!s_store) return 60000;
     const uint64_t now = now_ms();
     uint32_t delay = 1000;
+    bool changed = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!s_store->scanned() && (time_mgr_is_synced() || now >= kScanAfterMs)) {
+    const bool rescan = s_store->scanned() && !s_store->scan_complete() && s_rescans < kMaxRescans &&
+                        now >= s_rescan_at;
+    if ((!s_store->scanned() && (time_mgr_is_synced() || now >= kScanAfterMs)) || rescan) {
         const int64_t t0 = esp_timer_get_time();
+        if (rescan) s_rescans++;
         s_store->scan(now);
         const fc::Usage u = s_store->usage();
         ESP_LOGI(TAG, "Scan: %u captures, %u KiB used, next id %u (%lld ms)", (unsigned)u.files,
                  (unsigned)(u.used_bytes / 1024), (unsigned)s_store->next_id(),
                  (long long)((esp_timer_get_time() - t0) / 1000));
+        if (!s_store->scan_complete()) {
+            s_rescan_at = now + kRescanMs;
+            ESP_LOGE(TAG, "Scan incomplete (%u read errors): captures are read-only this boot",
+                     (unsigned)s_store->counters().read_errors);
+        }
+        changed = true;
     }
-    if (s_store->scanned() && !s_store->gate_open() &&
+    if (s_store->scanned() && s_store->scan_complete() && !s_store->gate_open() &&
         (s_gate == fc::GateState::Unknown || (fc::ota_gate_retry(s_gate) && now >= s_gate_next))) {
         s_gate = evaluate_gate();
         s_gate_next = now + kGateRetryMs;
@@ -272,32 +378,55 @@ uint32_t service() {
         } else {
             ESP_LOGW(TAG, "Capture gate closed (%s)", fc::ota_gate_name(s_gate));
         }
+        changed = true;
     }
     delay = s_store->service(now);
-    xSemaphoreGive(s_lock);
     // The capture shares the telemetry writer's 4 KiB internal stack: report
     // its low-water mark each time it drops by 256 B (a handful of lines per boot).
     static uint32_t s_stack_logged = UINT32_MAX;
     const uint32_t free_now = (uint32_t)uxTaskGetStackHighWaterMark(nullptr);
+    s_stack_free = free_now;
     if (free_now + 256 <= s_stack_logged) {
         s_stack_logged = free_now;
         ESP_LOGI(TAG, "Writer stack low-water: %u bytes free", (unsigned)free_now);
     }
+    if (changed || now - s_snap_at >= (delay < 1000 ? kPublishBusyMs : 1000)) publish(now);
+    xSemaphoreGive(s_lock);
     return delay;
 }
 
 void serve_requests() {
-    if (!s_store || !s_dl_pending.load(std::memory_order_acquire)) return;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_dl->op == kOpDesc) {
-        fc::FileSummary sum;
-        s_dl->desc_ok = s_store->summary(s_dl->id, &sum, &s_dl->desc);
-    } else {
-        s_dl->result = s_store->dl_next(&s_dl->walk, s_dl->buf, &s_dl->len, &s_dl->flags);
+    if (!s_store || s_req.load(std::memory_order_acquire) == kReqIdle) return;
+    uint8_t st = s_req.load(std::memory_order_acquire);
+    if (st == kReqPending) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        switch (s_dl->op) {
+            case kOpBegin:
+                s_dl->begin_ok = s_store->dl_begin(s_dl->id, &s_dl->walk);
+                break;
+            case kOpDesc: {
+                fc::FileSummary sum;
+                s_dl->desc_ok = s_store->summary(s_dl->id, &sum, &s_dl->desc);
+                break;
+            }
+            default:
+                s_dl->result = s_store->dl_next(&s_dl->walk, s_dl->buf, &s_dl->len, &s_dl->flags);
+                break;
+        }
+        xSemaphoreGive(s_lock);
+        uint8_t expect = kReqPending;
+        if (s_req.compare_exchange_strong(expect, kReqDone, std::memory_order_acq_rel)) {
+            xSemaphoreGive(s_dl_done);
+            return;
+        }
+        st = expect;
     }
-    xSemaphoreGive(s_lock);
-    s_dl_pending.store(false, std::memory_order_release);
-    xSemaphoreGive(s_dl_done);
+    if (st == kReqAbandoned) {
+        // The requester gave up waiting and will not touch the slot again:
+        // free it here, after the last write into it.
+        s_req.store(kReqIdle, std::memory_order_release);
+        s_dl_busy.store(false, std::memory_order_release);
+    }
 }
 
 void shutdown() {
@@ -310,69 +439,100 @@ void shutdown() {
     xSemaphoreGive(s_lock);
 }
 
-Status status() {
+static Status unavailable_status() {
     Status s{};
-    s.available = s_available;
-    s.reason = s_reason;
+    s.available = false;
+    s.reason = s_reason ? s_reason : "unknown";
     s.gate = fc::ota_gate_name(s_gate);
-    s.ring_capacity = s_ring ? s_ring->capacity() : 0;
-    s.producer_drops = s_ring ? s_ring->producer_drops() : 0;
-    if (!s_store) return s;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s.usage = s_store->usage();
-    s.counters = s_store->counters();
-    s.next_id = s_store->next_id();
-    s.open = s_store->open_active();
-    const fc::Config& c = s_store->config();
-    s.pre_s = c.pre_s;
-    s.post_s = c.post_s;
-    s.frame_ms = c.min_frame_ms;
-    s.keyframe_s = c.keyframe_s;
-    xSemaphoreGive(s_lock);
     return s;
 }
 
-size_t list(fc::FileSummary* out, size_t max) {
-    if (!s_store) return 0;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    const size_t n = s_store->list(out, max);
-    xSemaphoreGive(s_lock);
+Status status() {
+    if (!s_store) return unavailable_status();
+    xSemaphoreTake(s_snap_lock, portMAX_DELAY);
+    const Status s = s_front->st;
+    xSemaphoreGive(s_snap_lock);
+    return s;
+}
+
+size_t list(fc::FileSummary* out, size_t max, Status* st) {
+    if (!s_store) {
+        if (st) *st = unavailable_status();
+        return 0;
+    }
+    xSemaphoreTake(s_snap_lock, portMAX_DELAY);
+    const size_t n = s_front->n < max ? s_front->n : max;
+    memcpy(out, s_front->files, n * sizeof(fc::FileSummary));
+    if (st) *st = s_front->st;
+    xSemaphoreGive(s_snap_lock);
     return n;
 }
 
-bool header(uint32_t id, fc::FileSummary* out, fc::Descriptor* desc) {
+bool header(uint32_t id, fc::FileSummary* out) {
     if (!s_store) return false;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    const bool ok = s_store->summary(id, out, desc);
-    xSemaphoreGive(s_lock);
-    return ok;
+    bool found = false;
+    xSemaphoreTake(s_snap_lock, portMAX_DELAY);
+    for (size_t i = 0; i < s_front->n; ++i) {
+        if (s_front->files[i].id == id) {
+            *out = s_front->files[i];
+            found = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_snap_lock);
+    return found;
 }
 
-Download* dl_begin(uint32_t id) {
-    if (!s_store) return nullptr;
-    bool expect = false;
-    if (!s_dl_busy.compare_exchange_strong(expect, true)) return nullptr;
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    const bool ok = s_store->dl_begin(id, &s_dl->walk);
-    xSemaphoreGive(s_lock);
-    if (!ok) {
-        s_dl_busy.store(false);
+// Hands the request in d->op to the writer task and waits (bounded). On a
+// timeout the request is abandoned: the writer frees the slot when it gets
+// to it, and the caller must stop using `d` (dl_end only).
+static bool proxy(Download* d, uint8_t op) {
+    if (!d || !s_writer || d->abandoned) return false;
+    d->op = op;
+    xSemaphoreTake(s_dl_done, 0);   // clear a stale completion
+    s_req.store(kReqPending, std::memory_order_release);
+    xTaskNotifyGive(s_writer);
+    if (xSemaphoreTake(s_dl_done, pdMS_TO_TICKS(kDownloadWaitMs)) == pdTRUE) {
+        s_req.store(kReqIdle, std::memory_order_release);
+        return true;
+    }
+    uint8_t expect = kReqPending;
+    if (s_req.compare_exchange_strong(expect, kReqAbandoned, std::memory_order_acq_rel)) {
+        d->abandoned = true;
+        return false;
+    }
+    // Completed just as the wait ran out.
+    xSemaphoreTake(s_dl_done, 0);
+    s_req.store(kReqIdle, std::memory_order_release);
+    return true;
+}
+
+Download* dl_begin(uint32_t id, BeginResult* why) {
+    *why = BeginResult::NotFound;
+    if (!s_store) {
+        *why = BeginResult::Unavailable;
         return nullptr;
     }
-    xSemaphoreTake(s_dl_done, 0);   // clear a stale completion
+    bool expect = false;
+    if (!s_dl_busy.compare_exchange_strong(expect, true)) {
+        *why = BeginResult::Busy;
+        return nullptr;
+    }
     s_dl->id = id;
+    s_dl->abandoned = false;
+    s_dl->begin_ok = false;
     s_dl->desc_ok = false;
+    if (!proxy(s_dl, kOpBegin)) {
+        *why = BeginResult::Busy;
+        dl_end(s_dl);
+        return nullptr;
+    }
+    if (!s_dl->begin_ok) {
+        dl_end(s_dl);
+        return nullptr;
+    }
+    *why = BeginResult::Ok;
     return s_dl;
-}
-
-// Hands the request in d->op to the writer task and waits for it.
-static bool proxy(Download* d, uint8_t op) {
-    if (!d || !s_writer) return false;
-    d->op = op;
-    s_dl_pending.store(true, std::memory_order_release);
-    xTaskNotifyGive(s_writer);
-    // On a timeout the writer may still complete it; dl_end waits for that.
-    return xSemaphoreTake(s_dl_done, pdMS_TO_TICKS(kDownloadWaitMs)) == pdTRUE;
 }
 
 bool dl_fw(Download* d, char* out, size_t n) {
@@ -390,21 +550,19 @@ bool dl_fw(Download* d, char* out, size_t n) {
 }
 
 fc::Store::Step dl_next(Download* d, const uint8_t** data, uint16_t* len, uint8_t* flags) {
-    if (!proxy(d, kOpNext)) return fc::Store::Step::Fail;
+    if (!proxy(d, kOpNext)) return fc::Store::Step::ReadError;
     *data = d->buf;
     *len = d->len;
     *flags = d->flags;
     return d->result;
 }
 
+bool dl_abandoned(const Download* d) { return d && d->abandoned; }
+
 void dl_end(Download* d) {
     if (!d) return;
-    for (int i = 0; i < 50 && s_dl_pending.load(std::memory_order_acquire); ++i) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    if (s_dl_pending.load()) return;   // writer wedged: keep the slot rather than race it
-    xSemaphoreTake(s_dl_done, 0);
-    s_dl_busy.store(false);
+    if (d->abandoned) return;   // the writer releases the slot once it is done with it
+    s_dl_busy.store(false, std::memory_order_release);
 }
 
 const char* code_name(uint16_t site) {

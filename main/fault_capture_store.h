@@ -50,6 +50,7 @@ constexpr size_t kMaxCodeKeys = 8;
 constexpr size_t kOpQueue = 16;
 constexpr size_t kTripQueue = 32;
 constexpr uint32_t kMinFrameIntervalMs = 1000;
+constexpr uint32_t kFrameJitterMs = 50;
 
 struct Config {
     uint32_t pre_s = 300;
@@ -79,6 +80,8 @@ struct Counters {
     uint32_t ring_overruns = 0;
     uint32_t trip_queue_drops = 0;
     uint32_t op_errors = 0;
+    uint32_t read_errors = 0;            // flash reads that failed (scan, walk)
+    uint32_t region_ops = 0;             // writes + erases issued to the region
 };
 
 struct FileSummary {
@@ -99,7 +102,8 @@ struct FileSummary {
     uint32_t pre_s;
     uint32_t post_s;
     uint16_t sectors;
-    uint8_t episode;           // EpisodeRole bits
+    uint8_t role;              // kEpisodeFirst / kEpisodeLatest in any of its codes' episodes
+    uint32_t episode;          // episode id for the file's own code: the id of its first file
     bool newest;               // newest file of some code
     uint32_t nrecords;         // trip records (trigger + extend/marker/suppressed)
     uint64_t base_mono;        // descriptor time base (first frame's dt origin)
@@ -124,6 +128,11 @@ struct CodeKeys {
     uint8_t code;
     Key first;
     Key last;
+    // computed per code by compute_roles():
+    uint8_t role;              // kEpisodeFirst / kEpisodeLatest within this code's episode
+    bool prot;                 // this code's episode holds its newest file or an open file
+    bool mid_ok;               // deleting the file keeps this code's episode in one piece
+    uint32_t episode;          // id of the first file of this code's episode
 };
 
 struct FileInfo {
@@ -140,7 +149,7 @@ struct FileInfo {
     uint8_t nkeys;
     uint8_t nrecords;
     uint8_t sync_next_slot;    // first slot not known to be used; kSyncSlots = none left
-    uint8_t role;              // computed: kEpisodeFirst / kEpisodeLatest
+    uint8_t role;              // computed: OR of the per-code roles
     bool newest;               // computed
     bool sync_pending;
     uint16_t site;
@@ -180,8 +189,13 @@ public:
 
     // Opens the gate (latched for the boot). Until then nothing in the region
     // is written or erased and trips are counted as gate_dropped.
+    // Refused (stays closed) after an incomplete scan: a sector whose
+    // ownership could not be read is never written, erased or reused.
     void open_gate(uint64_t now_mono);
     bool gate_open() const { return gate_open_; }
+    // False when a flash read failed during the scan: the store is then
+    // read-only for the boot unless a later scan() completes.
+    bool scan_complete() const { return scan_ok_; }
 
     // Lock-free; safe from the state task while service() runs.
     void trip(uint16_t site, uint64_t t_mono, uint32_t unix_s);
@@ -221,7 +235,9 @@ public:
         uint8_t last_flags;
         Decoder dec;
     };
-    enum class Step { Chunk, End, Fail, Gone };
+    // Fail = the data does not verify (damage); ReadError = the flash read
+    // failed (nothing is concluded about the file).
+    enum class Step { Chunk, End, Fail, Gone, ReadError };
 
     // Download: begin at the file's verified prefix; each next() returns one
     // verified chunk in `buf` (>= kSectorSize bytes). A new verification
@@ -237,9 +253,16 @@ public:
     uint32_t open_file_id() const { return o_ && o_->active ? o_->file_id : 0; }
     bool code_latched(uint8_t code) const { return codes_[code].latched; }
     uint8_t code_starts(uint8_t code) const { return codes_[code].nstarts; }
+    bool sector_dying(uint16_t s) const { return s < nsectors_ && sec_[s].state == kSecDying; }
+    bool sector_bad(uint16_t s) const { return s < nsectors_ && sec_[s].state == kSecBad; }
+    bool sector_owned_by(uint16_t s, uint32_t id) const {
+        return s < nsectors_ && sec_[s].state == kSecOwned && sec_[s].file_id == id;
+    }
 
 private:
-    enum SecState : uint8_t { kSecUnknown = 0, kSecErased, kSecDirty, kSecOwned };
+    // Dying: deleted in RAM, its identity not yet durably cleared (never
+    // reused this boot). Bad: unreadable at scan (never written or erased).
+    enum SecState : uint8_t { kSecUnknown = 0, kSecErased, kSecDirty, kSecOwned, kSecDying, kSecBad };
     struct SecInfo {
         uint8_t state;
         uint8_t kind;
@@ -250,10 +273,15 @@ private:
     // Deletion steps run ahead of every queued op: tomb the head, zero the
     // head identity, zero each data sector's identity. A later erase of the
     // same sector is always queued after (sectors turn dirty only here).
-    enum KillWhat : uint8_t { kKillTomb = 1, kKillZero };
+    // A data sector turns dirty only once its identity is zeroed, and only
+    // after the head is durably dead (tomb or zeroed identity); if neither
+    // head write lands, the file's sectors stay Dying and it reappears
+    // intact at the next boot.
+    enum KillWhat : uint8_t { kKillTomb = 1, kKillZeroHead, kKillZero };
     struct Kill {
         uint16_t sector;
         uint8_t what;
+        uint32_t file_id;
     };
     enum AppendWhat : uint8_t { kWhatFrame = 0, kWhatGap, kWhatMark };
     enum OpDone : uint8_t {
@@ -341,7 +369,8 @@ private:
     bool evict_one(uint64_t now_mono);
     void delete_file(FileInfo* f);
     bool expire(uint64_t now_mono);
-    void push_kill(uint16_t sector, uint8_t what);
+    void push_kill(uint16_t sector, uint8_t what, uint32_t file_id);
+    void run_kill(const Kill& k);
     int alloc_sector(uint64_t now_mono);
 
     // scan helpers
@@ -385,7 +414,11 @@ private:
     uint32_t next_id_ = 1;
     uint32_t alloc_cursor_ = 0;
     bool scanned_ = false;
+    bool scan_ok_ = true;
     bool gate_open_ = false;
+    // Deletion in progress (kills of one file are contiguous).
+    uint32_t kill_file_ = 0;
+    bool kill_head_dead_ = false;
     uint64_t gate_open_mono_ = 0;
     uint64_t last_housekeeping_ = 0;
     uint64_t last_expiry_ = 0;
@@ -417,7 +450,9 @@ private:
         uint8_t file_kind;
         uint8_t pad;
     };
-    static constexpr size_t kLimRecs = 1024;
+    // Every trip record the region can hold (256 files x 64), so the
+    // rebuild never depends on scan order. 128 KiB of PSRAM.
+    static constexpr size_t kLimRecs = kMaxFiles * kMaxTripRecords;
     LimRec* lim_ = nullptr;
     CodeState codes_[kCodeBuckets] = {};
     Counters counters_;

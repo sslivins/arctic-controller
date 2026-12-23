@@ -31,7 +31,7 @@ struct RingSlot {
     uint8_t connected;
     uint16_t base;
     uint16_t count;
-    uint16_t pad2;
+    uint16_t after_drop;         // a frame was dropped just before this one
     uint16_t regs[kMaxRegs];
 };
 
@@ -72,6 +72,9 @@ public:
         s.connected = connected ? 1 : 0;
         s.base = base;
         s.count = count;
+        // The drop is attributed to this frame (the next one stored), so the
+        // writer can record the missing sample where it happened.
+        s.after_drop = pending_gap_.exchange(false, std::memory_order_relaxed) ? 1 : 0;
         memcpy(s.regs, regs, count * sizeof(uint16_t));
         s.tag.store((seq << 2) | kReady, std::memory_order_release);
         head_.store(seq + 1, std::memory_order_release);
@@ -105,6 +108,7 @@ public:
         out->connected = s.connected != 0;
         out->base = s.base;
         out->count = s.count;
+        out->after_drop = s.after_drop != 0;
         memcpy(out->regs, s.regs, s.count * sizeof(uint16_t));
         s.tag.store((seq << 2) | kReady, std::memory_order_release);
         return Read::Ok;

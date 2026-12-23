@@ -70,6 +70,9 @@ bool slow_request_on_worker(void);
  *        check it between chunks and give up, so the stop is not held up.
  */
 bool slow_request_aborting(void);
+// True when another request is queued behind the running one. Long handlers
+// (fault capture downloads) use it to give the worker back.
+bool slow_request_waiting(void);
 
 /**
  * @brief Take the LVGL display lock from the worker, giving up if the

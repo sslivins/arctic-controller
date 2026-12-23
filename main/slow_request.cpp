@@ -127,6 +127,11 @@ bool slow_request_aborting(void)
     return s_abort.load();
 }
 
+bool slow_request_waiting(void)
+{
+    return s_queue != nullptr && uxQueueMessagesWaiting(s_queue) > 0;
+}
+
 bool slow_request_display_lock(void)
 {
     while (!bsp_display_lock(100)) {

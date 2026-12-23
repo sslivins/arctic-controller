@@ -230,6 +230,7 @@ struct RegFrame {
     bool connected;
     uint16_t base;
     uint16_t count;
+    bool after_drop;           // the producer dropped at least one frame just before this one
     uint16_t regs[kMaxRegs];
 };
 

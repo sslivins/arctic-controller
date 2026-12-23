@@ -935,17 +935,29 @@ paths:
                         type: integer
                         minimum: 0
                       telemetry_retention_days:
-                        type: integer
+                        type: number
                         minimum: 0
+                        description: Telemetry span this partition table holds, in days (one decimal).
                   fault_capture:
                     type: object
                     properties:
                       available:
                         type: boolean
+                        description: Capture is supported here (current partition table, memory allocated).
+                      ready:
+                        type: boolean
+                        description: The capture region has been scanned (captures can be listed).
+                      recording:
+                        type: boolean
+                        description: New faults are being written (the write gate is open).
                       reason:
                         type: string
                         nullable: true
-                        description: Why capture is unavailable (`partition_table` on a legacy table, `history_unavailable`, `no_memory`, `not_initialized`), else null.
+                        description: >-
+                          Why capture is not recording: `partition_table` on a legacy table,
+                          `history_unavailable`, `no_memory`, `not_initialized`, `scanning`,
+                          `scan_incomplete` (unreadable flash: read-only this boot) or `ota_gate`;
+                          null while recording.
                       gate:
                         type: string
                         description: >-
@@ -3378,7 +3390,7 @@ paths:
                     description: Seconds between samples (30)
                   retention_days:
                     type: integer
-                    description: Days of history retained (14)
+                    description: Whole days of history this partition table retains (14 legacy, 31 current)
                   samples:
                     type: array
                     description: Samples in ascending time order
@@ -4928,12 +4940,22 @@ paths:
                 properties:
                   available:
                     type: boolean
+                  ready:
+                    type: boolean
+                    description: The region scan has finished.
+                  recording:
+                    type: boolean
+                    description: New faults are being written.
                   reason:
                     type: string
                     nullable: true
+                    description: Why not recording (see `/api/info` `fault_capture.reason`).
                   gate:
                     type: string
-                    description: Write gate state; `open` once the running image is committed.
+                    description: >-
+                      Write gate state: `unknown` (not evaluated yet); `usb_initial`
+                      or `valid` (open); `pending_verify`, `ota_state`,
+                      `otadata_corrupt`, `otadata_error` or `otadata_mismatch` (closed).
                   region:
                     type: object
                     properties:
@@ -4950,6 +4972,12 @@ paths:
                   ring_overruns: {type: integer, minimum: 0}
                   trip_queue_drops: {type: integer, minimum: 0}
                   op_errors: {type: integer, minimum: 0}
+                  read_errors: {type: integer, minimum: 0}
+                  region_ops:
+                    type: integer
+                    minimum: 0
+                    description: Flash writes and erases in the capture region since boot.
+                  writer_stack_free: {type: integer, minimum: 0}
                   config:
                     type: object
                     properties:
@@ -5060,7 +5088,7 @@ paths:
                       reason:
                         type: string
                         nullable: true
-                        enum: [damaged, evicted, timeout, aborted, null]
+                        enum: [damaged, evicted, timeout, aborted, preempted, read_error, null]
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -5076,7 +5104,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: Fault capture is unavailable on this unit (legacy partition table)
+          description: >-
+            Fault capture is unavailable on this unit (legacy partition table:
+            `available` false with a `reason`), or busy (still scanning, or
+            another download is running: `Retry-After` is set, Error body).
+          headers:
+            Retry-After:
+              schema: {type: integer}
           content:
             application/json:
               schema:
@@ -5084,6 +5118,7 @@ paths:
                 properties:
                   available: {type: boolean}
                   reason: {type: string}
+                  error: {type: string}
   /api/heatpump/fault-notice/clear:
     post:
       tags:
@@ -6346,7 +6381,9 @@ components:
         synced: {type: boolean}
         episode:
           type: integer
-          description: Episode number (captures of one fault code close together in time).
+          description: >-
+            Episode id: the id of the first capture of this fault code's
+            episode (captures of one code less than 60 minutes apart).
         newest:
           type: boolean
           description: Newest capture of its fault code (protected from eviction).

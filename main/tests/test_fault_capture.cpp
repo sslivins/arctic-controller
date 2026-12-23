@@ -59,17 +59,28 @@ struct NorFlash : Flash {
     bool dead = false;
     long violations = 0;      // writes that needed a 0 -> 1 transition
     long fail_write_at = -1;  // this write op returns false (no power cut)
+    long fail_read_sector = -1;   // reads touching this sector fail
+    bool writes_fail = false;     // every write/erase returns false (nothing lands)
+    long failed_writes = 0;
 
     explicit NorFlash(uint32_t sectors) : mem((size_t)sectors * kSectorSize, 0xFF) {}
 
     bool read(uint32_t off, void* dst, size_t n) override {
         if (off + n > mem.size()) return false;
+        if (fail_read_sector >= 0 && n > 0 && (long)(off / kSectorSize) <= fail_read_sector &&
+            (long)((off + n - 1) / kSectorSize) >= fail_read_sector) {
+            return false;
+        }
         std::memcpy(dst, mem.data() + off, n);
         return true;
     }
     bool write(uint32_t off, const void* src, size_t n) override {
         if (dead) return true;
         if (off + n > mem.size()) return false;
+        if (writes_fail) {
+            failed_writes++;
+            return false;
+        }
         const long me = ops++;
         if (me == fail_write_at) return false;
         const uint8_t* s = static_cast<const uint8_t*>(src);
@@ -88,6 +99,10 @@ struct NorFlash : Flash {
     bool erase_sector(uint32_t sector) override {
         if (dead) return true;
         if ((size_t)(sector + 1) * kSectorSize > mem.size()) return false;
+        if (writes_fail) {
+            failed_writes++;
+            return false;
+        }
         const long me = ops++;
         size_t len = kSectorSize;
         if (me == cut_at) {
@@ -163,11 +178,12 @@ struct Rig {
     std::unique_ptr<Store> st;
     uint64_t now = 0;
     uint32_t boot_id;
+    bool bus = true;          // false: the bus is out, no frames are pushed
 
     Rig(NorFlash* f, TestEnv* e, const Config& cfg, uint32_t boot, bool open = true,
-        uint64_t start_ms = 1000)
-        : flash(f), env(e), slots(new RingSlot[512]), st(new Store()), now(start_ms), boot_id(boot) {
-        ring.init(slots.get(), 512);
+        uint64_t start_ms = 1000, uint32_t ring_slots = 512)
+        : flash(f), env(e), slots(new RingSlot[ring_slots]), st(new Store()), now(start_ms), boot_id(boot) {
+        ring.init(slots.get(), ring_slots);
         const bool ok = st->init(flash, env, &ring, cfg, (uint32_t)(flash->mem.size() / kSectorSize),
                                  boot, test_alloc);
         CHECK(ok);
@@ -188,7 +204,7 @@ struct Rig {
     void run(uint64_t until, const std::vector<std::pair<uint64_t, uint16_t>>& trips = {}) {
         while (now < until && !flash->dead) {
             now += 1000;
-            push(now);
+            if (bus) push(now);
             for (const auto& t : trips) {
                 if (t.first == now) st->trip(t.second, now, env->unix_s ? env->unix_s : 0);
             }
@@ -218,6 +234,8 @@ struct Download {
     bool first_is_key = false;
     uint64_t first_t = 0;
     uint64_t last_t = 0;
+    std::vector<uint64_t> times;                       // register frames
+    std::vector<std::pair<uint64_t, uint8_t>> gap_at;  // (t_ms, reason)
 };
 
 Download download(Store& st, uint32_t id) {
@@ -252,6 +270,7 @@ Download download(Store& st, uint32_t id) {
                 d.frames++;
                 if (!d.first_t) d.first_t = f.t_ms;
                 d.last_t = f.t_ms;
+                d.times.push_back(f.t_ms);
                 const uint64_t t = (f.t_ms + 500) / 1000 * 1000;
                 if (f.count != kRegs) d.mismatches++;
                 for (uint16_t i = 0; i < f.count && i < kRegs; ++i) {
@@ -262,6 +281,7 @@ Download download(Store& st, uint32_t id) {
                 }
             } else if (f.kind == kFrameGap) {
                 d.gaps++;
+                d.gap_at.push_back({f.t_ms, f.gap_reason});
             } else {
                 d.markers++;
             }
@@ -610,10 +630,21 @@ void test_ota_gate() {
           GateState::PendingVerify);
     // A rollback: the newer entry is aborted, we run the older slot -> mismatch.
     CHECK(gate(true, false, entry(3, kOtaImgValid), entry(2, kOtaImgAborted), 0) == GateState::Valid);
-    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgAborted), 0) ==
+    // A newer rejected (ABORTED / INVALID) record never selects: like the
+    // bootloader, the older valid entry decides, so a failed OTA doesn't
+    // shadow the committed slot we run.
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgAborted), 0) == GateState::Valid);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgInvalid), 0) == GateState::Valid);
+    CHECK(gate(true, false, entry(2, kOtaImgInvalid), entry(3, kOtaImgValid), 0) == GateState::Valid);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgAborted), 1) ==
           GateState::OtadataMismatch);
-    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgAborted), 1) == GateState::OtaState);
-    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgInvalid), 1) == GateState::OtaState);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgInvalid), 1) ==
+          GateState::OtadataMismatch);
+    CHECK(gate(true, false, entry(3, kOtaImgInvalid), entry(2, kOtaImgValid), 1) == GateState::Valid);
+    // Only rejected records left: closed.
+    CHECK(gate(true, false, entry(1, kOtaImgAborted), entry(2, kOtaImgInvalid), 0) == GateState::OtaState);
+    CHECK(gate(true, false, entry(1, kOtaImgAborted), E, 0) == GateState::OtaState);
+    CHECK(!ota_entry_selectable(entry(2, kOtaImgAborted)) && ota_entry_valid(entry(2, kOtaImgAborted)));
     // A corrupt CRC on the newer entry falls back to the older one.
     OtaSelectEntry bad = entry(2, kOtaImgValid);
     bad.crc ^= 1;
@@ -656,7 +687,8 @@ void test_full_capture_round_trips_and_survives_reboot() {
         CHECK(f.frames >= 598 && f.frames <= 602);
         CHECK(f.trip_unix != 0);
         CHECK(f.nrecords == 1);
-        CHECK(f.newest && (f.episode & kEpisodeFirst) && (f.episode & kEpisodeLatest));
+        CHECK(f.newest && (f.role & kEpisodeFirst) && (f.role & kEpisodeLatest));
+        CHECK(f.episode == f.id);
         Download d = download(*rig.st, id);
         CHECK(d.last == Store::Step::End);
         CHECK(d.mismatches == 0);
@@ -818,9 +850,11 @@ void test_eviction_keeps_episode_ends_and_newest() {
     CHECK(files.size() == 4);
     if (files.size() != 4) return;
     const uint32_t first = files[0].id, mid1 = files[1].id, mid2 = files[2].id, last = files[3].id;
-    CHECK(files[0].episode == kEpisodeFirst);
-    CHECK(files[1].episode == 0 && files[2].episode == 0);
-    CHECK(files[3].episode == kEpisodeLatest && files[3].newest);
+    CHECK(files[0].role == kEpisodeFirst);
+    CHECK(files[1].role == 0 && files[2].role == 0);
+    CHECK(files[3].role == kEpisodeLatest && files[3].newest);
+    // The episode id is the id of its first file.
+    for (const auto& f : files) CHECK(f.episode == first);
     // Code 9: separate episodes until the region is full several times over.
     std::vector<std::pair<uint64_t, uint16_t>> trips;
     for (uint64_t t = 400; t < 4000; t += 150) trips.push_back({t * 1000, 9});
@@ -839,7 +873,11 @@ void test_eviction_keeps_episode_ends_and_newest() {
     }
     CHECK(prev_evictions > 0);
     CHECK(mid_went_first);
-    CHECK(rig.st->file_by_id(mid1) == nullptr && rig.st->file_by_id(mid2) == nullptr);
+    // mid1 goes; mid2 then bridges first (40 s) and last (160 s), 120 s >=
+    // quiet apart, so deleting it would split an episode that holds code 6's
+    // newest file: it stays.
+    CHECK(rig.st->file_by_id(mid1) == nullptr && rig.st->file_by_id(mid2) != nullptr);
+    CHECK(rig.st->file_by_id(first) != nullptr);
     // The newest file of every code is never evicted.
     files = rig.files();
     bool newest6 = false, newest9 = false;
@@ -1021,6 +1059,303 @@ void test_bit_rot_is_detected_on_download() {
     CHECK(rb.size() == 1 && rb[0].damaged && !rb[0].complete);
 }
 
+// Review #429 finding 3: a sector whose ownership can't be read is never
+// written, erased or reused; the gate stays closed until a scan completes.
+void test_unreadable_sector_keeps_the_store_read_only() {
+    NorFlash flash(64);
+    TestEnv env;
+    Config cfg = small_cfg();
+    uint32_t id = 0;
+    uint16_t head = 0;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(100 * 1000, {{30 * 1000, 6}});
+        auto files = rig.files();
+        CHECK(files.size() == 1);
+        if (files.empty()) return;
+        id = files[0].id;
+        head = rig.st->file_by_id(id)->head;
+    }
+    for (int which = 0; which < 2; ++which) {
+        // 0: an erased sector far from the file; 1: the file's head.
+        flash.fail_read_sector = which == 0 ? 50 : head;
+        const long ops = flash.ops;
+        Rig rig(&flash, &env, cfg, 2 + which);
+        CHECK(!rig.st->scan_complete());
+        CHECK(!rig.st->gate_open());
+        CHECK(rig.st->counters().read_errors > 0);
+        CHECK(rig.st->sector_bad((uint16_t)flash.fail_read_sector));
+        rig.run(rig.now + 80 * 1000, {{rig.now + 20 * 1000, 7}});
+        CHECK(flash.ops == ops);   // nothing written or erased
+        CHECK(rig.st->counters().gate_dropped == 1);
+        // The readable file is still listed when its head was readable.
+        CHECK((rig.st->file_by_id(id) != nullptr) == (which == 0));
+        // Once reads work again, a rescan completes and the gate can open.
+        flash.fail_read_sector = -1;
+        rig.st->scan(rig.now);
+        CHECK(rig.st->scan_complete());
+        rig.st->open_gate(rig.now);
+        CHECK(rig.st->gate_open());
+        auto files = rig.files();
+        CHECK(files.size() == 1 && !files.empty() && files[0].id == id && files[0].complete);
+    }
+}
+
+// Review #429 finding 3: a deletion whose head writes don't land leaves the
+// file's sectors Dying (not reused this boot), and the file comes back whole
+// at the next boot.
+void test_failed_delete_keeps_the_file_and_its_sectors() {
+    NorFlash flash(64);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.expiry_s = 1000;
+    uint32_t a = 0, b = 0;
+    uint16_t head_a = 0;
+    uint32_t frames_a = 0;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(100 * 1000, {{30 * 1000, 6}});
+        rig.run(700 * 1000, {{600 * 1000, 9}});   // a neighbour that must stay untouched
+        auto files = rig.files();
+        CHECK(files.size() == 2);
+        if (files.size() != 2) return;
+        a = files[0].id;
+        b = files[1].id;
+        frames_a = files[0].frames;
+        head_a = rig.st->file_by_id(a)->head;
+        // Expire only A (the expiry pass runs once a minute), with every
+        // write failing.
+        env.unix_s += 340;
+        flash.writes_fail = true;
+        rig.run(rig.now + 70 * 1000);
+        CHECK(rig.st->file_by_id(a) == nullptr);
+        CHECK(rig.st->file_by_id(b) != nullptr);
+        CHECK(flash.failed_writes >= 2);
+        CHECK(rig.st->sector_dying(head_a));
+        // Writes work again: a new capture never takes A's sectors.
+        flash.writes_fail = false;
+        cfg.expiry_s = 1000000;
+        rig.st->set_config(cfg);
+        rig.run(rig.now + 80 * 1000, {{rig.now + 30 * 1000, 7}});
+        CHECK(rig.st->sector_dying(head_a));
+        for (const auto& f : rig.files()) {
+            CHECK(rig.st->file_by_id(f.id)->head != head_a);
+            Download d = download(*rig.st, f.id);
+            CHECK(d.last == Store::Step::End && d.mismatches == 0);
+        }
+    }
+    Rig rig(&flash, &env, cfg, 2);
+    const FileInfo* fa = rig.st->file_by_id(a);
+    CHECK(fa != nullptr);
+    if (!fa) return;
+    CHECK(fa->complete && !fa->damaged);
+    Download d = download(*rig.st, a);
+    CHECK(d.last == Store::Step::End && d.mismatches == 0 && d.frames == frames_a);
+    Download db = download(*rig.st, b);
+    CHECK(db.last == Store::Step::End && db.mismatches == 0);
+}
+
+// Review #429 finding 3: a commit whose length ends inside a chunk never
+// hands out the chunk; the neighbour is untouched.
+void test_commit_bound_inside_a_chunk_fails_the_walk() {
+    NorFlash flash(64);
+    TestEnv env;
+    Config cfg = small_cfg();
+    uint32_t a = 0, b = 0;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(100 * 1000, {{30 * 1000, 6}});
+        rig.run(200 * 1000, {{150 * 1000, 9}});
+        auto files = rig.files();
+        CHECK(files.size() == 2);
+        if (files.size() != 2) return;
+        a = files[0].id;
+        b = files[1].id;
+        // Rewrite A's commit record (a fake flash: bits may be set) with a
+        // length 1 byte short, sealed so it verifies.
+        const size_t at = (size_t)rig.st->file_by_id(a)->head * kSectorSize + kHeadCommitOff;
+        CommitRecord c;
+        std::memcpy(&c, flash.mem.data() + at, sizeof(c));
+        CHECK(commit_valid(c));
+        c.payload_bytes -= 1;
+        seal_commit(&c);
+        std::memcpy(flash.mem.data() + at, &c, sizeof(c));
+    }
+    Rig rig(&flash, &env, cfg, 2);
+    auto files = rig.files();
+    CHECK(files.size() == 2);
+    const FileInfo* fa = rig.st->file_by_id(a);
+    CHECK(fa && fa->damaged && !fa->complete);
+    if (fa) {
+        Download d = download(*rig.st, a);
+        CHECK(d.mismatches == 0);
+        CHECK(d.bytes < fa->payload_bytes);   // never past the committed length
+    }
+    Download db = download(*rig.st, b);
+    CHECK(db.last == Store::Step::End && db.mismatches == 0);
+}
+
+// Review #429 finding 6: overlapping episodes with a marker-only code and
+// unsynced keys. Eviction never splits an episode that holds a newest file.
+void test_eviction_never_splits_a_protected_episode() {
+    NorFlash flash(24);
+    TestEnv env;   // unsynced: keys are boot-relative
+    Config cfg = small_cfg();
+    cfg.pre_s = 10;
+    cfg.post_s = 10;
+    cfg.quiet_s = 100;
+    Rig rig(&flash, &env, cfg, 1);
+    // Code 6 episode A, B, C (40 s apart); a code 8 marker lands in B only.
+    rig.run(200 * 1000, {{40 * 1000, 6}, {80 * 1000, 6}, {85 * 1000, 8}, {120 * 1000, 6}});
+    auto files = rig.files();
+    CHECK(files.size() == 3);
+    if (files.size() != 3) return;
+    const uint32_t A = files[0].id, B = files[1].id, C = files[2].id;
+    for (const auto& f : files) CHECK(f.episode == A);
+    CHECK(files[1].role != 0);   // B is code 8's whole episode
+    CHECK(files[1].newest);
+    // Code 9 episodes until the region has wrapped several times.
+    for (uint64_t t = 400; t < 5000; t += 150) rig.run((t + 60) * 1000, {{t * 1000, 9}});
+    CHECK(rig.st->counters().early_evictions > 0);
+    CHECK(rig.st->file_by_id(A) && rig.st->file_by_id(B) && rig.st->file_by_id(C));
+    // Episode ids are durable: a reboot computes the same ones.
+    Rig again(&flash, &env, cfg, 2);
+    for (const auto& f : again.files()) {
+        if (f.id == A || f.id == B || f.id == C) CHECK(f.episode == A);
+    }
+}
+
+// Review #429 finding 6: the limiter rebuild sees every trip record, not the
+// first 1024 in index order.
+void test_limiter_rebuild_past_1024_records() {
+    NorFlash flash(256);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.max_full_starts = 1;
+    cfg.quiet_s = 7200;
+    cfg.rate_window_s = 7200;
+    cfg.extend_cap_s = 3600;
+    cfg.post_s = 5;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        uint64_t t = 20;
+        for (int i = 0; i < 20; ++i) {
+            std::vector<std::pair<uint64_t, uint16_t>> trips;
+            trips.push_back({t * 1000, (uint16_t)(10 + i)});
+            for (int k = 1; k < 60; ++k) trips.push_back({(t + k) * 1000, 31});
+            rig.run((t + 80) * 1000, trips);
+            t += 100;
+        }
+        size_t recs = 0;
+        for (const auto& f : rig.files()) recs += f.nrecords;
+        CHECK(recs > 1024);
+        rig.run((t + 60) * 1000, {{t * 1000, 6}});
+        rig.run((t + 160) * 1000, {{(t + 100) * 1000, 6}});
+        CHECK(rig.st->code_latched(6));
+        std::printf("  limiter rebuild: %zu trip records before the P06 pair\n", recs);
+    }
+    Rig rig(&flash, &env, cfg, 2);
+    CHECK(rig.st->code_latched(6));
+}
+
+// Review #429 finding 7: after a ring overrun the writer resumes at the
+// oldest frame still in the ring (nothing it could have kept is skipped).
+void test_overrun_resumes_at_the_oldest_frame() {
+    NorFlash flash(64);
+    TestEnv env;
+    Config cfg = small_cfg();
+    cfg.pre_s = 5;
+    cfg.post_s = 100;
+    Rig rig(&flash, &env, cfg, 1, true, 1000, 16);
+    rig.run(40 * 1000, {{30 * 1000, 6}});
+    // The writer stalls for 40 frames (ring of 16).
+    for (int i = 0; i < 40; ++i) {
+        rig.now += 1000;
+        rig.push(rig.now);
+    }
+    // The next run() step pushes one more frame before the writer runs, so
+    // the oldest frame still in the ring is then stall_end - 14 s.
+    const uint64_t oldest = rig.now - 14 * 1000;
+    rig.run(200 * 1000);
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.empty()) return;
+    Download d = download(*rig.st, files[0].id);
+    CHECK(d.last == Store::Step::End && d.mismatches == 0);
+    CHECK(d.gap_at.size() == 1);
+    if (d.gap_at.size() != 1) return;
+    CHECK(d.gap_at[0].second == kGapRingOverrun);
+    auto it = std::upper_bound(d.times.begin(), d.times.end(), d.gap_at[0].first);
+    CHECK(it != d.times.end());
+    if (it != d.times.end()) {
+        const uint64_t resumed = (*it + 500) / 1000 * 1000;
+        CHECK(resumed == oldest);
+        if (resumed != oldest) std::printf("  resumed at %llu, oldest %llu\n", (unsigned long long)resumed,
+                                           (unsigned long long)oldest);
+    }
+    // Contiguous 1 s frames after the resume.
+    for (; it != d.times.end() && it + 1 != d.times.end(); ++it) {
+        const int64_t dt = (int64_t)*(it + 1) - (int64_t)*it;
+        CHECK(dt >= 990 && dt <= 1010);
+    }
+}
+
+// Review #429 finding 7: a producer drop is recorded where it happened, even
+// when the next frame comes inside the normal gap threshold.
+void test_producer_drop_is_a_gap_at_short_spacing() {
+    NorFlash flash(64);
+    TestEnv env;
+    Config cfg = small_cfg();
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(40 * 1000, {{30 * 1000, 6}});
+    // The slot the producer needs next is held by a reader: the push drops.
+    RingSlot& sl = rig.slots[rig.ring.head() & 511];
+    const uint32_t tag = sl.tag.load();
+    sl.tag.store((tag & ~3u) | FrameRing::kReading);
+    rig.now += 1000;
+    rig.push(rig.now);
+    sl.tag.store(tag);
+    CHECK(rig.ring.producer_drops() == 1);
+    const uint64_t drop_t = rig.now;
+    rig.run(120 * 1000);   // next frame 1 s later: 2 s spacing < gap_ms
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.empty()) return;
+    Download d = download(*rig.st, files[0].id);
+    CHECK(d.last == Store::Step::End && d.mismatches == 0);
+    CHECK(d.gap_at.size() == 1);
+    if (!d.gap_at.empty()) {
+        CHECK(d.gap_at[0].second == kGapProducerDrop);
+        CHECK(d.gap_at[0].first + 1500 >= drop_t && d.gap_at[0].first <= drop_t + 1500);
+    }
+}
+
+// Review #429 finding 7: when the bus goes quiet in the post window, the
+// file ends with a gap to its window end, not a silent short file.
+void test_bus_out_leaves_a_trailing_gap() {
+    NorFlash flash(64);
+    TestEnv env;
+    Config cfg = small_cfg();
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(40 * 1000, {{30 * 1000, 6}});   // post window ends at 50 s
+    rig.bus = false;
+    rig.run(120 * 1000);
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.empty()) return;
+    CHECK(!files[0].open);
+    Download d = download(*rig.st, files[0].id);
+    CHECK(d.last == Store::Step::End && d.mismatches == 0);
+    CHECK(!d.gap_at.empty());
+    if (!d.gap_at.empty()) {
+        CHECK(d.gap_at.back().second == kGapNoFrames);
+        CHECK(d.gap_at.back().first >= d.last_t);
+    }
+    CHECK(d.last_t <= 41 * 1000);
+}
+
 // ---------------------------------------------------------------------------
 // Power cut at every flash operation
 // ---------------------------------------------------------------------------
@@ -1158,6 +1493,14 @@ int main() {
         {"a write error closes the file", test_write_error_closes_published_file_as_error},
         {"a planned reboot publishes complete:false", test_planned_reboot_publishes_incomplete},
         {"bit rot is caught on download", test_bit_rot_is_detected_on_download},
+        {"an unreadable sector keeps the store read-only", test_unreadable_sector_keeps_the_store_read_only},
+        {"a failed delete keeps the file and its sectors", test_failed_delete_keeps_the_file_and_its_sectors},
+        {"a commit bound inside a chunk fails the walk", test_commit_bound_inside_a_chunk_fails_the_walk},
+        {"eviction never splits a protected episode", test_eviction_never_splits_a_protected_episode},
+        {"limiter rebuild past 1024 records", test_limiter_rebuild_past_1024_records},
+        {"overrun resumes at the oldest frame", test_overrun_resumes_at_the_oldest_frame},
+        {"a producer drop is a gap at short spacing", test_producer_drop_is_a_gap_at_short_spacing},
+        {"bus out leaves a trailing gap", test_bus_out_leaves_a_trailing_gap},
         {"power cut at every op", [] { test_power_cut_sweep(false); }},
         {"power cut at every op, eviction", [] { test_power_cut_sweep(true); }},
     };
