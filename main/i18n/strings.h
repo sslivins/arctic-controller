@@ -784,6 +784,9 @@ typedef enum {
     STR_HP_POWER_OFF_FAILED,
     STR_HP_POWER_FAILED_BODY,
     STR_HP_WRITE_REJECTED,
+    STR_EVENT_REGISTER_WRITTEN,
+    STR_EVENT_BUS_PAUSED,
+    STR_EVENT_BUS_RESUMED,
 
     // ========================================================================
     // Must be last - used for array sizing

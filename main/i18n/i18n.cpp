@@ -740,6 +740,9 @@ static const char* const strings_en[STR_COUNT] = {
     [STR_HP_POWER_OFF_FAILED] = "Couldn't turn the heat pump off",
     [STR_HP_POWER_FAILED_BODY] = "The heat pump didn't accept the command. Use the shut-off switch beside the heat pump, or its circuit breaker.",
     [STR_HP_WRITE_REJECTED] = "The heat pump didn't accept the change.",
+    [STR_EVENT_REGISTER_WRITTEN] = "Register Written",
+    [STR_EVENT_BUS_PAUSED] = "Bus Paused",
+    [STR_EVENT_BUS_RESUMED] = "Bus Resumed",
 };
 
 // French strings
@@ -1461,6 +1464,9 @@ static const char* const strings_fr[STR_COUNT] = {
     [STR_HP_POWER_OFF_FAILED] = "Impossible d'arrêter la pompe à chaleur",
     [STR_HP_POWER_FAILED_BODY] = "La pompe à chaleur n'a pas accepté la commande. Utilisez l'interrupteur de sectionnement près de la pompe à chaleur, ou son disjoncteur.",
     [STR_HP_WRITE_REJECTED] = "La pompe à chaleur n'a pas accepté la modification.",
+    [STR_EVENT_REGISTER_WRITTEN] = "Registre écrit",
+    [STR_EVENT_BUS_PAUSED] = "Bus en pause",
+    [STR_EVENT_BUS_RESUMED] = "Bus repris",
 };
 
 // Spanish strings
@@ -2182,6 +2188,9 @@ static const char* const strings_es[STR_COUNT] = {
     [STR_HP_POWER_OFF_FAILED] = "No se pudo apagar la bomba de calor",
     [STR_HP_POWER_FAILED_BODY] = "La bomba de calor no aceptó la orden. Use el interruptor de desconexión junto a la bomba de calor, o su interruptor automático (breaker).",
     [STR_HP_WRITE_REJECTED] = "La bomba de calor no aceptó el cambio.",
+    [STR_EVENT_REGISTER_WRITTEN] = "Registro escrito",
+    [STR_EVENT_BUS_PAUSED] = "Bus en pausa",
+    [STR_EVENT_BUS_RESUMED] = "Bus reanudado",
 };
 
 // Language names in their own language (native names)

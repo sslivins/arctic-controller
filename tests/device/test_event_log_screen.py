@@ -503,3 +503,64 @@ class TestEventLogApiClear:
 
         assert device.wait_for_widget(tag="event_log_empty", timeout=5.0), \
             "Empty-state label not found after API clear"
+
+
+# =========================================================================
+# Diagnostic raw-write / bus-pause records (#433)
+# =========================================================================
+
+def _event_type_id(name: str) -> int:
+    """Numeric id of an event_type_t enumerator, read from main/event_log.h."""
+    import pathlib
+    import re
+    header = (pathlib.Path(__file__).resolve().parents[2] / "main" / "event_log.h").read_text()
+    body = re.search(r"typedef enum\s*\{(.*?)\}\s*event_type_t;", header, re.S).group(1)
+    names = re.findall(r"^\s*(EVENT_[A-Z0-9_]+)\s*(?:=\s*0\s*)?,", body, re.M)
+    return names.index(name)
+
+
+def _diag_payload(ap: int, frm: int, to: int) -> int:
+    return (ap << 24) | ((frm & 0xFFF) << 12) | (to & 0xFFF)
+
+
+class TestDiagEventLabels:
+    """Raw-write and bus-pause records are param_changed with a reserved AP
+    byte. The touch screen must title them "Register Written" / "Bus Paused" /
+    "Bus Resumed", not "Parameter Changed" with an AP164 detail."""
+
+    def test_diag_events_have_their_own_titles(self, device: DeviceClient):
+        import struct
+        import time as _time
+        pc = _event_type_id("EVENT_PARAM_CHANGED")
+        now = int(_time.time())
+        records = [
+            (now - 3, 1, pc, _diag_payload(0xF0, 0, 20)),          # bus paused 20 s
+            (now - 2, 1, pc, _diag_payload(0x80 | 36, 129, 1)),    # @36 129 -> 1, ack
+            (now - 1, 1, pc, _diag_payload(0xF1, 0, 20)),          # bus resumed after 20 s
+        ]
+        body = b"".join(struct.pack("<IIII", *r) for r in records)
+        r = device.session.post(f"{device.base_url}/api/test/seed-history?kind=events",
+                                data=body, timeout=10,
+                                headers={"Content-Type": "application/octet-stream"})
+        assert r.status_code == 200, r.text
+
+        api = device.session.get(f"{device.base_url}/api/events?limit=3", timeout=10).json()
+        assert [e.get("diag") for e in api["events"]] == \
+            ["bus_resumed", "register_written", "bus_paused"]
+        written = api["events"][1]
+        assert (written["addr"], written["from"], written["to"], written["result"]) == \
+            (36, 129, 1, "ack")
+
+        _open_event_log(device)
+
+        def texts():
+            return [w.text_en or w.text or "" for w in device.widgets]
+
+        device.wait_until("diag event titles rendered",
+                          lambda: any("Register Written" in t for t in texts()))
+        shown = texts()
+        assert any("Bus Paused" in t for t in shown), shown
+        assert any("Bus Resumed" in t for t in shown), shown
+        assert any("@36: 129 \u2192 1 (ack)" in t for t in shown), shown
+        assert not any("Parameter Changed" in t for t in shown), shown
+        _close_event_log(device)

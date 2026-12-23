@@ -147,6 +147,21 @@ static string_id_t event_type_to_str_id(event_type_t type) {
     }
 }
 
+// The title for one entry. Diagnostic raw-write / bus pause records are
+// EVENT_PARAM_CHANGED with a reserved AP byte (raw_write_diag.h); they get
+// their own titles instead of "Parameter Changed".
+static string_id_t event_title_str_id(const event_entry_t* evt) {
+    if (evt->type == EVENT_PARAM_CHANGED) {
+        switch (raw_write_diag::diag_kind(evt->payload)) {
+            case raw_write_diag::DiagEvent::RegisterWritten: return STR_EVENT_REGISTER_WRITTEN;
+            case raw_write_diag::DiagEvent::BusPaused:       return STR_EVENT_BUS_PAUSED;
+            case raw_write_diag::DiagEvent::BusResumed:      return STR_EVENT_BUS_RESUMED;
+            case raw_write_diag::DiagEvent::None:            break;
+        }
+    }
+    return event_type_to_str_id(evt->type);
+}
+
 static const char* event_type_icon(event_type_t type) {
     switch (type) {
         case EVENT_SYSTEM_START:    return LV_SYMBOL_CHARGE;
@@ -438,9 +453,7 @@ static void format_event_detail(char* buf, size_t buf_size, const event_entry_t*
                 break;
             }
             if (dk != raw_write_diag::DiagEvent::None) {
-                snprintf(buf, buf_size, "Bus %s: %u s",
-                         dk == raw_write_diag::DiagEvent::BusPaused ? "paused" : "resumed",
-                         (unsigned)raw_write_diag::event_seconds(p));
+                snprintf(buf, buf_size, "%u s", (unsigned)raw_write_diag::event_seconds(p));
                 break;
             }
             const uint8_t ap = event_param_ap(p);
@@ -499,7 +512,7 @@ static bool event_matches_search(const event_entry_t* evt) {
 
     char detail[128];
     format_event_detail(detail, sizeof(detail), evt);
-    return contains_case_insensitive(i18n_get(event_type_to_str_id(evt->type)), state.search_query) ||
+    return contains_case_insensitive(i18n_get(event_title_str_id(evt)), state.search_query) ||
            contains_case_insensitive(event_type_name(evt->type), state.search_query) ||
            contains_case_insensitive(detail, state.search_query);
 }
@@ -703,7 +716,7 @@ static void create_event_row(lv_obj_t* parent, const event_entry_t* evt) {
 
     // Event type icon + name
     char name_buf[96];
-    snprintf(name_buf, sizeof(name_buf), "%s  %s", event_type_icon(evt->type), i18n_get(event_type_to_str_id(evt->type)));
+    snprintf(name_buf, sizeof(name_buf), "%s  %s", event_type_icon(evt->type), i18n_get(event_title_str_id(evt)));
     lv_obj_t* name_lbl = lv_label_create(top_row);
     lv_label_set_text(name_lbl, name_buf);
     lv_obj_set_style_text_font(name_lbl, &montserrat_32_latin, LV_PART_MAIN);

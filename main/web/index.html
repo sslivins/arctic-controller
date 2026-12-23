@@ -2119,7 +2119,9 @@
         : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
     }
     const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const diagEventNames = { register_written: "Register written", bus_paused: "Bus paused", bus_resumed: "Bus resumed" };
     function eventName(event) {
+      if (event.type === "param_changed" && diagEventNames[event.diag]) return diagEventNames[event.diag];
       return eventNames[event.type] || titleCase(event.type);
     }
     // One short line that says what changed; empty when the name says it all.
@@ -2147,9 +2149,8 @@
         case "firmware_updated": return event.to_version ? `${event.from_version || "?"} → ${event.to_version}` : "";
         case "param_changed": {
           if (event.diag === "register_written")
-            return `Register @${event.addr} written: ${event.from ?? "?"} → ${event.to} · ${event.acked ? "confirmed by the unit" : "not confirmed by the unit"}`;
-          if (event.diag === "bus_paused") return `Bus polling paused for ${event.seconds} s`;
-          if (event.diag === "bus_resumed") return `Bus polling resumed after ${event.seconds} s`;
+            return `@${event.addr}: ${event.from ?? "?"} → ${event.to} (${event.result})`;
+          if (event.diag === "bus_paused" || event.diag === "bus_resumed") return `${event.seconds} s`;
           const kind = event.temperature_kind || "none";
           const show = (v, label) => v == null ? "?" : label ? label
             : kind !== "none" ? temp(v, kind) : `${v}${event.unit ? ` ${event.unit}` : ""}`;
