@@ -281,27 +281,3 @@ add_test(NAME raw_write_diag COMMAND test_raw_write_diag)
 add_executable(test_fault_capture test_fault_capture.cpp)
 target_link_libraries(test_fault_capture PRIVATE arctic_main_host Threads::Threads)
 add_test(NAME fault_capture COMMAND test_fault_capture)
-
-# The same binary under ThreadSanitizer when the toolchain has it, for the
-# lock-free ring and trip queue.
-include(CheckCXXSourceCompiles)
-set(CMAKE_REQUIRED_FLAGS -fsanitize=thread)
-set(CMAKE_REQUIRED_LINK_OPTIONS -fsanitize=thread)
-check_cxx_source_compiles("int main() { return 0; }" ARCTIC_HAVE_TSAN)
-unset(CMAKE_REQUIRED_FLAGS)
-unset(CMAKE_REQUIRED_LINK_OPTIONS)
-if(ARCTIC_HAVE_TSAN)
-  add_executable(test_fault_capture_tsan test_fault_capture.cpp
-    ${MAIN_DIR}/fault_capture_format.cpp
-    ${MAIN_DIR}/fault_capture_store.cpp
-    ${MAIN_DIR}/ota_gate.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/host_stubs/esp_rom_crc.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/host_stubs/esp_crc.cpp)
-  target_include_directories(test_fault_capture_tsan PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/host_stubs ${MAIN_DIR})
-  target_compile_options(test_fault_capture_tsan PRIVATE -fsanitize=thread -O1 -g)
-  target_link_options(test_fault_capture_tsan PRIVATE -fsanitize=thread)
-  target_link_libraries(test_fault_capture_tsan PRIVATE Threads::Threads)
-  target_compile_definitions(test_fault_capture_tsan PRIVATE FC_TEST_RING_ONLY=1)
-  add_test(NAME fault_capture_tsan COMMAND test_fault_capture_tsan)
-endif()

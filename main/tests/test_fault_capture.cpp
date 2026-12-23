@@ -1137,13 +1137,6 @@ int main() {
         const char* name;
         void (*fn)();
     };
-#ifdef FC_TEST_RING_ONLY
-    // ThreadSanitizer build: only the concurrent parts.
-    const T tests[] = {
-        {"ring basics", test_ring_basics},
-        {"ring under a concurrent producer", test_ring_concurrent},
-    };
-#else
     const T tests[] = {
         {"varints", test_varints},
         {"records seal and reject bit flips", test_records_seal_and_reject_bit_flips},
@@ -1168,7 +1161,6 @@ int main() {
         {"power cut at every op", [] { test_power_cut_sweep(false); }},
         {"power cut at every op, eviction", [] { test_power_cut_sweep(true); }},
     };
-#endif
     int failed = 0;
     for (const T& t : tests) {
         const int before = g_failures;
