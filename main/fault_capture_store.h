@@ -249,14 +249,23 @@ public:
 
     // --- test hooks ---------------------------------------------------------
     // Device tests only (POST /api/test/fault-capture-config "settle"): ends
-    // the current episode so the next test starts clean. An open file's post
-    // window is cut to `now_mono` (it then closes through the normal
-    // post-window path once the frames reach it) and every code's rate-limit
-    // starts and latch are cleared. Returns whether a file was open.
-    bool test_settle(uint64_t now_mono);
+    // the current episode so the next test starts clean. request_settle()
+    // (under the caller's store lock) marks a boundary at the current trip
+    // queue head and returns its generation. The writer (service()) first
+    // handles every trip queued before the boundary as usual, then cuts an
+    // open file's post window to now (it closes through the normal
+    // post-window path) and clears every code's rate-limit starts and latch,
+    // and acknowledges the generation once no file is open and no flash
+    // operation is pending. Trips queued after the boundary are not covered.
+    uint32_t request_settle();
+    bool settle_acked(uint32_t gen) const { return (int32_t)(settle_done_ - gen) >= 0; }
+    uint32_t settle_done() const { return settle_done_; }
     const FileInfo* file_by_id(uint32_t id) const;
     uint64_t open_post_end() const { return o_ && o_->active ? o_->post_end : 0; }
     bool open_active() const { return o_ && o_->active; }
+    uint32_t trips_queued() const {
+        return trip_head_.load(std::memory_order_acquire) - trip_tail_.load(std::memory_order_acquire);
+    }
     uint32_t open_file_id() const { return o_ && o_->active ? o_->file_id : 0; }
     bool code_latched(uint8_t code) const { return codes_[code].latched; }
     uint8_t code_starts(uint8_t code) const { return codes_[code].nstarts; }
@@ -467,6 +476,12 @@ private:
     static constexpr size_t kLimRecs = kMaxFiles * kMaxTripRecords;
     LimRec* lim_ = nullptr;
     CodeState codes_[kCodeBuckets] = {};
+    // Test settle boundary (request_settle); writer-owned except the request.
+    uint32_t settle_req_ = 0;
+    uint32_t settle_done_ = 0;
+    uint32_t settle_head_ = 0;
+    bool settle_applied_ = false;
+    void settle_step(uint64_t now_mono);
     Counters counters_;
 
     TripEvent trips_[kTripQueue] = {};

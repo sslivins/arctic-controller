@@ -1158,11 +1158,14 @@ paths:
         Sets the fault-capture timing so device tests fit the sleep budget.
         Every field is optional; `{"reset":true}` restores the Kconfig
         defaults first. `{"settle":true}` also ends the current episode
-        after the config is applied: an open capture's post window is cut
-        to now (it closes through the normal path) and every code's rate
-        limit and latch are cleared, so state left by an earlier test can't
-        absorb the next trip. Not persisted: a reboot restores the defaults.
-        Answers the config in effect.
+        after the config is applied: the capture writer first handles every
+        trip queued before the request, then cuts an open capture's post
+        window to now (it closes through the normal path), clears every
+        code's rate limit and latch and publishes the capture list. The
+        answer waits (up to 25 s) for the writer to acknowledge that, so
+        state left by an earlier test can't absorb the next trip. Not
+        persisted: a reboot restores the defaults. Answers the config in
+        effect.
       parameters:
         - in: header
           name: X-Session-Id
@@ -1204,7 +1207,9 @@ paths:
         "423":
           description: Session lock held by another session
         "503":
-          description: Fault capture unavailable (legacy partition table)
+          description: Fault capture unavailable (legacy partition table), or the slow-request queue is full (settle)
+        "504":
+          description: Settle requested and the writer did not acknowledge it in time
 
   /api/test/lock:
     get:

@@ -108,10 +108,13 @@ const char* code_name(uint16_t site);
 bool test_set_config(const fc::Config& cfg);
 fc::Config test_get_config();
 fc::Config test_default_config();
-// Ends the current episode: cuts an open capture's post window to now (it
-// closes through the normal path) and clears the per-code rate limit and
-// latch. Lets each device test start from a clean episode state.
-bool test_settle();
+// Ends the current episode (see fc::Store::request_settle): returns the
+// settle generation (0 = capture unavailable). test_settle_acked() is true
+// once the writer has handled every trip queued before the request, cut and
+// closed any open capture, cleared the rate limit and latch, and published
+// the resulting snapshot.
+uint32_t test_settle_request();
+bool test_settle_acked(uint32_t gen);
 #endif
 
 }  // namespace fault_capture

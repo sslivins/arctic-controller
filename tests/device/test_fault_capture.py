@@ -14,6 +14,7 @@ main/tests/test_fault_capture.cpp.
 """
 
 import os
+import time
 
 import pytest
 import requests
@@ -37,13 +38,23 @@ def _info(device: DeviceClient) -> dict:
     return r.json()
 
 
-def _list(device: DeviceClient) -> dict:
-    """The capture list with every page's captures merged."""
+LIST_REQUEST_S = 10.0
+
+
+def _list(device: DeviceClient, deadline: float | None = None) -> dict:
+    """The capture list with every page's captures merged. Each request is
+    bounded (LIST_REQUEST_S, and never past `deadline`, a time.monotonic()
+    value) so a poll in flight can't overrun its caller's wait."""
     doc: dict = {}
     captures: list = []
     while True:
+        budget = LIST_REQUEST_S
+        if deadline is not None:
+            budget = min(budget, deadline - time.monotonic())
+            if budget <= 0:
+                raise TimeoutError("capture list poll ran past its deadline")
         r = device.session.get(f"{device.base_url}{BASE}",
-                               params={"offset": len(captures), "limit": 64}, timeout=30)
+                               params={"offset": len(captures), "limit": 64}, timeout=budget)
         r.raise_for_status()
         page = r.json()
         doc = page
@@ -64,9 +75,10 @@ def _config(device: DeviceClient, **knobs) -> dict:
 def _wait_new_closed(device: DeviceClient, before: set, timeout: float) -> list:
     """Captures created since `before`, once none of them is still open."""
     found: list = []
+    deadline = time.monotonic() + timeout
 
     def done():
-        new = [c for c in _list(device)["captures"] if c["id"] not in before]
+        new = [c for c in _list(device, deadline)["captures"] if c["id"] not in before]
         if new and not any(c["open"] for c in new):
             found[:] = new
             return True
@@ -76,17 +88,24 @@ def _wait_new_closed(device: DeviceClient, before: set, timeout: float) -> list:
     return found
 
 
+SETTLE_REQUEST_S = 40.0   # the device waits up to 25 s for the writer's ack
+
+
 def _settle(device: DeviceClient, **knobs) -> None:
     """End whatever episode earlier tests left behind (an open capture with
     the production post window would absorb this test's trip as a marker, and
-    a latched or rate-limited code would suppress it), then wait until no
-    capture is open."""
-    _config(device, settle=True, close_grace_ms=0, **knobs)
+    a latched or rate-limited code would suppress it).
 
-    def none_open():
-        return not any(c["open"] for c in _list(device)["captures"])
-
-    device.wait_until("no capture open", none_open, timeout=30.0, poll=0.5)
+    The device answers only after the capture writer has handled every trip
+    queued before the request, closed any open capture, cleared the rate
+    limit and latch and published the list; anything but 200 (504: no
+    acknowledgement) fails the test rather than passing as idle."""
+    r = device.session.post(f"{device.base_url}/api/test/fault-capture-config",
+                            json={"settle": True, "close_grace_ms": 0, **knobs},
+                            timeout=SETTLE_REQUEST_S)
+    assert r.status_code == 200, f"settle not acknowledged: {r.status_code} {r.text}"
+    still_open = [c["id"] for c in _list(device)["captures"] if c["open"]]
+    assert not still_open, f"capture(s) {still_open} open after the settle acknowledgement"
 
 
 @pytest.fixture
@@ -234,6 +253,39 @@ def test_capture_left_open_by_an_earlier_test_is_settled(device: DeviceClient, c
     device.inject_fault("P06", True)
     cap = _wait_new_closed(device, mid, 45.0)
     assert len(cap) == 1 and cap[0]["code"] == "P06", cap
+
+
+def _active_codes(device: DeviceClient) -> set:
+    return {e["code"] for e in device.get_heatpump_errors().get("active", [])}
+
+
+def test_trip_pending_at_settle_cannot_reopen_the_capture(device: DeviceClient, capture_on):
+    """Regression (review of the settle fix): a same-code trip that reached
+    the writer's queue just before the settle would extend the production
+    post window after the cut, leaving the capture open behind the settle's
+    "idle" answer. The settle is acknowledged only after the writer has handled
+    every trip queued before it, so nothing is open at the acknowledgement and
+    nothing reopens afterwards."""
+    _config(device, reset=True)   # production windows: a same-code trip extends
+    before = {c["id"] for c in _list(device)["captures"]}
+    device.inject_fault("P02", True)
+    device.wait_until("production-window capture open", lambda: any(
+        c["open"] for c in _list(device)["captures"] if c["id"] not in before), timeout=15.0, poll=0.5)
+    device.clear_all_faults()
+    device.wait_until("P02 cleared", lambda: "P02" not in _active_codes(device), timeout=10.0, poll=0.25)
+    # The edge detector queues the trip microseconds after the state update
+    # that reports the fault active (same task), far inside one HTTP round
+    # trip, so the settle below is requested with the extension queued or
+    # already handled.
+    device.inject_fault("P02", True)
+    device.wait_until("P02 active again", lambda: "P02" in _active_codes(device), timeout=10.0, poll=0.1)
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, max_full_starts=100, quiet_s=1)
+    device.clear_all_faults()
+    reopened = device.wait_until("a capture reopens", lambda: any(
+        c["open"] for c in _list(device)["captures"]), timeout=6.0, poll=0.5, raise_on_timeout=False)
+    assert not reopened, "a trip queued before the settle reopened or extended a capture after the ack"
+    new = [c for c in _list(device)["captures"] if c["id"] not in before]
+    assert len(new) == 1 and new[0]["code"] == "P02" and not new[0]["open"], new
 
 
 @pytest.mark.skipif(not os.environ.get("ARCTIC_FIRMWARE_BIN"),

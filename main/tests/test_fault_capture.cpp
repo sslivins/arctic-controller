@@ -849,6 +849,13 @@ void test_quiet_latch_clears_and_window_expires() {
     if (files.size() == 4) CHECK(files[3].kind == kFileFull);
 }
 
+// Runs the rig a second at a time until the settle generation is
+// acknowledged (bounded). False if it never was.
+static bool settle_until_acked(Rig& rig, uint32_t gen, int max_s = 120) {
+    for (int i = 0; i < max_s && !rig.st->settle_acked(gen); ++i) rig.run(rig.now + 1000);
+    return rig.st->settle_acked(gen);
+}
+
 // The device tests' "settle" hook: a capture left open with a long post
 // window (an earlier test's trip with the production windows) absorbs every
 // later trip as a marker, and a rate-limited code opens nothing. Settling cuts
@@ -873,10 +880,10 @@ void test_settle_closes_open_file_and_clears_limiter() {
     CHECK(rig.files().size() == 1);
     CHECK(rig.st->code_starts(2) == 1);
 
-    CHECK(rig.st->test_settle(rig.now));
-    CHECK(rig.st->open_post_end() <= rig.now);
+    const uint32_t gen = rig.st->request_settle();
+    CHECK(!rig.st->settle_acked(gen));
+    CHECK(settle_until_acked(rig, gen));
     CHECK(rig.st->code_starts(2) == 0 && !rig.st->code_latched(2));
-    rig.run(rig.now + 5 * 1000);
     CHECK(!rig.st->open_active());
     auto files = rig.files();
     CHECK(files.size() == 1);
@@ -895,7 +902,122 @@ void test_settle_closes_open_file_and_clears_limiter() {
     // Nothing open: settling only clears the limiter.
     rig.run(rig.now + 400 * 1000);
     CHECK(!rig.st->open_active());
-    CHECK(!rig.st->test_settle(rig.now));
+    // Nothing open and nothing queued: the next pass acknowledges.
+    const uint32_t gen2 = rig.st->request_settle();
+    rig.run(rig.now + 1000);
+    CHECK(rig.st->settle_acked(gen2));
+    CHECK(rig.files().size() == 2);
+}
+
+// A trip queued for the writer but not yet handled when settle is requested
+// is handled first (it opens its capture), then the settle cuts that capture
+// and clears the limiter. The acknowledgement comes only after it closed.
+void test_settle_handles_trips_queued_before_it() {
+    NorFlash flash(256);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.post_s = 300;
+    cfg.max_full_starts = 1;
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(100 * 1000);
+    CHECK(!rig.st->open_active());
+    rig.st->trip(2, rig.now, env.unix_s);           // queued, not serviced
+    const uint32_t gen = rig.st->request_settle();
+    CHECK(!rig.st->settle_acked(gen));
+    // One writer pass: the trip is handled and its capture opens, but the
+    // settle can't be acknowledged while that capture is open.
+    rig.st->service(rig.now);
+    CHECK(rig.st->open_active());
+    CHECK(!rig.st->settle_acked(gen));
+    CHECK(settle_until_acked(rig, gen));
+    CHECK(!rig.st->open_active());
+    CHECK(rig.st->code_starts(2) == 0 && !rig.st->code_latched(2));
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.size() == 1) {
+        CHECK(files[0].kind == kFileFull && !files[0].open && files[0].complete && !files[0].damaged);
+        CHECK(download(*rig.st, files[0].id).mismatches == 0);
+    }
+    // Nothing reopens after the acknowledgement.
+    rig.run(rig.now + 30 * 1000);
+    CHECK(!rig.st->open_active());
+    CHECK(rig.files().size() == 1);
+}
+
+// A same-code trip queued behind an open capture would extend its post
+// window. Settle handles it first and then cuts the window, so the capture
+// is closed at the acknowledgement instead of staying open for the extension.
+void test_settle_cuts_window_after_queued_extension() {
+    NorFlash flash(256);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.post_s = 300;
+    cfg.extend_cap_s = 1200;
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(110 * 1000, {{100 * 1000, 2}});
+    CHECK(rig.st->open_active());
+    const uint32_t first = rig.st->open_file_id();
+    const uint64_t end_before = rig.st->open_post_end();
+    rig.st->trip(2, rig.now, env.unix_s);           // would extend; not serviced
+    const uint32_t gen = rig.st->request_settle();
+    CHECK(settle_until_acked(rig, gen));
+    CHECK(!rig.st->open_active());
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.size() == 1) {
+        CHECK(files[0].id == first && !files[0].open && files[0].complete && !files[0].damaged);
+        CHECK(download(*rig.st, first).mismatches == 0);
+    }
+    CHECK(rig.now < end_before);                    // closed well before even the original end
+    rig.run(rig.now + 30 * 1000);
+    CHECK(!rig.st->open_active());
+    CHECK(rig.files().size() == 1);
+}
+
+// A full region: a trip that needs a new file waits in the queue across
+// writer passes while space is reclaimed. A settle requested behind it must
+// not apply (or ack) until that trip is handled, or the trip would open its
+// capture after the cut with the limiter already cleared.
+void test_settle_waits_for_a_trip_held_by_reclaim() {
+    NorFlash flash(48);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.pre_s = 60;
+    cfg.post_s = 60;
+    cfg.quiet_s = 30;
+    cfg.max_full_starts = 100;
+    Rig rig(&flash, &env, cfg, 1);
+    int held = 0;
+    for (uint64_t t = 100; t < 6000 && held < 3; t += 200) {
+        rig.run(t * 1000, {});
+        if (rig.st->open_active()) continue;
+        const uint16_t code = (uint16_t)(6 + (t / 200) % 2);
+        rig.st->trip(code, rig.now, env.unix_s);
+        const uint32_t gen = rig.st->request_settle();
+        rig.st->service(rig.now);
+        if (rig.st->trips_queued() == 0) {
+            CHECK(settle_until_acked(rig, gen));
+            continue;
+        }
+        // The trip is held for reclaim: no ack while it is queued.
+        ++held;
+        const uint64_t asked = rig.now;
+        for (int i = 0; i < 200 && rig.st->trips_queued(); ++i) {
+            CHECK(!rig.st->settle_acked(gen));
+            rig.st->service(rig.now + (uint64_t)(i + 1) * 20);
+        }
+        CHECK(settle_until_acked(rig, gen));
+        CHECK(!rig.st->open_active());
+        CHECK(rig.st->code_starts((uint8_t)code) == 0 && !rig.st->code_latched((uint8_t)code));
+        // Cut at the settle, not after the full post window.
+        CHECK(rig.now - asked < (uint64_t)cfg.post_s * 1000);
+    }
+    std::printf("  settle behind a reclaim-held trip: %d cases\n", held);
+    CHECK(held > 0);
+    CHECK(flash.violations == 0);
 }
 
 // Fills a small region with episodes and checks what eviction keeps.
@@ -1649,6 +1771,9 @@ int main() {
         {"rate limit: summary, suppress, rebuild", test_rate_limit_summary_then_suppress_then_quiet},
         {"quiet clears the latch", test_quiet_latch_clears_and_window_expires},
         {"settle closes the open file and clears the limiter", test_settle_closes_open_file_and_clears_limiter},
+        {"settle handles trips queued before it", test_settle_handles_trips_queued_before_it},
+        {"settle cuts the window after a queued extension", test_settle_cuts_window_after_queued_extension},
+        {"settle waits for a trip held by reclaim", test_settle_waits_for_a_trip_held_by_reclaim},
         {"eviction keeps episode ends and newest", test_eviction_keeps_episode_ends_and_newest},
         {"expiry needs a clock", test_expiry_needs_a_clock_and_uses_first_synced},
         {"an unpublished capture is discarded", test_unpublished_capture_is_discarded_at_boot},

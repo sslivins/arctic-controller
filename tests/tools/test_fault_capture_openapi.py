@@ -211,7 +211,13 @@ def test_capture_config_route_documented():
     assert knobs, "knob table not found"
     assert set(knobs) | {"reset", "settle"} == set(props), "openapi-test.yaml fault-capture-config fields drifted"
     handler = firmware[start:firmware.index("static esp_err_t", start)]
-    assert '"settle"' in handler and "fault_capture::test_settle()" in handler, "settle flag not handled"
+    assert '"settle"' in handler and "fault_capture::test_settle_request()" in handler, "settle flag not handled"
+    # The settle answer waits for the writer's acknowledgement on the
+    # slow-request worker (not the server thread) and is 504 without it.
+    assert "slow_request_reserve(" in handler and "slow_request_commit(" in handler
+    finish = firmware[firmware.index("static esp_err_t fault_capture_settle_finish"):start]
+    assert "fault_capture::test_settle_acked(" in finish and '"504 Gateway Timeout"' in finish
+    assert {"200", "400", "503", "504"} <= {str(c) for c in op["responses"]}
     for k in knobs:
         lo, hi = re.search(r'\{"%s", &cfg\.\w+, (\d+), ([\d* ]+)\}' % k, body).groups()
         assert props[k]["minimum"] == int(lo)

@@ -176,6 +176,7 @@ static Download* s_dl = nullptr;
 static Snapshot* s_snap[2] = {nullptr, nullptr};
 static Snapshot* s_front = nullptr;         // under s_snap_lock
 static uint64_t s_snap_at = 0;
+static uint32_t s_snap_acked = 0;           // test settle generation in the published snapshot
 static uint32_t s_stack_free = 0;
 static std::atomic_bool s_dl_busy{false};
 // Download request handshake between the slow_req worker and the writer
@@ -342,6 +343,7 @@ static void publish(uint64_t now) {
     s.keyframe_s = c.keyframe_s;
     s.writer_stack_free = s_stack_free;
     back->n = s.ready ? s_store->list(back->files, fc::kMaxFiles) : 0;
+    s_snap_acked = s_store->settle_done();
     xSemaphoreTake(s_snap_lock, portMAX_DELAY);
     s_front = back;
     xSemaphoreGive(s_snap_lock);
@@ -393,6 +395,7 @@ uint32_t service() {
         s_stack_logged = free_now;
         ESP_LOGI(TAG, "Writer stack low-water: %u bytes free", (unsigned)free_now);
     }
+    if (s_store->settle_done() != s_snap_acked) changed = true;   // test settle ack: publish now
     if (changed || now - s_snap_at >= (delay < 1000 ? kPublishBusyMs : 1000)) publish(now);
     xSemaphoreGive(s_lock);
     return delay;
@@ -585,13 +588,23 @@ bool test_set_config(const fc::Config& cfg) {
 
 fc::Config test_default_config() { return default_config(); }
 
-bool test_settle() {
-    if (!s_store) return false;
+uint32_t test_settle_request() {
+    if (!s_store) return 0;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_store->test_settle(now_ms());
+    uint32_t gen = s_store->request_settle();
+    if (!gen) gen = s_store->request_settle();   // 0 means "unavailable"
     xSemaphoreGive(s_lock);
     if (s_writer) xTaskNotifyGive(s_writer);
-    return true;
+    return gen;
+}
+
+bool test_settle_acked(uint32_t gen) {
+    if (!s_store || !gen) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    // service() publishes the snapshot in the same locked pass that acks.
+    const bool done = s_store->settle_acked(gen) && (int32_t)(s_snap_acked - gen) >= 0;
+    xSemaphoreGive(s_lock);
+    return done;
 }
 
 fc::Config test_get_config() {

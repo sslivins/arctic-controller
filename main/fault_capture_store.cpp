@@ -1463,13 +1463,28 @@ void Store::pump(uint64_t now_mono) {
     }
 }
 
-bool Store::test_settle(uint64_t now_mono) {
-    for (uint8_t c = 0; c < kCodeBuckets; ++c) codes_[c] = CodeState{};
-    if (!o_ || !o_->active) return false;
-    OpenFile& o = *o_;
-    const uint64_t end = now_mono > o.trip_mono ? now_mono : o.trip_mono;
-    if (end < o.post_end) o.post_end = end;
-    return true;
+uint32_t Store::request_settle() {
+    settle_head_ = trip_head_.load(std::memory_order_acquire);
+    settle_applied_ = false;
+    return ++settle_req_;
+}
+
+void Store::settle_step(uint64_t now_mono) {
+    if (settle_done_ == settle_req_) return;
+    if (!settle_applied_) {
+        // Every trip queued before the boundary is handled first, so none of
+        // them can reopen or re-extend a capture after the cut.
+        if ((int32_t)(trip_tail_.load(std::memory_order_acquire) - settle_head_) < 0) return;
+        for (uint8_t c = 0; c < kCodeBuckets; ++c) codes_[c] = CodeState{};
+        if (o_ && o_->active) {
+            OpenFile& o = *o_;
+            const uint64_t end = now_mono > o.trip_mono ? now_mono : o.trip_mono;
+            if (end < o.post_end) o.post_end = end;
+        }
+        settle_applied_ = true;
+    }
+    if ((o_ && o_->active) || op_count_ || kill_count_) return;
+    settle_done_ = settle_req_;
 }
 
 void Store::housekeeping(uint64_t now_mono) {
@@ -1516,6 +1531,7 @@ uint32_t Store::service(uint64_t now_mono) {
     if (!gate_open_) {
         TripEvent t;
         while (pop_trip(&t)) counters_.gate_dropped++;
+        settle_step(now_mono);
         return 1000;
     }
     if (now_mono - last_housekeeping_ >= 1000 || !last_housekeeping_) {
@@ -1524,7 +1540,9 @@ uint32_t Store::service(uint64_t now_mono) {
     }
     pump(now_mono);
     run_one_op();
+    settle_step(now_mono);
     if (op_count_ || kill_count_) return 20;
+    if (settle_done_ != settle_req_) return 20;
     return 1000;
 }
 

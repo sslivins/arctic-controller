@@ -3041,16 +3041,64 @@ static esp_err_t ota_hold_commit_post_handler(httpd_req_t* req)
 // "extend_cap_s","rate_window_s","max_full_starts","quiet_s","expiry_s",
 // "summary_pre_s","summary_post_s","gap_ms","close_grace_ms"} or
 // {"reset":true}. Shrinks the windows so device tests fit the sleep budget.
-// {"settle":true} (with or without knobs) also ends the current episode: an
-// open capture's post window is cut to now and the rate limit and latch are
-// cleared, so a capture left open by an earlier test can't absorb the next
-// test's trip.
+// {"settle":true} (with or without knobs) also ends the current episode
+// after the config is applied: the writer handles every trip queued before
+// the request, cuts an open capture's post window to now (it closes through
+// the normal path), clears the rate limit and latch and publishes the
+// snapshot. The answer waits for that acknowledgement on the slow-request
+// worker (bounded; 504 if it does not come), so a capture left open by an
+// earlier test can't absorb the next test's trip.
 // Not persisted: a reboot restores the Kconfig defaults. Answers the config
 // in effect.
 // ============================================================================
 
+namespace {
+constexpr uint32_t kSettleWaitMs = 25000;
+struct SettlePending {
+    uint32_t gen;
+    char* json;
+};
+}  // namespace
+
+static void settle_release(void* ctx)
+{
+    SettlePending* p = static_cast<SettlePending*>(ctx);
+    if (!p) return;
+    free(p->json);
+    free(p);
+}
+
+// Slow-request worker: wait for the writer's settle acknowledgement.
+static esp_err_t fault_capture_settle_finish(httpd_req_t* req)
+{
+    SettlePending* p = static_cast<SettlePending*>(slow_request_ctx());
+    if (!p) {
+        send_json_error(req, "500 Internal Server Error", "Lost request state");
+        return ESP_OK;
+    }
+    const int64_t start = esp_timer_get_time();
+    bool acked = false;
+    while (!slow_request_aborting() && esp_timer_get_time() - start < (int64_t)kSettleWaitMs * 1000) {
+        if (fault_capture::test_settle_acked(p->gen)) {
+            acked = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    esp_err_t r = ESP_OK;
+    if (acked) {
+        set_json_content_type(req);
+        r = httpd_resp_sendstr(req, p->json ? p->json : "{}");
+    } else {
+        send_json_error(req, "504 Gateway Timeout", "Fault capture settle was not acknowledged");
+    }
+    settle_release(p);
+    return r;
+}
+
 static esp_err_t fault_capture_config_post_handler(httpd_req_t* req)
 {
+    if (slow_request_on_worker()) return fault_capture_settle_finish(req);
     CHECK_SESSION_LOCK(req);
     cJSON* body = nullptr;
     if (!read_small_json(req, &body)) {
@@ -3098,16 +3146,34 @@ static esp_err_t fault_capture_config_post_handler(httpd_req_t* req)
         send_json_error(req, "503 Service Unavailable", "Fault capture unavailable");
         return ESP_OK;
     }
-    // After the new config, so a cut post window closes with the new grace.
-    if (settle) fault_capture::test_settle();
     cfg = fault_capture::test_get_config();
     cJSON* resp = cJSON_CreateObject();
     for (auto& k : knobs) cJSON_AddNumberToObject(resp, k.key, *k.field);
     char* json = cJSON_PrintUnformatted(resp);
-    set_json_content_type(req);
-    httpd_resp_sendstr(req, json ? json : "{}");
-    free(json);
     cJSON_Delete(resp);
+    if (!settle) {
+        set_json_content_type(req);
+        httpd_resp_sendstr(req, json ? json : "{}");
+        free(json);
+        return ESP_OK;
+    }
+    SettlePending* p = static_cast<SettlePending*>(calloc(1, sizeof(SettlePending)));
+    if (!p || !json) {
+        free(p);
+        free(json);
+        send_json_error(req, "500 Internal Server Error", "Out of memory");
+        return ESP_OK;
+    }
+    p->json = json;
+    // Reserve the worker slot before the request: on failure it has sent 503.
+    slow_request_ticket_t ticket;
+    if (!slow_request_reserve(req, &ticket)) {
+        settle_release(p);
+        return ESP_OK;
+    }
+    // After the new config, so a cut post window closes with the new grace.
+    p->gen = fault_capture::test_settle_request();
+    slow_request_commit(&ticket, fault_capture_config_post_handler, p, settle_release);
     return ESP_OK;
 }
 
