@@ -2686,9 +2686,12 @@ paths:
         Diagnostic escape hatch: one verified fc06 byte write to wire address
         `addr`, allowed only for addresses 35, 36, 37 and 57, and only while
         the controller is the bus master. The write goes through the normal
-        bus path, is recorded as a `register_written` event, and the register
-        is re-read about 2 s after the write (after a fresh poll, at most 3 s).
-        `before`/`after` are null when unknown.
+        bus path and is recorded as a `param_changed` event (`diag`:
+        `register_written`). The worker slot is reserved first, so a 503 means
+        nothing was written. `after` is the register as re-read by a poll of
+        its window that ran after the write (waits 2-3 s); null if no such
+        poll completed in 3 s or the write was not acknowledged. `before` is
+        null when unknown.
       operationId: putHeatpumpRawWrite
       x-internal: true
       security:
@@ -2738,6 +2741,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '408':
+          description: Request body not received within 3 s (connection closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: Not the bus master, bus TX paused, or another write is in progress
           content:
@@ -2758,9 +2767,12 @@ paths:
       description: |
         Stops all bus transmission by the controller (polls and writes) for
         `seconds`, then resumes on its own. The deadline is held in RAM and
-        checked by the poll task; a reboot clears it. A new call replaces the
-        deadline (at most 300 s from now). Logged as `bus_paused` and
-        `bus_resumed` events. Register writes are refused (409) while paused.
+        checked under the bus mutex before every transaction, so nothing is
+        sent once this returns 200; a reboot clears it. A call while paused
+        may shorten the pause but never extend it (409), so one pause never
+        exceeds 300 s. Logged as `param_changed` events (`diag`:
+        `bus_paused` / `bus_resumed`). Register writes are refused (409)
+        while paused.
       operationId: putHeatpumpDiagPausePolling
       x-internal: true
       security:
@@ -2804,8 +2816,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '408':
+          description: Request body not received within 3 s (connection closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
-          description: Not the bus master
+          description: Not the bus master, or the call would extend an active pause
           content:
             application/json:
               schema:
@@ -6568,9 +6586,6 @@ components:
           - ext_sensor_lost
           - ext_sensor_restored
           - param_changed
-          - register_written
-          - bus_paused
-          - bus_resumed
           example: power_on
         category:
           type: string
@@ -6606,9 +6621,7 @@ components:
             - `ext_sensor_lost`: `(cause << 8) | slot`, slot 0=supply, 1=return; cause 0=other, 1=unreachable, 2=no answer, 3=refused, 4=no reading, 5=replaced
             - `ext_sensor_restored`: `(seconds_down << 8) | slot`
             - `firmware_updated`: `(from << 16) | to`, each version packed as `(major << 12) | (minor << 7) | patch`, 0 if unknown
-            - `param_changed`: `(ap << 24) | (from << 12) | to`, `from` and `to` as signed 12-bit values, -2048 if unknown
-            - `register_written`: `(addr << 24) | (old << 16) | (value << 8) | result`, bit 7 set when the old value was unknown; result 0=ack, 1=write failed, 2=timeout, 3=bad response, 4=unsupported register, 5=nak. Decoded as `addr`, `from`, `to`, `result`, `acked`.
-            - `bus_paused`: seconds requested; `bus_resumed`: seconds actually paused. Decoded as `seconds`.
+            - `param_changed`: `(ap << 24) | (from << 12) | to`, `from` and `to` as signed 12-bit values, -2048 if unknown. Diagnostic build only: an `ap` byte above 57 marks a diagnostic record, decoded with a `diag` field instead of the parameter fields: `0x80|addr` = `register_written` (`from` = old byte, -2048 if unknown; `to` = written byte `| result << 8`, result 0=ack, 1=write failed, 2=timeout, 3=bad response, 4=unsupported register, 5=nak; decoded as `addr`, `from`, `to`, `result`, `acked`); `0xF0` = `bus_paused` (`to` = seconds requested); `0xF1` = `bus_resumed` (`to` = seconds paused); both decoded as `seconds`.
             - All other events: 0
           example: 0
         from_mode:

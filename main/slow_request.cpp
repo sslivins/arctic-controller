@@ -24,6 +24,8 @@ namespace {
 struct Job {
     httpd_req_t* req;
     slow_request_handler_t handler;
+    void* ctx;
+    slow_request_drop_t on_drop;
 };
 
 // A few requests may wait; beyond that the client is told to retry rather
@@ -46,6 +48,11 @@ SemaphoreHandle_t s_mutex = nullptr;
 std::atomic<int> s_pending{0};
 std::atomic<bool> s_abort{false};
 std::atomic<int> s_current_fd{-1};
+// Queue slots promised by slow_request_reserve() but not yet committed.
+// Guarded by s_mutex.
+UBaseType_t s_reserved = 0;
+// ctx of the job the worker is running (worker task only).
+void* s_current_ctx = nullptr;
 
 void worker(void*)
 {
@@ -59,8 +66,12 @@ void worker(void*)
         esp_err_t ret = ESP_FAIL;
         if (!s_abort.load()) {
             s_current_fd.store(fd);
+            s_current_ctx = job.ctx;
             ret = job.handler(job.req);
+            s_current_ctx = nullptr;
             s_current_fd.store(-1);
+        } else if (job.on_drop != nullptr) {
+            job.on_drop(job.ctx);
         }
         httpd_req_async_handler_complete(job.req);
         if (ret != ESP_OK) {
@@ -139,7 +150,7 @@ esp_err_t slow_request_defer(httpd_req_t* req, slow_request_handler_t handler)
         xSemaphoreGive(s_mutex);
         return send_busy(req, "Server restarting");
     }
-    if (uxQueueSpacesAvailable(s_queue) == 0) {
+    if (uxQueueSpacesAvailable(s_queue) <= s_reserved) {
         xSemaphoreGive(s_mutex);
         ESP_LOGW(TAG, "Busy: %s rejected", req->uri);
         return send_busy(req, "Busy, try again shortly");
@@ -150,12 +161,63 @@ esp_err_t slow_request_defer(httpd_req_t* req, slow_request_handler_t handler)
         return send_busy(req, "Out of memory");
     }
     s_pending.fetch_add(1);
-    Job job = {copy, handler};
-    // Cannot fail: space was checked under the mutex and the worker only
-    // ever removes items.
+    Job job = {copy, handler, nullptr, nullptr};
+    // Cannot fail: space (net of reservations) was checked under the mutex
+    // and the worker only ever removes items.
     xQueueSend(s_queue, &job, 0);
     xSemaphoreGive(s_mutex);
     return ESP_OK;
+}
+
+bool slow_request_reserve(httpd_req_t* req, slow_request_ticket_t* ticket)
+{
+    ticket->copy = nullptr;
+    if (!ensure_worker()) {
+        ESP_LOGE(TAG, "Cannot start the slow-request worker");
+        send_busy(req, "Out of memory");
+        return false;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (s_abort.load()) {
+        xSemaphoreGive(s_mutex);
+        send_busy(req, "Server restarting");
+        return false;
+    }
+    if (uxQueueSpacesAvailable(s_queue) <= s_reserved) {
+        xSemaphoreGive(s_mutex);
+        ESP_LOGW(TAG, "Busy: %s rejected", req->uri);
+        send_busy(req, "Busy, try again shortly");
+        return false;
+    }
+    httpd_req_t* copy = nullptr;
+    if (httpd_req_async_handler_begin(req, &copy) != ESP_OK) {
+        xSemaphoreGive(s_mutex);
+        send_busy(req, "Out of memory");
+        return false;
+    }
+    ++s_reserved;
+    // Counted as pending from here, so a drain waits for the commit.
+    s_pending.fetch_add(1);
+    xSemaphoreGive(s_mutex);
+    ticket->copy = copy;
+    return true;
+}
+
+void slow_request_commit(slow_request_ticket_t* ticket, slow_request_handler_t handler,
+                         void* ctx, slow_request_drop_t on_drop)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    --s_reserved;
+    Job job = {ticket->copy, handler, ctx, on_drop};
+    // Cannot fail: the slot was reserved under the mutex.
+    xQueueSend(s_queue, &job, 0);
+    xSemaphoreGive(s_mutex);
+    ticket->copy = nullptr;
+}
+
+void* slow_request_ctx(void)
+{
+    return slow_request_on_worker() ? s_current_ctx : nullptr;
 }
 
 void slow_request_drain(void)

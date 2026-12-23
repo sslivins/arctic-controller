@@ -53,6 +53,8 @@ struct BusStats {
     uint32_t writes_failed = 0;
     bool     has_last_ok = false;
     int64_t  last_ok_uptime_ms = 0;
+    // Successful decodes per poll window (0 = @0..49, 1 = @50..57).
+    uint32_t window_ok[2] = {0, 0};
 };
 
 // Lock-free-for-callers snapshot (copied from the poll task after each poll),
@@ -78,15 +80,22 @@ bool write_advanced(const arctic::AdvWritePlan& plan);
 // fc06 byte to wire address @addr through the bus mutex. Returns the bus
 // outcome; WriteFailed when the master is not active or a reboot is pending.
 // The caller enforces the allowlist.
-arctic::MaconResult write_register(uint16_t addr, uint8_t value);
+// *window_ok_at_write receives the success count of the poll window holding
+// @addr, captured under the bus mutex right after the write (see
+// window_for_addr / BusStats::window_ok).
+arctic::MaconResult write_register(uint16_t addr, uint8_t value, uint32_t* window_ok_at_write);
+
+// Poll window index (BusStats::window_ok) that holds wire address @addr.
+int window_for_addr(uint16_t addr);
 
 // Diagnostic bus pause (PUT /api/heatpump/diag/pause-polling): stop ALL master
 // TX (polls and writes) for `seconds` from now. The deadline is RAM-only and is
 // checked by the poll task itself, which resumes on its own when it passes (and
-// logs EVENT_BUS_RESUMED). A new call replaces the deadline, so it can shorten
-// it or extend it to at most `seconds` from now. Returns the deadline
-// (esp_timer us). The caller enforces 1..300 s and master mode.
-int64_t pause_tx(uint32_t seconds);
+// logs the resume). Installed under the bus mutex, which every transaction
+// re-checks it under. A call while paused may shorten the pause but never
+// extend it (WouldExtend). *until_out = the deadline (esp_timer us).
+enum class PauseResult { Started, Shortened, WouldExtend, NotActive };
+PauseResult pause_tx(uint32_t seconds, int64_t* until_out);
 
 // True while a pause deadline is in the future.
 bool tx_paused();

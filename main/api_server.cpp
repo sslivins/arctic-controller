@@ -5947,13 +5947,77 @@ static cJSON* perf_read_json_body(httpd_req_t* req, size_t max)
     return root;
 }
 
+// ---- Diagnostic endpoints: bounded body read ----
+//
+// perf_read_json_body() retries socket timeouts forever, so a client that
+// sends headers and part of a body could hold the server thread. The
+// diagnostic handlers bound the whole body read instead: short per-recv
+// timeouts and kDiagBodyTotalUs in total. An incomplete body gets 408/400 and
+// the handler returns ESP_FAIL so the server closes the session.
+
+static constexpr int64_t kDiagBodyTotalUs = 3000 * 1000;
+static constexpr int kDiagBodyRecvMs = 500;
+
+static void diag_set_rcvtimeo(httpd_req_t* req, int ms)
+{
+    const int fd = httpd_req_to_sockfd(req);
+    if (fd < 0) return;
+    struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+// Returns ESP_OK with *out set (parsed body, or nullptr after a 400/413 the
+// caller just returns ESP_OK for), or ESP_FAIL after a 408/400 for a body that
+// did not arrive in time (the caller returns ESP_FAIL to close the session).
+static esp_err_t diag_read_json_body(httpd_req_t* req, size_t max, cJSON** out)
+{
+    *out = nullptr;
+    if (req->content_len == 0) {
+        send_json_error(req, "400 Bad Request", "Empty request body");
+        return ESP_OK;
+    }
+    if (req->content_len > max) {
+        send_json_error(req, "413 Payload Too Large", "Request body too large");
+        return ESP_FAIL;  // unread body: close rather than parse it as a request
+    }
+    char body[160];
+    const int64_t deadline = esp_timer_get_time() + kDiagBodyTotalUs;
+    diag_set_rcvtimeo(req, kDiagBodyRecvMs);
+    size_t got = 0;
+    bool timed_out = false;
+    while (got < req->content_len) {
+        if (esp_timer_get_time() >= deadline) {
+            timed_out = true;
+            break;
+        }
+        const int r = httpd_req_recv(req, body + got, req->content_len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    diag_set_rcvtimeo(req, API_RECV_TIMEOUT * 1000);
+    if (got < req->content_len) {
+        ESP_LOGW(TAG, "%s: body incomplete (%u/%u bytes%s), closing", req->uri, (unsigned)got,
+                 (unsigned)req->content_len, timed_out ? ", timed out" : "");
+        if (timed_out) send_json_error(req, "408 Request Timeout", "Request body not received in time");
+        else send_json_error(req, "400 Bad Request", "Incomplete request body");
+        return ESP_FAIL;
+    }
+    body[got] = '\0';
+    *out = cJSON_Parse(body);
+    if (!*out) send_json_error(req, "400 Bad Request", "Invalid JSON");
+    return ESP_OK;
+}
+
 // ---- PUT /api/heatpump/raw-write (diagnostic single-register write) ----
 //
-// The validation, write and event run on the server thread: the event log
-// writes flash synchronously, which needs an internal-RAM stack, and a bus
-// write waits at most one in-flight poll transaction (as setpoint writes do).
-// The ~2 s wait for a fresh poll and the re-read run on the slow_req worker so
-// the server thread never waits for them. One write at a time.
+// Validation, the worker-slot reservation, the bus write and the event run on
+// the server thread: the event log writes flash synchronously, which needs an
+// internal-RAM stack, and a bus write waits at most one in-flight poll
+// transaction (as setpoint writes do). The slot is reserved BEFORE the write,
+// so a 503 means nothing was written. The ~2 s wait for a fresh poll of the
+// register's window and the re-read run on the slow_req worker, with the
+// result in a per-request heap struct. One write at a time.
 
 namespace {
 struct RawWritePending {
@@ -5962,38 +6026,51 @@ struct RawWritePending {
     bool before_known;
     uint16_t before;
     arctic::MaconResult result;
-    uint32_t polls_at_write;
+    uint32_t window_ok_at_write;
     int64_t written_us;
 };
-RawWritePending s_raw_write;
-// esp_timer time the current write started, 0 when idle. A stale claim (the
-// worker refused the job after the write) expires after kRawWriteClaimUs.
-std::atomic<int64_t> s_raw_write_claim{0};
-constexpr int64_t kRawWriteClaimUs = 10 * 1000 * 1000;
-constexpr int64_t kRawWriteMinWaitUs = 2000 * 1000;   // re-read no earlier than this
-constexpr int64_t kRawWriteMaxWaitUs = 3000 * 1000;   // bounded wait on the worker
+// True from the claim until the request is finished or dropped (no expiry).
+std::atomic<bool> s_raw_write_busy{false};
 }  // namespace
 
-static uint32_t raw_write_poll_count(void)
+static uint32_t raw_write_window_ok(uint16_t addr)
 {
-    return macon_master::get_bus_stats().poll.ok;
+    return macon_master::get_bus_stats().window_ok[macon_master::window_for_addr(addr)];
+}
+
+static void raw_write_release(void* ctx)
+{
+    free(ctx);
+    s_raw_write_busy.store(false);
 }
 
 static esp_err_t heatpump_raw_write_finish(httpd_req_t* req)
 {
-    const RawWritePending p = s_raw_write;
-    // Wait for at least 2 s and two fresh successful polls (the master
-    // alternates the two windows, so both have been re-read), at most 3 s.
-    for (;;) {
-        const int64_t waited = esp_timer_get_time() - p.written_us;
-        if (slow_request_aborting() || waited >= kRawWriteMaxWaitUs) break;
-        if (waited >= kRawWriteMinWaitUs && raw_write_poll_count() >= p.polls_at_write + 2) break;
-        vTaskDelay(pdMS_TO_TICKS(50));
+    RawWritePending* pp = static_cast<RawWritePending*>(slow_request_ctx());
+    if (pp == nullptr) {  // not reachable: the handler always commits a ctx
+        send_json_error(req, "500 Internal Server Error", "Lost request state");
+        return ESP_OK;
+    }
+    const RawWritePending p = *pp;
+    raw_write_release(pp);
+
+    // `after` only from a poll of the register's window that ran after the
+    // write: wait >= 2 s for one, at most 3 s.
+    bool refreshed = false;
+    if (p.result == arctic::MaconResult::Ok) {
+        for (;;) {
+            const int64_t waited = esp_timer_get_time() - p.written_us;
+            const uint32_t now_ok = raw_write_window_ok(p.addr);
+            if (slow_request_aborting() ||
+                raw_write_diag::readback_done(waited, now_ok, p.window_ok_at_write)) {
+                refreshed = raw_write_diag::readback_refreshed(now_ok, p.window_ok_at_write);
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
     }
     uint16_t after = 0;
-    const bool after_known = raw_write_poll_count() > p.polls_at_write &&
-                             arctic::getRawRegister(p.addr, &after);
-    s_raw_write_claim.store(0);
+    const bool after_known = refreshed && arctic::getRawRegister(p.addr, &after);
 
     char body[128];
     char before_s[8], after_s[8];
@@ -6018,7 +6095,8 @@ static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
         send_json_error(req, "401 Unauthorized", "API key required");
         return ESP_OK;
     }
-    cJSON* root = perf_read_json_body(req, 128);
+    cJSON* root = nullptr;
+    if (diag_read_json_body(req, 128, &root) != ESP_OK) return ESP_FAIL;
     if (!root) return ESP_OK;
     const cJSON* a = cJSON_GetObjectItem(root, "addr");
     const cJSON* v = cJSON_GetObjectItem(root, "value");
@@ -6040,44 +6118,58 @@ static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
         send_json_error(req, "409 Conflict", "Bus TX is paused (pause-polling)");
         return ESP_OK;
     }
-    const int64_t now = esp_timer_get_time();
-    int64_t claim = s_raw_write_claim.load();
-    if ((claim != 0 && now - claim < kRawWriteClaimUs) ||
-        !s_raw_write_claim.compare_exchange_strong(claim, now)) {
+    bool idle = false;
+    if (!s_raw_write_busy.compare_exchange_strong(idle, true)) {
         send_json_error(req, "409 Conflict", "Another register write is in progress");
         return ESP_OK;
     }
-
-    RawWritePending& p = s_raw_write;
-    p.addr = addr;
-    p.value = value;
-    p.before = 0;
-    p.before_known = macon_master::get_bus_stats().has_last_ok &&
-                     arctic::getRawRegister(addr, &p.before);
-    p.result = macon_master::write_register(addr, value);
-    p.polls_at_write = raw_write_poll_count();
-    p.written_us = esp_timer_get_time();
-    event_log_record(EVENT_REGISTER_WRITTEN,
-                     raw_write_diag::event_payload(addr, p.before_known, (uint8_t)p.before, value,
-                                                   (unsigned)p.result));
+    RawWritePending* p = static_cast<RawWritePending*>(calloc(1, sizeof(RawWritePending)));
+    if (p == nullptr) {
+        s_raw_write_busy.store(false);
+        send_json_error(req, "500 Internal Server Error", "Out of memory");
+        return ESP_OK;
+    }
+    // Reserve the worker slot first: on failure it has sent 503 and nothing
+    // is written.
+    slow_request_ticket_t ticket;
+    if (!slow_request_reserve(req, &ticket)) {
+        raw_write_release(p);
+        return ESP_OK;
+    }
+    // From here the response is sent by the worker on the async copy.
+    p->addr = addr;
+    p->value = value;
+    p->before_known = macon_master::get_bus_stats().has_last_ok &&
+                      arctic::getRawRegister(addr, &p->before);
+    p->window_ok_at_write = 0;
+    // A pause that started after the check above makes this WriteFailed with
+    // nothing sent (the pause is re-checked under the bus mutex).
+    p->result = macon_master::write_register(addr, value, &p->window_ok_at_write);
+    p->written_us = esp_timer_get_time();
+    event_log_record(EVENT_PARAM_CHANGED,
+                     raw_write_diag::event_payload(addr, p->before_known, (uint8_t)p->before, value,
+                                                   (unsigned)p->result));
     ESP_LOGW(TAG, "raw-write @%u: before=%d written=%u result=%s", (unsigned)addr,
-             p.before_known ? (int)(p.before & 0xFF) : -1, (unsigned)value,
-             raw_write_diag::result_key((unsigned)p.result));
-    return slow_request_defer(req, heatpump_raw_write_handler);
+             p->before_known ? (int)(p->before & 0xFF) : -1, (unsigned)value,
+             raw_write_diag::result_key((unsigned)p->result));
+    slow_request_commit(&ticket, heatpump_raw_write_handler, p, raw_write_release);
+    return ESP_OK;
 }
 
 // ---- PUT /api/heatpump/diag/pause-polling (diagnostic bus TX pause) ----
 //
-// Sets a RAM-only deadline that the master poll task checks itself; the task
-// resumes TX on its own when it passes and logs bus_resumed. A new call
-// replaces the deadline (shorten, or extend to at most 300 s from now).
+// Installs a RAM-only deadline under the bus mutex; the master poll task
+// checks it under the same mutex before every transaction and resumes (and
+// logs the resume) on its own when it passes. A call while paused may shorten
+// the pause but never extend it (409), so one pause never exceeds 300 s.
 static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
         send_json_error(req, "401 Unauthorized", "API key required");
         return ESP_OK;
     }
-    cJSON* root = perf_read_json_body(req, 64);
+    cJSON* root = nullptr;
+    if (diag_read_json_body(req, 64, &root) != ESP_OK) return ESP_FAIL;
     if (!root) return ESP_OK;
     const cJSON* s = cJSON_GetObjectItem(root, "seconds");
     uint32_t seconds = 0;
@@ -6093,9 +6185,19 @@ static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req)
         send_json_error(req, "409 Conflict", "Pausing needs the controller to be the bus master");
         return ESP_OK;
     }
-    const int64_t until_us = macon_master::pause_tx(seconds);
-    event_log_record(EVENT_BUS_PAUSED, seconds);
-    ESP_LOGW(TAG, "pause-polling: bus TX paused for %u s", (unsigned)seconds);
+    int64_t until_us = 0;
+    const macon_master::PauseResult r = macon_master::pause_tx(seconds, &until_us);
+    if (r == macon_master::PauseResult::NotActive) {
+        send_json_error(req, "409 Conflict", "Pausing needs the controller to be the bus master");
+        return ESP_OK;
+    }
+    if (r == macon_master::PauseResult::WouldExtend) {
+        send_json_error(req, "409 Conflict", "Would extend an active pause (it can only be shortened)");
+        return ESP_OK;
+    }
+    event_log_record(EVENT_PARAM_CHANGED, raw_write_diag::pause_payload(seconds));
+    ESP_LOGW(TAG, "pause-polling: bus TX paused for %u s (%s)", (unsigned)seconds,
+             r == macon_master::PauseResult::Shortened ? "shortened" : "new");
 
     const time_t now_unix = time(nullptr);
     char resume_s[24];
