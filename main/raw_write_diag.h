@@ -151,13 +151,36 @@ inline bool readback_done(int64_t waited_us, uint32_t window_ok_now, uint32_t wi
 //
 // One uninterrupted pause never exceeds kMaxPauseS: a call while paused may
 // shorten the pause (or keep it), never extend it.
-enum class PauseDecision { Start, Shorten, RejectExtend };
+enum class PauseDecision { Start, Shorten, RejectExtend, RejectNotResumed };
 
-inline PauseDecision pause_decide(int64_t now_us, int64_t current_until_us, uint32_t seconds)
+// `resume_pending`: a previous pause has not yet been followed by a poll
+// transmitted after its deadline (the bus is still silent). A new pause is
+// refused then, so back-to-back pauses can never keep the bus silent past
+// kMaxPauseS. Evaluated under the bus mutex.
+inline PauseDecision pause_decide(int64_t now_us, int64_t current_until_us, bool resume_pending,
+                                  uint32_t seconds)
 {
     const int64_t want = now_us + (int64_t)seconds * 1000000;
-    if (now_us >= current_until_us) return PauseDecision::Start;
+    if (now_us >= current_until_us) {
+        return resume_pending ? PauseDecision::RejectNotResumed : PauseDecision::Start;
+    }
     return want > current_until_us ? PauseDecision::RejectExtend : PauseDecision::Shorten;
 }
+
+// ---- Bounded body read -----------------------------------------------------
+enum class BodyVerdict { Ok, Incomplete, Timeout };
+
+// After the read loop: late (past the absolute deadline, even if complete),
+// incomplete (peer closed / error), or OK.
+inline BodyVerdict body_verdict(size_t got, size_t content_len, int64_t now_us, int64_t deadline_us)
+{
+    if (now_us >= deadline_us) return BodyVerdict::Timeout;
+    if (got < content_len) return BodyVerdict::Incomplete;
+    return BodyVerdict::Ok;
+}
+
+// A request rejected before its body was read (401) closes the session
+// rather than letting the server drain the body without a bound.
+inline bool close_after_reject(size_t content_len) { return content_len > 0; }
 
 }  // namespace raw_write_diag

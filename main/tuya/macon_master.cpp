@@ -73,7 +73,9 @@ static std::atomic<bool>        s_blocked{false};
 // transaction, so nothing transmits once pause_tx() has returned.
 static std::atomic<int64_t>     s_pause_until_us{0};
 static std::atomic<int64_t>     s_pause_started_us{0};
-// Set when a pause starts; the poll task clears it when it logs the resume.
+// Set (under the bus mutex) when a pause starts; cleared under the bus mutex by
+// the first poll transmitted after the deadline. While set, pause_tx() refuses
+// a new pause once the deadline has passed (NotResumed).
 static std::atomic<bool>        s_pause_resume_pending{false};
 
 // Diagnostics snapshot, published by the poll task / write paths and read by
@@ -143,18 +145,13 @@ static void poll_task(void *)
     ESP_LOGI(TAG, "Active-master poll task started");
     bool paused = false;
     for (;;) {
-        // Diagnostic pause: the deadline is re-checked under the bus mutex
-        // before each transaction. The task itself notices the deadline has
-        // passed and resumes (no timer or handler state involved).
-        if (s_pause_resume_pending.load() && esp_timer_get_time() >= s_pause_until_us.load() &&
-            s_pause_resume_pending.exchange(false)) {
-            paused = false;
-            const int64_t secs_us = s_pause_until_us.load() - s_pause_started_us.load();
-            const uint32_t secs = (uint32_t)((secs_us + 500000) / 1000000);
-            ESP_LOGW(TAG, "Bus TX resumed after %u s (diagnostic pause)", (unsigned)secs);
-            event_log_record(EVENT_PARAM_CHANGED, raw_write_diag::resume_payload(secs));
-        }
+        // Diagnostic pause: the deadline is checked under the bus mutex before
+        // each transaction, and the resume (the first poll transmitted after
+        // the deadline) is recorded under the same mutex, so pause_tx() sees
+        // a consistent state. No timer or handler state is involved.
         bool skipped = false;
+        bool resumed = false;
+        uint32_t resumed_secs = 0;
         if (s_bus_mutex && s_master) {
             // Each poll cycle is bracketed by the controller's image-lock so the
             // library sink can ingest decoded windows internally; the bus mutex
@@ -171,8 +168,20 @@ static void poll_task(void *)
                 const bool ok = (w == 1) ? s_master->poll_holding() : s_master->poll_telemetry();
                 publish_poll_stats(ok, w);
                 arctic::liveIngestEndCycle();
+                if (s_pause_resume_pending.load()) {
+                    // First transaction since the pause deadline: TX resumed.
+                    s_pause_resume_pending.store(false);
+                    resumed = true;
+                    const int64_t secs_us = s_pause_until_us.load() - s_pause_started_us.load();
+                    resumed_secs = (uint32_t)((secs_us + 500000) / 1000000);
+                }
                 xSemaphoreGive(s_bus_mutex);
             }
+        }
+        if (resumed) {
+            paused = false;
+            ESP_LOGW(TAG, "Bus TX resumed after %u s (diagnostic pause)", (unsigned)resumed_secs);
+            event_log_record(EVENT_PARAM_CHANGED, raw_write_diag::resume_payload(resumed_secs));
         }
         if (skipped) {
             if (!paused) {
@@ -275,10 +284,14 @@ PauseResult pause_tx(uint32_t seconds, int64_t *until_out)
     xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
     const int64_t now = esp_timer_get_time();
     const int64_t current = s_pause_until_us.load();
-    const raw_write_diag::PauseDecision d = raw_write_diag::pause_decide(now, current, seconds);
+    const raw_write_diag::PauseDecision d =
+        raw_write_diag::pause_decide(now, current, s_pause_resume_pending.load(), seconds);
     PauseResult r = PauseResult::Started;
     if (d == raw_write_diag::PauseDecision::RejectExtend) {
         r = PauseResult::WouldExtend;
+        *until_out = current;
+    } else if (d == raw_write_diag::PauseDecision::RejectNotResumed) {
+        r = PauseResult::NotResumed;
         *until_out = current;
     } else {
         const int64_t until = now + (int64_t)seconds * 1000000;
@@ -294,6 +307,7 @@ PauseResult pause_tx(uint32_t seconds, int64_t *until_out)
     xSemaphoreGive(s_bus_mutex);
     ESP_LOGW(TAG, "Bus TX pause %u s: %s", (unsigned)seconds,
              r == PauseResult::WouldExtend ? "rejected (would extend)" :
+             r == PauseResult::NotResumed ? "rejected (TX not resumed yet)" :
              r == PauseResult::Shortened ? "shortened" : "started");
     return r;
 }

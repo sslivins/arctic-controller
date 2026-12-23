@@ -5984,22 +5984,22 @@ static esp_err_t diag_read_json_body(httpd_req_t* req, size_t max, cJSON** out)
     const int64_t deadline = esp_timer_get_time() + kDiagBodyTotalUs;
     diag_set_rcvtimeo(req, kDiagBodyRecvMs);
     size_t got = 0;
-    bool timed_out = false;
     while (got < req->content_len) {
-        if (esp_timer_get_time() >= deadline) {
-            timed_out = true;
-            break;
-        }
+        if (esp_timer_get_time() >= deadline) break;
         const int r = httpd_req_recv(req, body + got, req->content_len - got);
         if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
         if (r <= 0) break;
         got += (size_t)r;
     }
     diag_set_rcvtimeo(req, API_RECV_TIMEOUT * 1000);
-    if (got < req->content_len) {
-        ESP_LOGW(TAG, "%s: body incomplete (%u/%u bytes%s), closing", req->uri, (unsigned)got,
-                 (unsigned)req->content_len, timed_out ? ", timed out" : "");
-        if (timed_out) send_json_error(req, "408 Request Timeout", "Request body not received in time");
+    // Absolute bound, checked again after the last recv (a recv may end past it).
+    const raw_write_diag::BodyVerdict verdict =
+        raw_write_diag::body_verdict(got, req->content_len, esp_timer_get_time(), deadline);
+    if (verdict != raw_write_diag::BodyVerdict::Ok) {
+        const bool late = verdict == raw_write_diag::BodyVerdict::Timeout;
+        ESP_LOGW(TAG, "%s: body incomplete or late (%u/%u bytes%s), closing", req->uri, (unsigned)got,
+                 (unsigned)req->content_len, late ? ", timed out" : "");
+        if (late) send_json_error(req, "408 Request Timeout", "Request body not received in time");
         else send_json_error(req, "400 Bad Request", "Incomplete request body");
         return ESP_FAIL;
     }
@@ -6052,7 +6052,9 @@ static esp_err_t heatpump_raw_write_finish(httpd_req_t* req)
         return ESP_OK;
     }
     const RawWritePending p = *pp;
-    raw_write_release(pp);
+    // The claim (s_raw_write_busy) stays held until the read-back snapshot
+    // below, so an overlapping raw-write gets 409 instead of changing the
+    // register under this request's `after`.
 
     // `after` only from a poll of the register's window that ran after the
     // write: wait >= 2 s for one, at most 3 s.
@@ -6071,6 +6073,7 @@ static esp_err_t heatpump_raw_write_finish(httpd_req_t* req)
     }
     uint16_t after = 0;
     const bool after_known = refreshed && arctic::getRawRegister(p.addr, &after);
+    raw_write_release(pp);  // snapshot taken: the next write may start
 
     char body[128];
     char before_s[8], after_s[8];
@@ -6093,7 +6096,9 @@ static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
     }
     if (!check_api_auth(req)) {
         send_json_error(req, "401 Unauthorized", "API key required");
-        return ESP_OK;
+        // An unread body would be drained on the server thread with no bound:
+        // close the session instead.
+        return raw_write_diag::close_after_reject(req->content_len) ? ESP_FAIL : ESP_OK;
     }
     cJSON* root = nullptr;
     if (diag_read_json_body(req, 128, &root) != ESP_OK) return ESP_FAIL;
@@ -6166,7 +6171,9 @@ static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
         send_json_error(req, "401 Unauthorized", "API key required");
-        return ESP_OK;
+        // An unread body would be drained on the server thread with no bound:
+        // close the session instead.
+        return raw_write_diag::close_after_reject(req->content_len) ? ESP_FAIL : ESP_OK;
     }
     cJSON* root = nullptr;
     if (diag_read_json_body(req, 64, &root) != ESP_OK) return ESP_FAIL;
@@ -6189,6 +6196,10 @@ static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req)
     const macon_master::PauseResult r = macon_master::pause_tx(seconds, &until_us);
     if (r == macon_master::PauseResult::NotActive) {
         send_json_error(req, "409 Conflict", "Pausing needs the controller to be the bus master");
+        return ESP_OK;
+    }
+    if (r == macon_master::PauseResult::NotResumed) {
+        send_json_error(req, "409 Conflict", "Previous pause has not resumed polling yet; retry shortly");
         return ESP_OK;
     }
     if (r == macon_master::PauseResult::WouldExtend) {
