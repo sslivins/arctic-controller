@@ -546,3 +546,122 @@ def test_failed_backup_sync_never_writes_flash(env, monkeypatch, which):
     assert env.tool.ops[-1] == "reset"                       # back to its own firmware
     assert bytes(env.flash) == env.original
     assert (bdir / "backup.json").is_file() and (bdir / "full.bin").is_file()   # backup kept
+
+# ---------------------------------------------------------------------------
+# #429 review (minor on blocker 2): host errors before the first write never
+# escape as tracebacks with the P4 left in download mode, and a failed lock
+# publication never removes another owner's lock.
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(os.name != "posix", reason="directory fsync is POSIX-only")
+@pytest.mark.parametrize("which", ["new_parent", "bdir_parent", "artifact_dir"])
+def test_early_backup_dir_sync_error_resets_and_exits_1(env, monkeypatch, capsys, which):
+    bdir = env.tmp / "new" / "bk"
+    target = {"new_parent": env.tmp, "bdir_parent": bdir.parent, "artifact_dir": bdir}[which]
+    real_dir = um._fsync_dir
+    calls = []
+
+    def sync_dir(p):
+        calls.append(Path(p).absolute())
+        # bdir itself is only synced as the parent of a written artifact.
+        if Path(p).absolute() == target.absolute():
+            raise OSError(5, "EIO")
+        real_dir(p)
+
+    monkeypatch.setattr(um, "_fsync_dir", sync_dir)
+    env.use(FakeTool(env.flash))
+    assert _migrate(env, bdir) == 1                      # no traceback: main() returned
+    assert target.absolute() in calls
+    assert "::error::usb_migrate: host error before the first write" in capsys.readouterr().out
+    assert env.tool.ops[-1] == "reset"
+    assert not any(op.startswith(("write", "erase")) for op in env.tool.ops)
+    assert bytes(env.flash) == env.original
+    assert not um.lock_path(MAC).exists()
+
+
+def test_artifact_write_error_resets_and_exits_1(env, monkeypatch):
+    def broken(path, data):
+        raise OSError(28, "ENOSPC")
+
+    monkeypatch.setattr(um, "write_private", broken)
+    env.use(FakeTool(env.flash))
+    assert _migrate(env, env.tmp / "bk") == 1
+    assert env.tool.ops[-1] == "reset"
+    assert bytes(env.flash) == env.original
+    assert not um.lock_path(MAC).exists()
+
+
+def test_missing_esptool_is_an_abort_not_a_traceback(env, capsys):
+    tool = um.Tool.__new__(um.Tool)
+    with pytest.raises(um.Abort):
+        tool._run(["/nonexistent/esptool-xyz", "version"])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory fsync is POSIX-only")
+def test_lock_publish_sync_error_withdraws_only_its_own_lock(env, monkeypatch):
+    """The lock is linked but its directory sync fails: the run withdraws its
+    own record (the device is unchanged) and resets the device."""
+    real_dir = um._fsync_dir
+    state = um.state_dir()
+
+    def sync_dir(p):
+        if Path(p).absolute() == state.absolute() and um.lock_path(MAC).exists():
+            raise OSError(5, "EIO")
+        real_dir(p)
+
+    monkeypatch.setattr(um, "_fsync_dir", sync_dir)
+    env.use(FakeTool(env.flash))
+    assert _migrate(env, env.tmp / "bk") == 1
+    assert not um.lock_path(MAC).exists()
+    assert env.tool.ops[-1] == "reset"
+    assert not any(op.startswith(("write", "erase")) for op in env.tool.ops)
+    assert bytes(env.flash) == env.original
+    assert (env.tmp / "bk" / "backup.json").is_file()            # backup kept
+
+
+def test_lock_publish_error_never_removes_another_owners_lock(env, monkeypatch):
+    """Another run's lock replaced ours between publish and withdrawal: the
+    withdrawal compares the record and leaves it."""
+    meta = {"sha256_full": "a" * 64, "created_utc": "t1"}
+    other = {"sha256_full": "b" * 64, "created_utc": "t2"}
+    real_dir = um._fsync_dir
+    lp = um.lock_path(MAC)
+
+    def sync_dir(p):
+        if lp.exists() and json.loads(lp.read_bytes())["sha256_full"] == "a" * 64:
+            # Simulate the other owner's lock appearing in place of ours.
+            os.unlink(lp)
+            lp.write_text(json.dumps({"mac": MAC, "backup_dir": "/elsewhere", **other}))
+            raise OSError(5, "EIO")
+        real_dir(p)
+
+    monkeypatch.setattr(um, "_fsync_dir", sync_dir)
+    with pytest.raises(um.Abort):
+        um.write_lock(MAC, env.tmp / "mine", meta)
+    assert json.loads(lp.read_bytes())["backup_dir"] == "/elsewhere"
+
+
+def test_lock_dir_create_error_is_an_abort(env, monkeypatch):
+    state = um.state_dir()
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text("not a directory")                  # mkdir under it fails
+    monkeypatch.setattr(um, "lock_path", lambda mac: state / "sub" / "x.json")
+    with pytest.raises(um.Abort):
+        um.write_lock(MAC, env.tmp / "bk", {"sha256_full": "a" * 64, "created_utc": "t"})
+    assert state.read_text() == "not a directory"
+
+
+def test_restore_lock_clear_error_still_resets(env, monkeypatch):
+    env.use(FakeTool(env.flash, fail_at="write:0x8000"))
+    bdir = env.tmp / "bk"
+    with pytest.raises(Interrupt):
+        _migrate(env, bdir)
+    tool = env.use(FakeTool(env.flash))
+
+    def broken(mac):
+        raise OSError(30, "EROFS")
+
+    monkeypatch.setattr(um, "clear_lock", broken)
+    assert _restore(bdir) == 1
+    assert bytes(env.flash) == env.original              # restored and verified
+    assert tool.ops[-1] == "reset"                       # not left in download mode
+    assert um.lock_path(MAC).exists()                    # kept; reported for removal by hand

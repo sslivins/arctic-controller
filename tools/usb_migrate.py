@@ -105,7 +105,10 @@ class Tool:
         return f"{sys.executable} -m esptool" if names[0] == "esptool" else f"{sys.executable} -m espefuse"
 
     def _run(self, cmd: list[str], check: bool = True) -> str:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        except OSError as exc:
+            raise Abort(f"could not run {' '.join(cmd)}: {exc}") from exc
         if check and p.returncode != 0:
             tail = "\n".join(p.stdout.strip().splitlines()[-15:])
             raise Abort(f"command failed ({p.returncode}): {' '.join(cmd)}\n{tail}")
@@ -178,7 +181,7 @@ def reset_untouched(tool: Tool) -> None:
     try:
         tool.esp("read-mac", after="hard-reset")
         log("nothing was written; the device was reset into its own firmware")
-    except Abort as exc:
+    except (Abort, OSError) as exc:
         log(f"nothing was written, but the reset failed ({exc}); power-cycle the unit")
 
 
@@ -360,31 +363,58 @@ def write_lock(mac: str, bdir: Path, meta: dict) -> None:
     retried run can never replace it, and a reader never sees a partial
     record), and the directory is fsynced."""
     lp = lock_path(mac)
-    if not lp.parent.exists():
-        lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _fsync_dir(lp.parent.parent)
+    try:
+        if not lp.parent.exists():
+            lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _fsync_dir(lp.parent.parent)
+    except OSError as exc:
+        raise Abort(f"could not create the lock directory {lp.parent} ({exc}); nothing written") from exc
     body = json.dumps({"mac": mac, "backup_dir": str(bdir.resolve()),
                        "sha256_full": meta["sha256_full"], "started_utc": meta["created_utc"]},
                       indent=2, sort_keys=True).encode()
     tmp = lp.with_name(f"{lp.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    published = False
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(body)
-            fh.flush()
-            os.fsync(fh.fileno())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.link(tmp, lp)
-        except FileExistsError:
-            raise Abort(f"another migration of {mac} holds the lock {lp}; nothing written")
-    finally:
-        try:
-            tmp.unlink()
-        except FileNotFoundError:
-            pass
-    _fsync_dir(lp.parent)
-    if json.loads(lp.read_bytes()) != json.loads(body):
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(body)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.link(tmp, lp)
+            except FileExistsError:
+                raise Abort(f"another migration of {mac} holds the lock {lp}; nothing written")
+            published = True
+        finally:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+        _fsync_dir(lp.parent)
+    except OSError as exc:
+        # Nothing is written to the device yet. Withdraw the lock only if it
+        # is this run's own record; never remove another owner's.
+        if published:
+            _withdraw_own_lock(lp, body)
+        raise Abort(f"could not publish the lock {lp} durably ({exc}); nothing written") from exc
+    try:
+        mine = json.loads(lp.read_bytes()) == json.loads(body)
+    except (OSError, ValueError) as exc:
+        raise Abort(f"could not read back the lock {lp} ({exc}); nothing written") from exc
+    if not mine:
         raise Abort(f"the lock {lp} does not hold this run's record; nothing written")
+
+
+def _withdraw_own_lock(lp: Path, body: bytes) -> None:
+    """Best effort: remove `lp` only while it still holds exactly `body`."""
+    try:
+        if lp.read_bytes() == body:
+            lp.unlink()
+            _fsync_dir(lp.parent)
+    except OSError as exc:
+        log(f"could not withdraw this run's lock {lp} ({exc}); the device is unchanged, "
+            f"remove it by hand after checking it names this run's backup")
 
 
 def read_lock(mac: str) -> dict | None:
@@ -493,6 +523,11 @@ def migrate(a) -> int:
     except Abort:
         reset_untouched(tool)
         raise
+    except OSError as exc:
+        # A host-side failure (backup directory, file write, fsync) before the
+        # lock: the device is unchanged and the lock was never published.
+        reset_untouched(tool)
+        raise Abort(f"host error before the first write ({exc}); nothing written") from exc
 
     # Mutation. The bootloader is not written; image header fields are kept.
     restore_hint = (f"python tools/usb_migrate.py restore --port {a.port} --backup-dir {bdir}")
@@ -510,12 +545,19 @@ def migrate(a) -> int:
                     hex(APP_OFF), str(art["app"]))
         tool.verify(hex(NVS_OFF), str(nvs))
         tool.verify(hex(BOOTLOADER_OFF), str(boot))
-    except Abort:
+    except (Abort, OSError) as exc:
         log("FAILED after the first write. The device is in download mode. Restore with:")
         log(f"  {restore_hint}")
+        if isinstance(exc, OSError):
+            raise Abort(f"host error after the first write ({exc}); the lock and backup are kept") from exc
         raise
     log("verified: new table/otadata/app on flash, NVS and bootloader unchanged")
-    clear_lock(ident["mac"])
+    try:
+        clear_lock(ident["mac"])
+    except OSError as exc:
+        tool.esp("read-mac", after="hard-reset")
+        raise Abort(f"migrated and verified, but the lock {lock_path(ident['mac'])} could not be "
+                    f"removed ({exc}); the device is booting. Remove the lock by hand") from exc
     tool.esp("read-mac", after="hard-reset")
     log("migration done; the device is booting ota_0")
     result = {"ok": True, "transition": trans["id"], "source_table_sha": cur_sha,
@@ -556,7 +598,12 @@ def restore(a) -> int:
     log("restoring the full backup...")
     tool.write_keep("0x0", str(full))
     tool.verify("0x0", str(full))
-    clear_lock(meta["mac"])
+    try:
+        clear_lock(meta["mac"])
+    except OSError as exc:
+        tool.esp("read-mac", after="hard-reset")
+        raise Abort(f"restored and verified, but the lock {lock_path(meta['mac'])} could not be "
+                    f"removed ({exc}); the device is booting. Remove the lock by hand") from exc
     tool.esp("read-mac", after="hard-reset")
     log(f"restored {meta['sha256_full'][:16]} and verified; the device is booting")
     print(json.dumps({"ok": True, "restored_sha256": meta["sha256_full"]}, sort_keys=True))
@@ -585,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         return migrate(a) if a.cmd == "migrate" else restore(a)
-    except (Abort, gate.GateError) as exc:
+    except (Abort, gate.GateError, OSError) as exc:
         print(f"::error::usb_migrate: {exc}", flush=True)
         return 1
 
