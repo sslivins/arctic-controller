@@ -100,8 +100,14 @@ jobs:
           jq -e '.suites.ui == "success" and .suites.api == "success" and .suites.web == "success" and .suites.rs485 == "success" and .suites.upgrade == "success"' "$FILE" > /dev/null \
             || { echo "::error::Attestation records a non-passing suite"; exit 1; }
           # Partition-table block (#429): checked against the manifest of the
-          # validated commit (this checkout is main == TARGET_SHA).
-          python3 tools/partition_gate.py check-attestation --attestation "$FILE"
+          # validated commit (this checkout is main == TARGET_SHA) and the
+          # field baseline as it is now: the latest release's table decides
+          # whether this release needs migrate or same evidence.
+          LATEST=$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)
+          gh release download "$LATEST" --repo "${{ github.repository }}" \
+            --pattern partition-table.bin --dir field-baseline
+          python3 tools/partition_gate.py check-attestation --attestation "$FILE" \
+            --baseline-table field-baseline/partition-table.bin
           echo "pt_mode=$(jq -r .partition_table.mode "$FILE")" >> "$GITHUB_OUTPUT"
           echo "pt_target=$(jq -r .partition_table.target_digest "$FILE")" >> "$GITHUB_OUTPUT"
           echo "✅ Attestation verified for $TARGET_SHA (run $RUN_ID)"

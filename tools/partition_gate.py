@@ -17,15 +17,17 @@ Subcommands (all fail closed, exit 1 with a ::error:: line):
   mode       --latest BIN [--manifest M]
                                  field baseline -> "migrate" (it is a transition's
                                  `from`) or "same" (it is `expected`); anything else fails
-  ota-proof  --mode M --baseline-table BIN --info-json J
+  ota-proof  --mode M --baseline-table BIN --info-json J [fingerprint]
                                  after the OTA: committed, on the field's table, capture state right
-  migrated   --table BIN --info-json J
-                                 after the USB migration: approved table, capture open
+  migrated   --table BIN --info-json J [fingerprint]
+                                 after the USB migration: approved table, capture ready and recording
+             fingerprint: --ota-status-json J --running LABEL --build-sha SHA --version V
   attest     --mode ... --baseline-tag ... --baseline-digest ... --target-digest ...
              --ota-ok ... --migration-ok ... --fallback-used ...
                                  prints the attestation's partition_table block (JSON)
-  check-attestation --attestation FILE [--manifest M] [--built-digest X]
-                                 validates that block against the manifest
+  check-attestation --attestation FILE --baseline-table BIN [--manifest M] [--built-digest X]
+                                 validates that block against the manifest and the
+                                 latest release's table as it is now
 
 Writes `key=value` lines to $GITHUB_OUTPUT when it is set.
 """
@@ -183,10 +185,28 @@ def check_build(manifest: dict, table: bytes, sdkconfig_h: str) -> str:
     return digest
 
 
-def check_attestation_block(att: dict, manifest: dict, built_digest: str | None = None) -> dict:
+def check_attestation_block(att: dict, manifest: dict, baseline_digest: str,
+                            built_digest: str | None = None) -> dict:
+    """The attestation must prove the path *today's* field baseline takes.
+
+    baseline_digest is the digest of the latest release's table, read when
+    the attestation is consumed (reuse or release), not when it was made. An
+    attestation for a `migrate` run does not cover a build whose baseline is
+    already the new table, and the other way round."""
     pt = att.get("partition_table")
     if not isinstance(pt, dict):
         raise GateError("attestation has no partition_table block")
+    if not SHA_RE.match(str(baseline_digest or "")):
+        raise GateError("the current field baseline's table digest is required")
+    want_mode, want_tid = resolve_mode(manifest, baseline_digest)
+    if pt.get("mode") != want_mode:
+        raise GateError(f"attestation mode {pt.get('mode')!r} does not match the current field "
+                        f"baseline, which needs {want_mode!r}")
+    if pt.get("baseline_digest") != baseline_digest:
+        raise GateError("attestation baseline_digest is not the current field baseline's table")
+    if want_mode == "migrate" and pt.get("migration_id") != want_tid:
+        raise GateError(f"attestation migration_id {pt.get('migration_id')!r} is not the "
+                        f"transition for the current baseline ({want_tid})")
     exp = manifest["expected"]
     if pt.get("target_digest") != exp:
         raise GateError("attestation target_digest is not the manifest's expected table")
@@ -235,11 +255,37 @@ def _same_partitions(info: dict, table: bytes, what: str) -> None:
         raise GateError(f"the device's partitions are not {what}: device {got}, expected {want}")
 
 
-def check_ota_proof(mode: str, info: dict, baseline_table: bytes) -> None:
-    """After the OTA: running the field's table, committed, capture state right."""
+def _build_and_commit(info: dict, ota_status: dict | None, running: str | None,
+                      build_sha: str | None, version: str | None,
+                      states: tuple = ("valid",), commits: tuple = ("committed",)) -> None:
     ota = info.get("ota") or {}
-    if ota.get("image_state") != "valid":
-        raise GateError(f"ota.image_state is {ota.get('image_state')!r}, expected 'valid'")
+    if ota.get("image_state") not in states:
+        raise GateError(f"ota.image_state is {ota.get('image_state')!r}, expected one of {states}")
+    if running is not None and ota.get("running_partition") != running:
+        raise GateError(f"running from {ota.get('running_partition')!r}, expected {running!r}")
+    if version is not None and info.get("version") != version:
+        raise GateError(f"the device runs {info.get('version')!r}, expected {version!r}")
+    if ota_status is not None:
+        if ota_status.get("commit_status") not in commits:
+            raise GateError(f"commit_status is {ota_status.get('commit_status')!r}, expected one of {commits}")
+        if ota_status.get("running_partition") not in (None, ota.get("running_partition")):
+            raise GateError("/api/ota/status and /api/info disagree on the running partition")
+        if build_sha is not None and ota_status.get("build_sha") != build_sha:
+            raise GateError(f"the device's build_sha is {ota_status.get('build_sha')!r}, "
+                            f"expected {build_sha!r}")
+    elif build_sha is not None:
+        raise GateError("a build fingerprint check needs /api/ota/status")
+
+
+def check_ota_proof(mode: str, info: dict, baseline_table: bytes, ota_status: dict | None = None,
+                    running: str | None = None, build_sha: str | None = None,
+                    version: str | None = None) -> None:
+    """After the OTA: this build, committed, from the slot the OTA wrote, on
+    the field's table, with the capture state that table implies.
+
+    The baseline install erases flash and boots ota_0, so an OTA that really
+    happened runs from ota_1 (running='ota_1')."""
+    _build_and_commit(info, ota_status, running, build_sha, version)
     _same_partitions(info, baseline_table, "the release's table")
     geo = (info.get("history") or {}).get("geometry")
     fc = info.get("fault_capture") or {}
@@ -259,21 +305,34 @@ def check_ota_proof(mode: str, info: dict, baseline_table: bytes) -> None:
 MIGRATED_GATES = ("usb_initial", "valid")
 
 
-def check_migrated(info: dict, table: bytes) -> None:
+def check_migrated(info: dict, table: bytes, ota_status: dict | None = None,
+                   running: str | None = None, build_sha: str | None = None,
+                   version: str | None = None) -> None:
     """After the USB migration: the approved table, and capture open.
 
     The gate reads usb_initial only if otadata is still blank. The IDF 6.1
     bootloader writes ota_seq into blank otadata on the first boot (state
     valid), so a migrated unit normally reports valid. Both mean a committed
-    image with nothing pending; anything else (pending_verify, ...) fails."""
+    image with nothing pending; anything else (pending_verify, ...) fails.
+
+    Positive evidence only: the scan finished (ready) and new trips are
+    written (recording), no commit hold, and (when given) this build running
+    from ota_0, where the migration put it. A USB-written image has nothing
+    to commit: image_state valid (or undefined with blank otadata) and
+    commit_status committed or not_pending."""
+    _build_and_commit(info, ota_status, running, build_sha, version,
+                      states=("valid", "undefined"), commits=("committed", "not_pending"))
+    if (info.get("ota") or {}).get("hold") is True:
+        raise GateError("an OTA commit hold is active after the migration")
     _same_partitions(info, table, "the approved table")
     geo = (info.get("history") or {}).get("geometry")
     if geo != "current":
         raise GateError(f"history.geometry is {geo!r} after the migration, expected 'current'")
     fc = info.get("fault_capture") or {}
-    if fc.get("available") is not True or fc.get("gate") not in MIGRATED_GATES:
-        raise GateError(f"fault_capture after the migration is {fc!r}, expected available "
-                        "true with gate usb_initial or valid")
+    if (fc.get("available") is not True or fc.get("gate") not in MIGRATED_GATES
+            or fc.get("ready") is not True or fc.get("recording") is not True):
+        raise GateError(f"fault_capture after the migration is {fc!r}, expected available, "
+                        "ready and recording true with gate usb_initial or valid")
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +358,18 @@ def _bool(text: str):
     raise GateError(f"not a boolean: {text!r}")
 
 
+def _fingerprint_args(p) -> None:
+    p.add_argument("--ota-status-json", help="/api/ota/status body (commit + build_sha)")
+    p.add_argument("--running", help="expected running partition label")
+    p.add_argument("--build-sha", help="expected /api/ota/status build_sha")
+    p.add_argument("--version", help="expected /api/info version")
+
+
+def _fingerprint(a) -> tuple:
+    ota = _info(a.ota_status_json) if a.ota_status_json else None
+    return ota, a.running, a.build_sha, a.version
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -315,9 +386,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mode", required=True)
     p.add_argument("--baseline-table", type=Path, required=True)
     p.add_argument("--info-json", required=True)
+    _fingerprint_args(p)
     p = sub.add_parser("migrated")
     p.add_argument("--table", type=Path, required=True)
     p.add_argument("--info-json", required=True)
+    _fingerprint_args(p)
     p = sub.add_parser("attest")
     for name in ("mode", "baseline-tag", "baseline-digest", "target-digest", "ota-ok",
                  "migration-ok", "fallback-used"):
@@ -326,6 +399,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("check-attestation")
     p.add_argument("--attestation", type=Path, required=True)
     p.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    p.add_argument("--baseline-table", type=Path, required=True,
+                   help="the latest release's partition-table.bin, read now")
     p.add_argument("--built-digest")
     a = ap.parse_args(argv)
     try:
@@ -346,10 +421,11 @@ def main(argv: list[str] | None = None) -> int:
             mode, tid = resolve_mode(m, d)
             _out(digest=d, mode=mode, migration_id=tid or "")
         elif a.cmd == "ota-proof":
-            check_ota_proof(a.mode, _info(a.info_json), a.baseline_table.read_bytes())
+            check_ota_proof(a.mode, _info(a.info_json), a.baseline_table.read_bytes(),
+                            *_fingerprint(a))
             print(f"OK: OTA proof ({a.mode})")
         elif a.cmd == "migrated":
-            check_migrated(_info(a.info_json), a.table.read_bytes())
+            check_migrated(_info(a.info_json), a.table.read_bytes(), *_fingerprint(a))
             print("OK: migrated to the approved table; fault capture open")
         elif a.cmd == "attest":
             block = {
@@ -362,7 +438,9 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "check-attestation":
             m = load_manifest(a.manifest)
             att = json.loads(a.attestation.read_text(encoding="utf-8"))
-            pt = check_attestation_block(att, m, a.built_digest)
+            if not a.baseline_table.is_file():
+                raise GateError(f"latest release table missing: {a.baseline_table}")
+            pt = check_attestation_block(att, m, sha256(a.baseline_table.read_bytes()), a.built_digest)
             print(f"OK: partition_table attestation ({pt['mode']})")
     except GateError as exc:
         print(f"::error::{exc}")

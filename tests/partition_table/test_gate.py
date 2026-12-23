@@ -193,14 +193,51 @@ def _att(**over) -> dict:
     return {"partition_table": block}
 
 
+def _from() -> str:
+    return _manifest()["transitions"][0]["from"]
+
+
+def _same_att() -> dict:
+    m = _manifest()
+    return _att(mode="same", baseline_digest=m["expected"], migration_id=None, migration_ok="skipped")
+
+
 def test_attestation_migrate_ok():
-    gate.check_attestation_block(_att(), _manifest(), _manifest()["expected"])
+    gate.check_attestation_block(_att(), _manifest(), _from(), _manifest()["expected"])
 
 
 def test_attestation_same_ok():
     m = _manifest()
-    gate.check_attestation_block(
-        _att(mode="same", baseline_digest=m["expected"], migration_id=None, migration_ok="skipped"), m)
+    gate.check_attestation_block(_same_att(), m, m["expected"])
+
+
+def test_migrate_evidence_does_not_cover_a_same_baseline():
+    """Made while 3.16 was the field baseline; consumed after 3.17 released."""
+    m = _manifest()
+    with pytest.raises(gate.GateError, match="needs 'same'"):
+        gate.check_attestation_block(_att(), m, m["expected"])
+
+
+def test_same_evidence_does_not_cover_a_migrate_baseline():
+    with pytest.raises(gate.GateError, match="needs 'migrate'"):
+        gate.check_attestation_block(_same_att(), _manifest(), _from())
+
+
+def test_attestation_needs_an_approved_current_baseline():
+    with pytest.raises(gate.GateError, match="neither"):
+        gate.check_attestation_block(_att(), _manifest(), "2" * 64)
+    with pytest.raises(gate.GateError, match="digest is required"):
+        gate.check_attestation_block(_att(), _manifest(), "")
+
+
+def test_handoff_after_release():
+    """After 3.17 ships, the transition stays in the manifest; a new build's
+    evidence is `same` and the old migrate evidence stops being reusable."""
+    m = _manifest()
+    assert gate.resolve_mode(m, m["expected"]) == ("same", None)
+    gate.check_attestation_block(_same_att(), m, m["expected"], m["expected"])
+    with pytest.raises(gate.GateError):
+        gate.check_attestation_block(_att(), m, m["expected"], m["expected"])
 
 
 @pytest.mark.parametrize("over, match", [
@@ -209,30 +246,30 @@ def test_attestation_same_ok():
     ({"fallback_used": True}, "fallback"),
     ({"migration_ok": False}, "migration did not pass"),
     ({"migration_ok": "skipped"}, "migration did not pass"),
-    ({"migration_id": "other"}, "not in the manifest"),
-    ({"baseline_digest": "1" * 64}, "baseline/target"),
-    ({"mode": "both"}, "invalid"),
-    ({"mode": "same", "migration_ok": "skipped", "migration_id": None}, "baseline is not"),
+    ({"migration_id": "other"}, "not the transition"),
+    ({"baseline_digest": "1" * 64}, "current field baseline"),
+    ({"mode": "both"}, "does not match"),
+    ({"mode": "same", "migration_ok": "skipped", "migration_id": None}, "does not match"),
 ])
 def test_attestation_rejects(over, match):
     with pytest.raises(gate.GateError, match=match):
-        gate.check_attestation_block(_att(**over), _manifest())
+        gate.check_attestation_block(_att(**over), _manifest(), _from())
 
 
 def test_attestation_same_with_a_migration_fails():
     m = _manifest()
     with pytest.raises(gate.GateError, match="skipped"):
-        gate.check_attestation_block(_att(mode="same", baseline_digest=m["expected"]), m)
+        gate.check_attestation_block(_att(mode="same", baseline_digest=m["expected"]), m, m["expected"])
 
 
 def test_attestation_missing_block_fails():
     with pytest.raises(gate.GateError, match="no partition_table"):
-        gate.check_attestation_block({}, _manifest())
+        gate.check_attestation_block({}, _manifest(), _from())
 
 
 def test_release_rejects_a_build_on_another_table():
     with pytest.raises(gate.GateError, match="not the built table"):
-        gate.check_attestation_block(_att(), _manifest(), built_digest="1" * 64)
+        gate.check_attestation_block(_att(), _manifest(), _from(), built_digest="1" * 64)
 
 
 def test_cli_attest_round_trip(tmp_path, capsys):
@@ -246,7 +283,18 @@ def test_cli_attest_round_trip(tmp_path, capsys):
     block = json.loads(capsys.readouterr().out)
     att = tmp_path / "att.json"
     att.write_text(json.dumps({"partition_table": block}))
-    assert gate.main(["check-attestation", "--attestation", str(att), "--built-digest", m["expected"]]) == 0
+    legacy = tmp_path / "legacy.bin"
+    legacy.write_bytes(_legacy_table())
+    current = tmp_path / "current.bin"
+    current.write_bytes(_current_table())
+    assert gate.main(["check-attestation", "--attestation", str(att), "--baseline-table", str(legacy),
+                      "--built-digest", m["expected"]]) == 0
+    # The same evidence once the field baseline already has the new table.
+    assert gate.main(["check-attestation", "--attestation", str(att), "--baseline-table", str(current),
+                      "--built-digest", m["expected"]]) == 1
+    # No baseline table: fail closed.
+    assert gate.main(["check-attestation", "--attestation", str(att),
+                      "--baseline-table", str(tmp_path / "missing.bin")]) == 1
 
 
 # --- device proofs ----------------------------------------------------------
@@ -291,18 +339,18 @@ def test_ota_proof_same_mode():
 
 def test_migrated():
     ok = _info_for(_current_table(), history={"geometry": "current"},
-                   fault_capture={"available": True, "reason": None, "gate": "usb_initial"},
-                   ota={"image_state": "undefined"})
+                   fault_capture={"available": True, "ready": True, "recording": True,
+                                  "reason": None, "gate": "usb_initial"},
+                   ota={"image_state": "undefined", "running_partition": "ota_0", "hold": False})
     gate.check_migrated(ok, _current_table())
     with pytest.raises(gate.GateError, match="approved table"):
         gate.check_migrated(_info_for(_legacy_table(), history={"geometry": "current"}), _current_table())
     # The bootloader writes ota_seq into blank otadata on first boot: valid is the usual gate.
-    gate.check_migrated(dict(ok, fault_capture={"available": True, "reason": None, "gate": "valid"}),
-                        _current_table())
+    gate.check_migrated(dict(ok, fault_capture=dict(ok["fault_capture"], gate="valid")), _current_table())
     bad = dict(ok, fault_capture={"available": False, "reason": "partition_table", "gate": "usb_initial"})
     with pytest.raises(gate.GateError, match="usb_initial"):
         gate.check_migrated(bad, _current_table())
-    pending = dict(ok, fault_capture={"available": True, "reason": None, "gate": "pending_verify"})
+    pending = dict(ok, fault_capture=dict(ok["fault_capture"], gate="pending_verify"))
     with pytest.raises(gate.GateError, match="pending_verify"):
         gate.check_migrated(pending, _current_table())
 
@@ -313,3 +361,44 @@ def test_cli_ota_proof_rejects_garbage(tmp_path):
     assert gate.main(["ota-proof", "--mode", "migrate", "--baseline-table", str(t), "--info-json", ""]) == 1
     assert gate.main(["ota-proof", "--mode", "migrate", "--baseline-table", str(t),
                       "--info-json", json.dumps(_info_for(_legacy_table()))]) == 0
+
+
+def _migrated_ok() -> dict:
+    return _info_for(_current_table(), version="3.17.0", history={"geometry": "current"},
+                     fault_capture={"available": True, "ready": True, "recording": True,
+                                    "reason": None, "gate": "valid"},
+                     ota={"image_state": "valid", "running_partition": "ota_0", "hold": False})
+
+
+OTA_OK = {"commit_status": "not_pending", "running_partition": "ota_0", "build_sha": "abc1234"}
+
+
+def test_migrated_with_the_build_fingerprint():
+    gate.check_migrated(_migrated_ok(), _current_table(), OTA_OK, "ota_0", "abc1234", "3.17.0")
+
+
+@pytest.mark.parametrize("info_over, ota_over, match", [
+    ({"fault_capture": {"available": True, "ready": False, "recording": False, "gate": "valid"}}, {}, "ready"),
+    ({"fault_capture": {"available": True, "ready": True, "recording": False, "gate": "valid"}}, {}, "recording"),
+    ({"ota": {"image_state": "valid", "running_partition": "ota_1", "hold": False}}, {}, "running from"),
+    ({"ota": {"image_state": "valid", "running_partition": "ota_0", "hold": True}}, {}, "hold"),
+    ({"version": "3.16.0"}, {}, "runs"),
+    ({}, {"build_sha": "0000000"}, "build_sha"),
+    ({}, {"commit_status": "waiting_for_ui"}, "commit_status"),
+])
+def test_migrated_needs_positive_evidence(info_over, ota_over, match):
+    info = dict(_migrated_ok(), **info_over)
+    with pytest.raises(gate.GateError, match=match):
+        gate.check_migrated(info, _current_table(), dict(OTA_OK, **ota_over), "ota_0", "abc1234", "3.17.0")
+
+
+def test_ota_proof_needs_the_flipped_slot_and_a_commit():
+    ota = {"commit_status": "committed", "running_partition": "ota_1", "build_sha": "abc1234"}
+    info = _info_for(_legacy_table())
+    gate.check_ota_proof("migrate", info, _legacy_table(), ota, "ota_1", "abc1234")
+    with pytest.raises(gate.GateError, match="running from"):
+        gate.check_ota_proof("migrate", info, _legacy_table(), dict(ota, running_partition="ota_0"), "ota_0x")
+    with pytest.raises(gate.GateError, match="commit_status"):
+        gate.check_ota_proof("migrate", info, _legacy_table(), dict(ota, commit_status="not_pending"), "ota_1")
+    with pytest.raises(gate.GateError, match="needs /api/ota/status"):
+        gate.check_ota_proof("migrate", info, _legacy_table(), None, "ota_1", "abc1234")

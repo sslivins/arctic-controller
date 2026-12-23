@@ -206,21 +206,49 @@ pins it: `expected` is the sha256 of the table this tree builds, and each
 - **Mode**: the latest release's table decides it. `same` = it is `expected`;
   `migrate` = it is a transition's `from`; anything else fails the run.
 - **OTA proof** (both modes, OTA path only): after the OTA, `/api/info` must
-  show `ota.image_state: valid` and partitions equal to the release's table.
+  show `ota.image_state: valid`, running `ota_1` (the baseline install booted
+  `ota_0`, so this proves the slot flipped), partitions equal to the release's
+  table, and `/api/ota/status` must report this build's `build_sha` and
+  `commit_status: committed`. The release's seeded events and telemetry must
+  still be there, so the erase below is observable.
   In `migrate` mode also `history.geometry: legacy_2m` and fault capture
   unavailable with reason `partition_table` (the degraded field state).
 - **USB migration** (`migrate` mode only): `tools/usb_migrate.py --source
   artifact` moves the bench to the new table (full verified backup in a 0700
-  runner temp dir, deleted afterwards; only hashes are uploaded), then
-  `/api/info` must show the new partitions, `geometry: current` and capture
-  available with gate `valid` (or `usb_initial`). The suites then run on the new table.
+  runner temp dir, deleted afterwards; only hashes are uploaded). The app it
+  writes must match the checksum the hosted build job recorded. Readiness is
+  positive evidence only, polled for up to 240 s: this build running from
+  `ota_0` with nothing to commit and no hold, the new partitions, `geometry:
+  current`, and capture available, `ready` and `recording` with gate `valid`
+  (or `usb_initial`). `tests/upgrade/nvs_fixture.py` then proves NVS survived
+  through the API (a fixture HA client whose token still works, the 8443
+  identity certificate fingerprint, TLS status, settings), the history was
+  erased (no pre-USB event) and telemetry records again. The suites then run
+  on the new table.
 - **Attestation**: a `partition_table` block (mode, baseline tag and digest,
   target digest, migration id, `ota_ok`, `migration_ok`, `fallback_used`)
   is validated on write, on reuse and by create-release; the release also
   requires the production table to equal the attested target.
 
-`usb-migration-rehearsal.yml` (manual, `ota-device-hardware` group) rehearses
-migrate -> restore on the bench from `ota_1`.
+- **Field baseline at consumption**: reuse and create-release re-read the
+  latest release's table and require the attestation's mode, migration id and
+  baseline digest to match it, so evidence made against the old table does
+  not cover a release once the field baseline is the new table (and the other
+  way round).
+
+`usb-migration-rehearsal.yml` (workflow_dispatch only, `ota-device-hardware`
+group) rehearses migrate -> restore on the bench from `ota_1` with the same
+checks, and `--expect restored` (the pre-USB events are back).
+
+**Bench lease.** Every job that drives the bench (device-tests, the rehearsal)
+first takes a host-side lease, `.github/scripts/bench_lease.sh take`
+(`flock` on `/var/tmp/arctic-bench.lock` held by a background process; the
+owner is in `arctic-bench.lock.owner`), and releases it at the end; the runner
+kills a job's leftover processes, which also frees it. People working on the
+bench by hand from ghr-mi take the same lease. It is not a shared
+`concurrency` group because GitHub keeps one pending run per group and
+cancels the older pending one, which would drop queued merge-queue and push
+runs.
 
 ## Changing the policy
 

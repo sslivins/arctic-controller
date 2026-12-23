@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Host-side lease on the CI bench controller (.154), shared by every workflow
+# job that drives it over USB or OTA, and by anyone working on the bench by
+# hand from the runner host.
+#
+#   bench_lease.sh take [WAIT_S]   wait up to WAIT_S (default 1800) for the
+#                                  lease, then hold it in a background process
+#                                  until `release` or the job ends (the runner
+#                                  kills a job's leftover processes)
+#   bench_lease.sh release         drop it
+#
+# Why not a shared `concurrency` group: GitHub keeps at most one *pending*
+# run per group and cancels the older pending one when a newer run joins, so
+# putting the PR/merge-queue/push device runs and workflow_dispatch jobs in
+# one group would silently cancel queued merge-queue and push runs. The lease
+# makes jobs wait instead, and is visible to people on the host.
+set -euo pipefail
+LOCK=${ARCTIC_BENCH_LOCK:-/var/tmp/arctic-bench.lock}
+PIDFILE="${RUNNER_TEMP:-/tmp}/arctic-bench-lease.pid"
+
+case "${1:-}" in
+  take)
+    WAIT=${2:-1800}
+    TOKEN="$(date +%s%N)-$$"
+    touch "$LOCK" 2>/dev/null || true
+    # The holder waits for the lock, names itself in the owner file, then
+    # sleeps holding it (exec keeps the locked fd in the sleeping process).
+    flock -w "$WAIT" -E 75 "$LOCK" -c \
+      "echo \"$TOKEN ${GITHUB_WORKFLOW:-manual} run ${GITHUB_RUN_ID:-none} \$(date -u +%FT%TZ)\" > \"$LOCK.owner\"; exec sleep 21600" \
+      </dev/null >/dev/null 2>&1 &
+    # (stdio detached so the workflow step does not wait on the holder)
+    HOLDER=$!
+    echo "$HOLDER" > "$PIDFILE"
+    while :; do
+      if grep -q "^$TOKEN " "$LOCK.owner" 2>/dev/null; then
+        echo "Bench lease taken: $(cut -d' ' -f2- "$LOCK.owner")"
+        exit 0
+      fi
+      if ! kill -0 "$HOLDER" 2>/dev/null; then
+        rc=0; wait "$HOLDER" || rc=$?
+        echo "::error::Could not take the bench lease ($LOCK) within ${WAIT}s (rc $rc). Held by: $(cut -d' ' -f2- "$LOCK.owner" 2>/dev/null || echo unknown)"
+        exit 1
+      fi
+      sleep 1
+    done
+    ;;
+  release)
+    if [ -f "$PIDFILE" ]; then
+      HOLDER=$(cat "$PIDFILE")
+      pkill -P "$HOLDER" 2>/dev/null || true
+      kill "$HOLDER" 2>/dev/null || true
+      rm -f "$PIDFILE"
+      echo "Bench lease released"
+    fi
+    ;;
+  *)
+    echo "usage: $0 take [WAIT_S] | release" >&2; exit 2 ;;
+esac

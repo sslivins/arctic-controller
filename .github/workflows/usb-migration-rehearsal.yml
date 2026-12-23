@@ -5,9 +5,11 @@ name: USB Migration Rehearsal
 # branch's firmware OTA'd on top (so the unit runs ota_1 on the old table),
 # then tools/usb_migrate.py migrate -> checks -> restore -> checks.
 #
-# Manual only. It shares the `ota-device-hardware` group with the other
-# destructive bench workflows, and ghr-mi (the only [self-hosted, vm-mi]
-# runner) runs one job at a time, so it never overlaps device-tests. The
+# Manual only (workflow_dispatch). It shares the `ota-device-hardware` group
+# with the other destructive bench workflows, ghr-mi (the only
+# [self-hosted, vm-mi] runner) runs one job at a time, and the job holds the
+# host-side bench lease (.github/scripts/bench_lease.sh) that device-tests
+# also takes, so the two never overlap even with a second runner. The
 # backup holds credentials: it stays in a 0700 directory on the runner and is
 # deleted at the end. Only hashes and API snapshots without secrets are
 # uploaded.
@@ -62,6 +64,8 @@ jobs:
       ARCTIC_URL: http://arctic-controller-ghr.mi
     steps:
       - uses: actions/checkout@v6
+      - name: Take the bench lease
+        run: bash .github/scripts/bench_lease.sh take 3600
       - uses: actions/download-artifact@v8
         with:
           name: rehearsal-firmware
@@ -120,63 +124,84 @@ jobs:
           set -euo pipefail
           curl -s -m 300 -X POST -H "X-API-Key: $ARCTIC_API_KEY" -H "Content-Type: application/octet-stream" \
             --data-binary @build/arctic_controller.bin "$ARCTIC_URL/api/ota/upload"
-          deadline=$((SECONDS + 300))
+          proof() {
+            python3 tools/partition_gate.py ota-proof --mode migrate \
+              --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" \
+              --ota-status-json "$OTA" --running ota_1
+          }
+          deadline=$((SECONDS + 300)); INFO=""; OTA=""
           while [ "$SECONDS" -lt "$deadline" ]; do
             INFO=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/info" 2>/dev/null) || INFO=""
-            if python3 tools/partition_gate.py ota-proof --mode migrate \
-                 --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" >/dev/null 2>&1; then
-              break
-            fi
+            OTA=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/ota/status" 2>/dev/null) || OTA=""
+            proof >/dev/null 2>&1 && break
             sleep 5
           done
-          python3 tools/partition_gate.py ota-proof --mode migrate \
-            --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO"
-          echo "$INFO" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["ota"]["running_partition"]=="ota_1", d["ota"]'
+          proof
           mkdir -p rehearsal
           python3 tests/upgrade/upgrade_check.py snapshot --out rehearsal/before.json
+          # NVS fixtures through the API (HA client + token, 8443 certificate,
+          # settings) and the events the erase must remove.
+          install -d -m 0700 "$RUNNER_TEMP/mig"
+          python3 tests/upgrade/nvs_fixture.py issue --secret-file "$RUNNER_TEMP/mig/ha_token"
+          python3 tests/upgrade/nvs_fixture.py capture --secret-file "$RUNNER_TEMP/mig/ha_token" \
+            --out "$RUNNER_TEMP/mig/nvs-before.json"
 
       - name: Migrate forward
         run: |
           set -euo pipefail
           MAC=$(esptool.py --port "$CONTROLLER_PORT" --chip esp32p4 --after no_reset read_mac \
                 | grep -oiE 'MAC: *([0-9a-f]{2}:){5}[0-9a-f]{2}' | head -1 | awk '{print $2}')
-          install -d -m 0700 "$RUNNER_TEMP/mig"
+          for _ in $(seq 1 10); do fuser -s "$CONTROLLER_PORT" 2>/dev/null || break; sleep 1; done
+          if fuser -s "$CONTROLLER_PORT" 2>/dev/null; then echo "::error::$CONTROLLER_PORT is busy"; exit 1; fi
           python3 tools/usb_migrate.py migrate --port "$CONTROLLER_PORT" --expect-mac "$MAC" \
             --source artifact --dir build --expect-app-sha "$(sha256sum build/arctic_controller.bin | cut -d' ' -f1)" \
             --backup-dir "$RUNNER_TEMP/mig/backup" --result rehearsal/forward.json
-          for i in $(seq 1 60); do
-            INFO=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/info" 2>/dev/null) && \
-              python3 tools/partition_gate.py migrated --table build/partition_table/partition-table.bin --info-json "$INFO" && break
+          gate() {
+            python3 tools/partition_gate.py migrated --table build/partition_table/partition-table.bin \
+              --info-json "$INFO" --ota-status-json "$OTA" --running ota_0
+          }
+          deadline=$((SECONDS + 240)); INFO=""; OTA=""
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            INFO=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/info" 2>/dev/null) || INFO=""
+            OTA=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/ota/status" 2>/dev/null) || OTA=""
+            gate >/dev/null 2>&1 && break
             sleep 3
           done
-          python3 tools/partition_gate.py migrated --table build/partition_table/partition-table.bin --info-json "$INFO"
-          python3 tests/upgrade/upgrade_check.py snapshot --out rehearsal/after_forward.json
-          python3 - <<'PY'
-          import json
-          a = json.load(open("rehearsal/before.json"))["settings"]
-          b = json.load(open("rehearsal/after_forward.json"))["settings"]
-          assert a == b, "settings changed across the migration"
-          print("continuity: settings identical, same API key authenticates")
-          PY
+          gate
+          python3 tests/upgrade/nvs_fixture.py check --before "$RUNNER_TEMP/mig/nvs-before.json" \
+            --secret-file "$RUNNER_TEMP/mig/ha_token" --expect migrated --out rehearsal/continuity_forward.json
 
       - name: Restore (reverse)
         run: |
           set -euo pipefail
           python3 tools/usb_migrate.py restore --port "$CONTROLLER_PORT" --backup-dir "$RUNNER_TEMP/mig/backup" \
             | tee rehearsal/restore.json
-          for i in $(seq 1 60); do
-            INFO=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/info" 2>/dev/null) && \
-              python3 tools/partition_gate.py ota-proof --mode migrate \
-                --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" && break
+          # Back to exactly the pre-USB state: ota_1, committed, old table.
+          proof() {
+            python3 tools/partition_gate.py ota-proof --mode migrate \
+              --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" \
+              --ota-status-json "$OTA" --running ota_1
+          }
+          deadline=$((SECONDS + 240)); INFO=""; OTA=""
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            INFO=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/info" 2>/dev/null) || INFO=""
+            OTA=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/ota/status" 2>/dev/null) || OTA=""
+            proof >/dev/null 2>&1 && break
             sleep 3
           done
-          python3 tools/partition_gate.py ota-proof --mode migrate \
-            --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO"
+          proof
+          python3 tests/upgrade/nvs_fixture.py check --before "$RUNNER_TEMP/mig/nvs-before.json" \
+            --secret-file "$RUNNER_TEMP/mig/ha_token" --expect restored --out rehearsal/continuity_restore.json
           python3 tests/upgrade/upgrade_check.py compare rehearsal/before.json --out rehearsal/after_restore.json
+          python3 tests/upgrade/nvs_fixture.py cleanup --secret-file "$RUNNER_TEMP/mig/ha_token"
 
       - name: Delete the backup
         if: always()
         run: rm -rf "$RUNNER_TEMP/mig"
+
+      - name: Release the bench lease
+        if: always()
+        run: bash .github/scripts/bench_lease.sh release
 
       - uses: actions/upload-artifact@v7
         if: always()
