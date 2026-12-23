@@ -1247,6 +1247,10 @@ jobs:
         run: python -m pytest tests/rs485/ -v -rs --tb=short --junitxml=rs485-test-results.xml -p no:cacheprovider
         env:
           ARCTIC_SIM_URL: http://192.168.1.177
+          # Bench opt-in: if the simulator is off Wi-Fi, give it 60 s to
+          # rejoin, then USB-reset it once (tests/rs485/sim_usb_reset.py).
+          ARCTIC_SIM_USB_RESET_URL: http://192.168.1.177
+          ARCTIC_SIM_SERIAL_ID: '48:CA:43:B6:50:18'
           PYTHONDONTWRITEBYTECODE: '1'
 
       - name: Run Home Assistant end-to-end tests (nightly)

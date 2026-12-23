@@ -17,6 +17,13 @@ Env:
   ARCTIC_URL       controller base URL (default http://arctic.local)
   ARCTIC_API_KEY   controller API key
   ARCTIC_SIM_URL   simulator base URL (default http://arctic-sim.local)
+  ARCTIC_SIM_USB_RESET_URL
+                   bench opt-in: when it equals ARCTIC_SIM_URL and the simulator
+                   is unreachable, wait up to 60 s for it to rejoin Wi-Fi, then
+                   USB-reset it once (tests/rs485/sim_usb_reset.py)
+  ARCTIC_SIM_SERIAL_ID
+                   USB serial number of that simulator on the runner (default
+                   48:CA:43:B6:50:18)
   CI               when set, an unreachable simulator/controller FAILS the run
                    instead of skipping it (a silent skip would hide a dead rig)
 """
@@ -33,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "device"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from device_client import DeviceClient  # noqa: E402
 from simulator_client import ArcticSimClient  # noqa: E402
+import sim_usb_reset  # noqa: E402
 
 # The master polls every ~800 ms; allow a few cycles plus HTTP latency.
 BUS_TIMEOUT = 10.0
@@ -73,6 +81,51 @@ def wait_until(fn, timeout: float = BUS_TIMEOUT, poll: float = 0.4, desc: str = 
 
 
 # ---------------------------------------------------------------------------
+# Simulator reachability, with a USB reset as a safety net (bench only)
+# ---------------------------------------------------------------------------
+
+_sim_heal_tried = False
+_sim_heal_notes: list = []
+
+
+def pytest_terminal_summary(terminalreporter):
+    # Collection runs under pytest's fd-level capture, which swallows even
+    # sys.__stdout__, so the notes are printed here where the runner sees them.
+    for msg in _sim_heal_notes:
+        terminalreporter.write_line(f"⚠️ {msg}")
+        if os.environ.get("GITHUB_ACTIONS"):
+            terminalreporter.write_line(f"::warning title=RS-485 simulator::{msg}")
+
+
+def _poll(fn, timeout: float):
+    """fn's first truthy value within timeout, else None."""
+    try:
+        return wait_until(fn, timeout=timeout, poll=2.0, desc="simulator status")
+    except pytest.fail.Exception:
+        return None
+
+
+def _sim_reachable(client: ArcticSimClient) -> bool:
+    """True if the simulator answers.
+
+    On the bench (opted in, see sim_usb_reset.py) the status probe there is
+    the only check: once per session an unreachable simulator gets time to
+    rejoin Wi-Fi and then a USB reset. Elsewhere: the client's check, as
+    before."""
+    global _sim_heal_tried
+    if not sim_usb_reset.enabled(SIM_URL):
+        return client.is_reachable()
+    if _sim_heal_tried:  # e.g. the sim fixture after collection: a short re-check
+        return _poll(lambda: sim_usb_reset.probe(SIM_URL) == sim_usb_reset.OK, 10.0) is not None
+    _sim_heal_tried = True
+    outcome = sim_usb_reset.ensure_reachable(SIM_URL, _poll)
+    if outcome.note:
+        print(f"\n⚠️ {outcome.note}")
+        _sim_heal_notes.append(outcome.note)
+    return outcome.reachable
+
+
+# ---------------------------------------------------------------------------
 # Catalog-driven parametrization
 # ---------------------------------------------------------------------------
 
@@ -84,7 +137,10 @@ def _catalog():
     global _catalog_cache
     if _catalog_cache is None:
         try:
-            _catalog_cache = ArcticSimClient(base_url=SIM_URL).fault_catalog()
+            client = ArcticSimClient(base_url=SIM_URL)
+            # Collection is the first contact; reset a stuck simulator here so
+            # the catalog-driven tests are generated rather than "no-catalog".
+            _catalog_cache = client.fault_catalog() if _sim_reachable(client) else []
         except Exception:
             _catalog_cache = []
     return _catalog_cache
@@ -132,7 +188,7 @@ def _set_demo_mode(dev: DeviceClient, enabled: bool) -> None:
 @pytest.fixture(scope="session")
 def sim() -> ArcticSimClient:
     client = ArcticSimClient(base_url=SIM_URL)
-    if not client.is_reachable():
+    if not _sim_reachable(client):
         _unavailable(f"Simulator not reachable at {SIM_URL}")
     try:
         client.acquire_lease(LEASE_OWNER, ttl_s=1800)

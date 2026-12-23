@@ -135,6 +135,59 @@ so a PR that breaks one test used to look green until then. On pull requests,
 * The stage never fails the job. The full suites still run every test,
   including these, and the device gate judges them as before.
 
+## The RS-485 simulator self-heals once
+
+The RS-485 E2E suite drives the bench arctic-simulator (ESP32-S3,
+`http://192.168.1.177`) over Wi-Fi. If it is unreachable, the suite would run
+0 tests and fail the executed-test floor. `tests/rs485/conftest.py` calls
+`ensure_reachable()` in `tests/rs485/sim_usb_reset.py` once per session, at
+collection, so the catalog-driven fault tests are generated as usual:
+
+1. One bare `GET /api/status`, which is the only check on the bench (the
+   simulator client's own reachability check is not used there): HTTP 200
+   with JSON `firmware` = `arctic-simulator` passes. Only a transport failure
+   before the response headers arrive (connect error or timeout) goes
+   further. Anything else (a redirect, which is neither followed nor read,
+   another status, a body that is broken, not JSON or stalls after the
+   headers, another `firmware`, an unexpected error) fails as before, with no
+   reset. The probe uses urllib3 directly, not requests: requests reads a
+   redirect's body even when told not to follow it, so a redirect with a
+   stalled body looked like a connection failure.
+2. **Grace:** poll for up to 60 s. The simulator reconnects on its own with
+   backoff capped at 30 s (0.12.1+), so a sim that comes back here is not
+   reset; the run still gets a warning saying it recovered by itself.
+3. **Reset:** pulse the chip's USB reset (DTR low, RTS high for 0.2 s, so it
+   boots normally rather than into download mode), then poll for up to 60 s
+   for a valid simulator `/api/status`.
+
+Guards:
+
+* **Bench opt-in only.** Nothing is reset unless `ARCTIC_SIM_USB_RESET_URL`
+  equals `ARCTIC_SIM_URL`. Only the RS-485 step of `device-tests.yml` sets it
+  (to `http://192.168.1.177`); local runs and other URLs keep the old
+  behaviour (fail in CI, skip locally).
+* The port is the one `/dev/serial/by-id` entry whose USB serial number is
+  exactly `ARCTIC_SIM_SERIAL_ID` (set in the same step; default
+  `48:CA:43:B6:50:18`), never a `ttyACM` index: the bench controller is on the
+  same runner. No match, or more than one, means no reset.
+* If another process has the port open (a serial monitor or flasher), it is
+  reported and left alone. This is advisory: it scans `/proc` for open
+  descriptors, then opens the port with pyserial's `exclusive=True`, which is
+  an advisory `flock(LOCK_EX)`, not `TIOCEXCL`. The lock only stops openers
+  that also take it (e.g. pyserial with `exclusive=True`). A plain `open()`
+  (a serial monitor without locking, esptool, `cat`) between the scan and our
+  open is neither detected nor blocked. So don't attach a serial monitor or
+  flasher to the simulator while device tests may run.
+* Missing pyserial, permission denied and other open errors are reported, and
+  the run fails as before. pyserial comes from `tests/requirements.txt` in the
+  runner's `~/test-venv`; the runner user is in `dialout`.
+* Anything beyond step 1 succeeding is reported in pytest's terminal summary
+  as a `::warning` annotation ("RS-485 simulator"); collection output itself
+  is captured by pytest and never reaches the log. Treat repeats as a bench
+  problem and check the simulator's `/api/status` `wifi` block (disconnects,
+  last reason, RSSI).
+* By hand on ghr-mi: `~/test-venv/bin/python tests/rs485/sim_usb_reset.py`
+  (same port and busy checks, no opt-in needed).
 ## Changing the policy
 
 `tests/test_ci_policy.py` extracts the gate scripts from the workflow YAML and
