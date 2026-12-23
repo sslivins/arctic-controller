@@ -158,6 +158,23 @@ def test_download_errors_documented():
     assert "Retry-After" in responses["503"]["headers"]
 
 
+def test_download_id_range_matches_firmware_parser():
+    """Every id the spec allows must reach the lookup (unknown -> 404), not a
+    400 from the parser: schemathesis sends large in-range ids as positive data."""
+    import re
+
+    params = {p["name"]: p for p in SPEC["paths"][ONE]["get"]["parameters"]}
+    schema = params["id"]["schema"]
+    assert schema["minimum"] == 1
+    assert schema["maximum"] == 2**32 - 1
+    firmware = (ROOT / "main" / "api_server.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
+    start = firmware.index("static uint32_t fc_parse_id(httpd_req_t* req)")
+    body = firmware[start:firmware.index("\n}\n", start)]
+    digits = int(re.search(r"end - p > (\d+)", body).group(1))
+    assert digits >= len(str(schema["maximum"])), "parser rejects in-range ids by length"
+    assert "UINT32_MAX" in body, "parser must bound the id at the documented maximum"
+
+
 def test_capture_config_route_documented():
     op = TEST_SPEC["paths"]["/api/test/fault-capture-config"]["post"]
     props = op["requestBody"]["content"]["application/json"]["schema"]["properties"]

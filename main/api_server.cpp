@@ -5442,13 +5442,15 @@ static uint32_t fc_parse_id(httpd_req_t* req)
     if (!slash) return 0;
     const char* p = slash + 1;
     const char* end = uri + ulen;
-    if (p == end || end - p > 9) return 0;
-    uint32_t v = 0;
+    // Any id in the documented range 1..UINT32_MAX parses (an unknown one is
+    // then a 404); 0, non-digits and anything larger are a 400.
+    if (p == end || end - p > 10) return 0;
+    uint64_t v = 0;
     for (; p < end; ++p) {
         if (*p < '0' || *p > '9') return 0;
-        v = v * 10 + (uint32_t)(*p - '0');
+        v = v * 10 + (uint64_t)(*p - '0');
     }
-    return v;
+    return v > UINT32_MAX ? 0 : (uint32_t)v;
 }
 
 static void fc_send_unavailable(httpd_req_t* req, const fault_capture::Status& st)
