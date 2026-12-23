@@ -15,6 +15,7 @@ Prerequisites:
 
 import http.client
 import os
+import ssl
 import time
 import urllib.parse
 
@@ -904,21 +905,37 @@ class TestHeatpumpRawWrite:
     @pytest.mark.parametrize("path", ["/api/heatpump/raw-write",
                                       "/api/heatpump/diag/pause-polling"])
     def test_413_after_drain_keeps_connection_open(self, path):
-        # A body up to 4096 bytes is drained, so the same keep-alive
-        # connection serves the next request (openapi 413 description).
+        # A body up to 4096 bytes is drained, so the SAME keep-alive socket
+        # serves the next request (openapi 413 description). Transport follows
+        # ARCTIC_URL (CI runs HTTPS). auto_open=0 stops http.client from
+        # silently reconnecting, and the socket object and local port must be
+        # unchanged after the second response.
         u = urllib.parse.urlsplit(BASE_URL)
-        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=15)
+        if u.scheme == "https":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=15, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=15)
         try:
+            conn.connect()
+            conn.auto_open = 0
+            sock = conn.sock
+            local = sock.getsockname()
             body = ('{"pad": "' + "x" * 1000 + '"}').encode()
             hdrs = {"Content-Type": "application/json", "X-API-Key": API_KEY or ""}
             conn.request("PUT", path, body=body, headers=hdrs)
             r = conn.getresponse()
             r.read()
             assert r.status == 413
+            assert not r.will_close, "413 announced Connection: close"
+            assert conn.sock is sock, "client dropped the socket after the 413"
             conn.request("GET", "/api/heatpump/status", headers=hdrs)
             r = conn.getresponse()
             r.read()
             assert r.status == 200
+            assert conn.sock is sock and sock.getsockname() == local, "second request used a new socket"
         finally:
             conn.close()
 
