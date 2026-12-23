@@ -296,9 +296,15 @@ def test_migrated():
     gate.check_migrated(ok, _current_table())
     with pytest.raises(gate.GateError, match="approved table"):
         gate.check_migrated(_info_for(_legacy_table(), history={"geometry": "current"}), _current_table())
+    # The bootloader writes ota_seq into blank otadata on first boot: valid is the usual gate.
+    gate.check_migrated(dict(ok, fault_capture={"available": True, "reason": None, "gate": "valid"}),
+                        _current_table())
     bad = dict(ok, fault_capture={"available": False, "reason": "partition_table", "gate": "usb_initial"})
     with pytest.raises(gate.GateError, match="usb_initial"):
         gate.check_migrated(bad, _current_table())
+    pending = dict(ok, fault_capture={"available": True, "reason": None, "gate": "pending_verify"})
+    with pytest.raises(gate.GateError, match="pending_verify"):
+        gate.check_migrated(pending, _current_table())
 
 
 def test_cli_ota_proof_rejects_garbage(tmp_path):

@@ -256,16 +256,24 @@ def check_ota_proof(mode: str, info: dict, baseline_table: bytes) -> None:
         raise GateError(f"unknown mode {mode!r}")
 
 
+MIGRATED_GATES = ("usb_initial", "valid")
+
+
 def check_migrated(info: dict, table: bytes) -> None:
-    """After the USB migration: the approved table, and capture open on usb_initial."""
+    """After the USB migration: the approved table, and capture open.
+
+    The gate reads usb_initial only if otadata is still blank. The IDF 6.1
+    bootloader writes ota_seq into blank otadata on the first boot (state
+    valid), so a migrated unit normally reports valid. Both mean a committed
+    image with nothing pending; anything else (pending_verify, ...) fails."""
     _same_partitions(info, table, "the approved table")
     geo = (info.get("history") or {}).get("geometry")
     if geo != "current":
         raise GateError(f"history.geometry is {geo!r} after the migration, expected 'current'")
     fc = info.get("fault_capture") or {}
-    if fc.get("available") is not True or fc.get("gate") != "usb_initial":
+    if fc.get("available") is not True or fc.get("gate") not in MIGRATED_GATES:
         raise GateError(f"fault_capture after the migration is {fc!r}, expected available "
-                        "true with gate usb_initial")
+                        "true with gate usb_initial or valid")
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"OK: OTA proof ({a.mode})")
         elif a.cmd == "migrated":
             check_migrated(_info(a.info_json), a.table.read_bytes())
-            print("OK: migrated to the approved table; fault capture open (usb_initial)")
+            print("OK: migrated to the approved table; fault capture open")
         elif a.cmd == "attest":
             block = {
                 "baseline_tag": a.baseline_tag, "baseline_digest": a.baseline_digest,

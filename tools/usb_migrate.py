@@ -169,7 +169,9 @@ def efuses_off(tool: Tool) -> dict:
     except (KeyError, TypeError) as exc:
         raise Abort(f"eFuse summary lacks {exc}") from exc
     # Two independent positive checks: either one unexpected aborts.
-    if crypt != 0:
+    # espefuse renders this 3-bit counter as text: "Disable" means 0 (an odd
+    # number of set bits would read "Enable"). Accept only those two spellings of off.
+    if not (crypt == 0 or (isinstance(crypt, str) and crypt.strip().lower() == "disable")):
         raise Abort(f"SPI_BOOT_CRYPT_CNT is {crypt!r}: flash encryption may be on")
     if secure is not False:
         raise Abort(f"SECURE_BOOT_EN is {secure!r}: secure boot may be on")
@@ -187,7 +189,13 @@ def fetch_release(tag: str, dest: Path) -> dict:
 
 
 def check_artifacts(d: Path, expect_app_sha: str, manifest: dict) -> dict:
-    table, otadata, app = d / "partition-table.bin", d / "ota_data_initial.bin", d / APP_ASSET
+    # A release download is flat; an IDF build dir (the CI artifact) keeps the
+    # table in partition_table/. Exactly one of the two must exist.
+    flat, nested = d / "partition-table.bin", d / "partition_table" / "partition-table.bin"
+    if flat.is_file() and nested.is_file():
+        raise Abort(f"both {flat} and {nested} exist: ambiguous artifact directory")
+    table = nested if nested.is_file() else flat
+    otadata, app = d / "ota_data_initial.bin", d / APP_ASSET
     for f in (table, otadata, app):
         if not f.is_file():
             raise Abort(f"missing artifact {f}")

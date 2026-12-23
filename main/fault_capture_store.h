@@ -395,6 +395,7 @@ private:
     SecInfo* sec_ = nullptr;
     FileInfo* files_ = nullptr;
     Op* ops_ = nullptr;
+    Op* done_op_ = nullptr;        // run_one_op's completed op: an Op is too big for a task stack
     size_t op_head_ = 0;
     size_t op_count_ = 0;
     OpenFile* o_ = nullptr;

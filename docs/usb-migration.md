@@ -76,7 +76,8 @@ Then it writes, verifies and resets:
 8. `verify-flash` of those three images, the NVS slice at `0x9000` and the
    bootloader slice at `0x2000`.
 9. Hard reset. Check `/api/info`: `history.geometry: "current"`,
-   `fault_capture.available: true`, `fault_capture.gate: "usb_initial"`.
+   `fault_capture.available: true`, `fault_capture.gate: "valid"` (the bootloader writes
+`ota_seq` into the blank otadata on the first boot; `"usb_initial"` would mean it is still blank).
 
 The backup directory is created mode 0700 and holds a full flash image,
 including credentials. Keep it until the unit has run for a day, then delete

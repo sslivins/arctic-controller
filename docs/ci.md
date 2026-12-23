@@ -213,7 +213,7 @@ pins it: `expected` is the sha256 of the table this tree builds, and each
   artifact` moves the bench to the new table (full verified backup in a 0700
   runner temp dir, deleted afterwards; only hashes are uploaded), then
   `/api/info` must show the new partitions, `geometry: current` and capture
-  available with gate `usb_initial`. The suites then run on the new table.
+  available with gate `valid` (or `usb_initial`). The suites then run on the new table.
 - **Attestation**: a `partition_table` block (mode, baseline tag and digest,
   target digest, migration id, `ota_ok`, `migration_ok`, `fallback_used`)
   is validated on write, on reuse and by create-release; the release also

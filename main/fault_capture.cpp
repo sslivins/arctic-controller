@@ -14,7 +14,9 @@
 #include <esp_partition.h>
 #include <esp_random.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <nvs.h>
 #include <string.h>
 #include <time.h>
@@ -273,6 +275,14 @@ uint32_t service() {
     }
     delay = s_store->service(now);
     xSemaphoreGive(s_lock);
+    // The capture shares the telemetry writer's 4 KiB internal stack: report
+    // its low-water mark each time it drops by 256 B (a handful of lines per boot).
+    static uint32_t s_stack_logged = UINT32_MAX;
+    const uint32_t free_now = (uint32_t)uxTaskGetStackHighWaterMark(nullptr);
+    if (free_now + 256 <= s_stack_logged) {
+        s_stack_logged = free_now;
+        ESP_LOGI(TAG, "Writer stack low-water: %u bytes free", (unsigned)free_now);
+    }
     return delay;
 }
 

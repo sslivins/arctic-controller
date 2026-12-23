@@ -30,6 +30,7 @@ bool Store::init(Flash* flash, Env* env, FrameRing* ring, const Config& cfg,
     sec_ = static_cast<SecInfo*>(alloc(sizeof(SecInfo) * nsectors_));
     files_ = static_cast<FileInfo*>(alloc(sizeof(FileInfo) * kMaxFiles));
     ops_ = static_cast<Op*>(alloc(sizeof(Op) * kOpQueue));
+    done_op_ = static_cast<Op*>(alloc(sizeof(Op)));
     kills_ = static_cast<Kill*>(alloc(sizeof(Kill) * (nsectors_ + 2 * kMaxFiles)));
     void* om = alloc(sizeof(OpenFile));
     frame_ = static_cast<RegFrame*>(alloc(sizeof(RegFrame)));
@@ -39,7 +40,7 @@ bool Store::init(Flash* flash, Env* env, FrameRing* ring, const Config& cfg,
     order_ = static_cast<FileInfo**>(alloc(sizeof(FileInfo*) * kMaxFiles));
     ids_ = static_cast<uint32_t*>(alloc(sizeof(uint32_t) * kMaxFiles));
     lim_ = static_cast<LimRec*>(alloc(sizeof(LimRec) * kLimRecs));
-    if (!sec_ || !files_ || !ops_ || !kills_ || !om || !frame_ || !frame_buf_ || !scratch_ || !wm ||
+    if (!sec_ || !files_ || !ops_ || !done_op_ || !kills_ || !om || !frame_ || !frame_buf_ || !scratch_ || !wm ||
         !order_ || !ids_ || !lim_) {
         return false;
     }
@@ -694,10 +695,13 @@ void Store::run_one_op() {
                 ok = flash_->read(at, scratch_, op.len) && memcmp(scratch_, op.data, op.len) == 0;
             }
         }
-        Op done = op;   // copy out before the slot can be reused
+        // Copy out before the slot can be reused. An Op carries a whole sector
+        // of data (~4 KiB), so the copy goes to the arena (PSRAM), never the
+        // caller's stack: the writer task's whole stack is 4 KiB.
+        *done_op_ = op;
         op_head_ = (op_head_ + 1) % kOpQueue;
         op_count_--;
-        op_complete(done, ok);
+        op_complete(*done_op_, ok);
         return;
     }
 }
