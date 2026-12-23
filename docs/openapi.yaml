@@ -4930,7 +4930,8 @@ paths:
         built for passive LISTEN mode (a sniffing aid, not a field mode)
         records the trips but no register frames, so its captures hold only
         trip records and gaps. A client too slow to take the whole page
-        within 3 s has its connection closed mid-response.
+        within 3 s has its connection closed mid-response. A raw query string
+        of 64 bytes or more returns 400.
       operationId: listFaultCaptures
       x-internal: true
       security:
