@@ -82,6 +82,8 @@ INFRA_SKIP_PATTERNS = [
 ]
 
 BENIGN_SKIP_PATTERNS = [
+    r"needs the new partition table \(legacy table\)",
+    r"^legacy-table check: ",
     r"^dangerous endpoint",
     r"^mutating[: ]",
     r"undocumented 401",

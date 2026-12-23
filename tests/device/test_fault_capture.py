@@ -67,8 +67,10 @@ def _wait_new_closed(device: DeviceClient, before: set, timeout: float) -> list:
 
 @pytest.fixture
 def capture_on(device: DeviceClient):
-    if not _info(device)["fault_capture"]["available"]:
-        pytest.skip("fault capture unavailable here (legacy partition table or gate closed)")
+    info = _info(device)
+    if info["history"]["geometry"] == "legacy_2m":
+        pytest.skip("fault capture needs the new partition table (legacy table)")
+    assert info["fault_capture"]["available"], info["fault_capture"]
     device.clear_all_faults()
     yield
     device.clear_all_faults()
@@ -100,7 +102,7 @@ def test_info_reports_partitions_history_and_capture_state(device: DeviceClient)
 def test_legacy_table_reports_capture_unavailable(device: DeviceClient):
     info = _info(device)
     if info["history"]["geometry"] != "legacy_2m":
-        pytest.skip("device is on the current partition table")
+        pytest.skip("legacy-table check: device is on the current partition table")
     assert info["fault_capture"]["available"] is False
     assert info["fault_capture"]["reason"] == "partition_table"
     listing = _list(device)
@@ -112,11 +114,15 @@ def test_legacy_table_reports_capture_unavailable(device: DeviceClient):
 
 
 def test_telemetry_v3_fields_present(device: DeviceClient):
-    r = device.session.get(f"{device.base_url}/api/heatpump/temperature-history", timeout=30)
-    r.raise_for_status()
-    samples = r.json()["samples"]
-    if not samples:
-        pytest.skip("no telemetry samples yet")
+    samples: list = []
+
+    def have_samples():
+        r = device.session.get(f"{device.base_url}/api/heatpump/temperature-history", timeout=30)
+        r.raise_for_status()
+        samples[:] = r.json()["samples"]
+        return bool(samples)
+
+    device.wait_until("a telemetry sample", have_samples, timeout=45.0, poll=3.0)
     for s in samples[-5:]:
         for k in V3_KEYS:
             assert k in s, f"sample lacks {k}: {s}"
