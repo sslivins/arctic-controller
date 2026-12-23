@@ -2992,7 +2992,8 @@ static esp_err_t seed_history_post_handler(httpd_req_t* req)
 // POST /api/test/ota-hold-commit  {"hold": true|false}
 // While held, the OTA commit check reports "held" and leaves a fresh image
 // pending verify, so the fault-capture gate stays closed (#429 device tests).
-// Persisted in NVS so it survives the reboot into the new image.
+// Persisted in NVS for exactly one reboot (into the new image), and lapses
+// after 20 min. 500 when NVS can't record it.
 // ============================================================================
 
 static bool read_small_json(httpd_req_t* req, cJSON** out)
@@ -3024,7 +3025,10 @@ static esp_err_t ota_hold_commit_post_handler(httpd_req_t* req)
     }
     const bool hold = cJSON_IsTrue(cJSON_GetObjectItem(body, "hold"));
     cJSON_Delete(body);
-    ota_commit_test_set_hold(hold);
+    if (!ota_commit_test_set_hold(hold)) {
+        send_json_error(req, "500 Internal Server Error", "Could not record the hold");
+        return ESP_OK;
+    }
     set_json_content_type(req);
     httpd_resp_sendstr(req, hold ? "{\"success\":true,\"hold\":true}"
                                  : "{\"success\":true,\"hold\":false}");

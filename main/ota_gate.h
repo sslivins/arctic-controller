@@ -6,7 +6,8 @@
  * one, read straight from otadata:
  *   - otadata is the initial all-0xFF pattern (a fresh USB flash) and we run
  *     from ota_0, or
- *   - the highest valid otadata entry selects the running slot and is VALID.
+ *   - the highest selectable otadata entry (CRC-valid, not INVALID/ABORTED,
+ *     as the bootloader picks it) selects the running slot and is VALID.
  * Any read error, corruption, pending/aborted state or slot mismatch keeps it
  * closed. Pure logic: the ESP glue (fault_capture.cpp) reads the partition.
  */
@@ -60,6 +61,7 @@ bool ota_gate_open(GateState s);
 // final for the boot.
 bool ota_gate_retry(GateState s);
 const char* ota_gate_name(GateState s);
-bool ota_entry_valid(const OtaSelectEntry& e);
+bool ota_entry_valid(const OtaSelectEntry& e);        // CRC + not erased
+bool ota_entry_selectable(const OtaSelectEntry& e);   // valid and not INVALID/ABORTED
 
 }  // namespace fc

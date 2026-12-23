@@ -11,6 +11,8 @@
 
 #include <string.h>
 
+#include <atomic>
+
 static const char* TAG = "ota_commit";
 
 #define NVS_NAMESPACE       "ota_commit"
@@ -36,18 +38,37 @@ static bool s_logged_pending = false;
 static int64_t s_first_eval_us = 0;
 static int64_t s_next_nag_us = 0;
 static const char* s_status = "not_pending";
-static bool s_hold = false;   // testfw: keep a pending image uncommitted
+// testfw: keep a pending image uncommitted. One boot only and time-bounded:
+// a test that dies before clearing it can't leave a unit stuck uncommitted.
+static std::atomic<bool> s_hold{false};
+static std::atomic<int64_t> s_hold_until_us{0};
+static const int64_t HOLD_MAX_US = 20LL * 60LL * 1000000LL;
 
 #ifdef CONFIG_TEST_ENDPOINTS
 #define NVS_TEST_NAMESPACE "testfw"
 #define NVS_KEY_OTA_HOLD   "ota_hold"
 
+// The NVS flag carries the hold across exactly one reboot (into the image
+// under test): it is consumed here, and the hold then lapses after
+// HOLD_MAX_US even if nobody clears it.
 static void load_hold(void)
 {
     nvs_handle_t nvs;
-    if (nvs_open(NVS_TEST_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return;
+    if (nvs_open(NVS_TEST_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return;
     uint8_t v = 0;
-    if (nvs_get_u8(nvs, NVS_KEY_OTA_HOLD, &v) == ESP_OK) s_hold = (v != 0);
+    const bool armed = nvs_get_u8(nvs, NVS_KEY_OTA_HOLD, &v) == ESP_OK && v != 0;
+    if (armed) {
+        esp_err_t err = nvs_erase_key(nvs, NVS_KEY_OTA_HOLD);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        if (err != ESP_OK) {
+            // Can't consume it: don't hold, or it would apply to every boot.
+            ESP_LOGE(TAG, "Test commit hold not applied: clearing NVS failed (%s)", esp_err_to_name(err));
+        } else {
+            s_hold_until_us.store(esp_timer_get_time() + HOLD_MAX_US);
+            s_hold.store(true);
+            ESP_LOGW(TAG, "Test commit hold active for this boot (max %lld s)", (long long)(HOLD_MAX_US / 1000000));
+        }
+    }
     nvs_close(nvs);
 }
 
@@ -60,8 +81,12 @@ bool ota_commit_test_set_hold(bool hold)
     if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
-    if (err != ESP_OK) return false;
-    s_hold = hold;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Test commit hold: NVS write failed (%s)", esp_err_to_name(err));
+        return false;
+    }
+    s_hold_until_us.store(esp_timer_get_time() + HOLD_MAX_US);
+    s_hold.store(hold);
     ESP_LOGW(TAG, "Test commit hold %s", hold ? "set: pending images stay uncommitted" : "cleared");
     return true;
 }
@@ -69,7 +94,11 @@ bool ota_commit_test_set_hold(bool hold)
 
 bool ota_commit_hold_active(void)
 {
-    return s_hold;
+    if (!s_hold.load()) return false;
+    if (esp_timer_get_time() < s_hold_until_us.load()) return true;
+    s_hold.store(false);
+    ESP_LOGW(TAG, "Test commit hold expired");
+    return false;
 }
 
 static void persist_commissioned(void)
@@ -190,7 +219,7 @@ void ota_commit_eval(void)
         return;
     }
 
-    if (s_hold) {
+    if (ota_commit_hold_active()) {
         s_status = "held";
         return;
     }

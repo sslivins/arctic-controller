@@ -11,14 +11,26 @@ bool ota_entry_valid(const OtaSelectEntry& e) {
     return crc == e.crc;
 }
 
+bool ota_entry_selectable(const OtaSelectEntry& e) {
+    // bootloader_common_ota_select_valid(): a CRC-valid entry that was
+    // rejected (INVALID / ABORTED) never selects a slot, so a newer rejected
+    // record must not shadow the older valid one the bootloader runs.
+    return ota_entry_valid(e) && e.ota_state != kOtaImgInvalid && e.ota_state != kOtaImgAborted;
+}
+
 GateState ota_gate_evaluate(const GateInput& in) {
     if (!in.read_ok) return GateState::OtadataError;
     if (in.all_erased) {
         return in.running_slot == 0 ? GateState::UsbInitial : GateState::OtadataMismatch;
     }
-    const bool v0 = ota_entry_valid(in.entry[0]);
-    const bool v1 = ota_entry_valid(in.entry[1]);
-    if (!v0 && !v1) return GateState::OtadataCorrupt;
+    const bool v0 = ota_entry_selectable(in.entry[0]);
+    const bool v1 = ota_entry_selectable(in.entry[1]);
+    if (!v0 && !v1) {
+        // Only rejected records: the bootloader would fall back to a
+        // factory/first slot; never ours to vouch for.
+        if (ota_entry_valid(in.entry[0]) || ota_entry_valid(in.entry[1])) return GateState::OtaState;
+        return GateState::OtadataCorrupt;
+    }
     const OtaSelectEntry* e = nullptr;
     if (v0 && v1) e = in.entry[0].ota_seq >= in.entry[1].ota_seq ? &in.entry[0] : &in.entry[1];
     else e = v0 ? &in.entry[0] : &in.entry[1];

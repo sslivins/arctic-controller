@@ -64,7 +64,8 @@ bool ota_commit_is_commissioned(void);
 bool ota_commit_hold_active(void);
 
 #ifdef CONFIG_TEST_ENDPOINTS
-/** Testfw: persist (NVS testfw/ota_hold) or clear the commit hold. */
+/** Testfw: hold commits now and for the next boot only (NVS testfw/ota_hold,
+ *  consumed at boot), at most 20 min each; or clear it. False when NVS fails. */
 bool ota_commit_test_set_hold(bool hold);
 #endif
 
