@@ -247,6 +247,7 @@ static lv_color_t event_type_color(event_type_t type) {
         case EVENT_FIRMWARE_UPDATED:
             return COLOR_ACCENT;
         
+        case EVENT_FAULT_CAPTURE_SUPPRESSED:
         default:
             return COLOR_TEXT_DIM;
     }
