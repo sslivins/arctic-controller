@@ -94,7 +94,9 @@ int window_for_addr(uint16_t addr);
 // logs the resume). Installed under the bus mutex, which every transaction
 // re-checks it under. A call while paused may shorten the pause but never
 // extend it (WouldExtend). *until_out = the deadline (esp_timer us).
-enum class PauseResult { Started, Shortened, WouldExtend, NotActive };
+// NotResumed: the previous pause's deadline passed but no poll has been
+// transmitted since, so a new pause is refused (the bus is still silent).
+enum class PauseResult { Started, Shortened, WouldExtend, NotResumed, NotActive };
 PauseResult pause_tx(uint32_t seconds, int64_t* until_out);
 
 // True while a pause deadline is in the future.

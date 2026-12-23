@@ -2,6 +2,7 @@
 // body validation, the diagnostic event encoding (and that the v3.16.0 event
 // reader still decodes and keeps it), the read-back gate and pause decisions.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -189,23 +190,65 @@ int main()
     using raw_write_diag::PauseDecision;
     using raw_write_diag::pause_decide;
     const int64_t S = 1000000;
-    CHECK(pause_decide(100 * S, 0, 20) == PauseDecision::Start);             // idle
-    CHECK(pause_decide(100 * S, 100 * S, 20) == PauseDecision::Start);       // just ended
-    CHECK(pause_decide(100 * S, 120 * S, 10) == PauseDecision::Shorten);
-    CHECK(pause_decide(100 * S, 120 * S, 20) == PauseDecision::Shorten);     // same deadline
-    CHECK(pause_decide(100 * S, 120 * S, 21) == PauseDecision::RejectExtend);
+    CHECK(pause_decide(100 * S, 0, false, 20) == PauseDecision::Start);             // idle
+    CHECK(pause_decide(100 * S, 100 * S, false, 20) == PauseDecision::Start);       // just ended
+    CHECK(pause_decide(100 * S, 120 * S, true, 10) == PauseDecision::Shorten);
+    CHECK(pause_decide(100 * S, 120 * S, true, 20) == PauseDecision::Shorten);     // same deadline
+    CHECK(pause_decide(100 * S, 120 * S, true, 21) == PauseDecision::RejectExtend);
     // A chain of shorten calls never pushes a pause past 300 s from its start.
     {
         const int64_t start = 0;
         int64_t until = start + 300 * S;
         for (int64_t now = S; now < until; now += 7 * S) {
             for (uint32_t s = 1; s <= 300; s += 13) {
-                if (pause_decide(now, until, s) == PauseDecision::Shorten) {
+                if (pause_decide(now, until, true, s) == PauseDecision::Shorten) {
                     CHECK(now + (int64_t)s * S <= start + 300 * S);
                 }
             }
         }
     }
+
+    // Fix (re-review 2): the deadline has passed but no poll has gone out yet
+    // (resume pending): a new pause is refused until TX has really resumed.
+    CHECK(pause_decide(120 * S, 120 * S, true, 300) == PauseDecision::RejectNotResumed);   // at expiry
+    CHECK(pause_decide(125 * S, 120 * S, true, 1) == PauseDecision::RejectNotResumed);     // poll task still asleep
+    CHECK(pause_decide(125 * S, 120 * S, false, 300) == PauseDecision::Start);             // after the first poll
+    CHECK(pause_decide(120 * S - 1, 120 * S, true, 300) == PauseDecision::RejectExtend);   // just before expiry
+    // Model the poll task + back-to-back pause requests: the bus is never
+    // silent for more than kMaxPauseS (+ one poll interval) in a row.
+    {
+        int64_t until = 0;
+        bool pending = false;
+        int64_t silent_since = -1, longest = 0;
+        for (int64_t now = 0; now < 2000 * S; now += S / 10) {
+            // A client asks for the max pause every 100 ms.
+            const PauseDecision d = pause_decide(now, until, pending, 300);
+            if (d == PauseDecision::Start) {
+                until = now + 300 * S;
+                pending = true;
+            }
+            // The poll task polls once a second when not paused.
+            const bool tx = (now % S == 0) && now >= until;
+            if (tx) {
+                pending = false;
+                if (silent_since >= 0) longest = std::max(longest, now - silent_since);
+                silent_since = -1;
+            } else if (silent_since < 0) {
+                silent_since = now;
+            }
+        }
+        CHECK(longest <= 301 * S);
+    }
+
+    // ---- Fix (re-review 3): bounded body read ------------------------------
+    using raw_write_diag::BodyVerdict;
+    using raw_write_diag::body_verdict;
+    CHECK(body_verdict(21, 21, 1000, 3000) == BodyVerdict::Ok);
+    CHECK(body_verdict(5, 21, 1000, 3000) == BodyVerdict::Incomplete);      // peer closed
+    CHECK(body_verdict(5, 21, 3000, 3000) == BodyVerdict::Timeout);
+    CHECK(body_verdict(21, 21, 3001, 3000) == BodyVerdict::Timeout);        // complete but late: refused
+    CHECK(raw_write_diag::close_after_reject(20));                           // 401 with a body: close
+    CHECK(!raw_write_diag::close_after_reject(0));
 
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
