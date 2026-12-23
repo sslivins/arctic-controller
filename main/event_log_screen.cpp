@@ -446,14 +446,24 @@ static void format_event_detail(char* buf, size_t buf_size, const event_entry_t*
                     snprintf(from, sizeof(from), "%u", (unsigned)raw_write_diag::event_old(p));
                 else
                     snprintf(from, sizeof(from), "?");
-                snprintf(buf, buf_size, "@%u: %s → %u (%s)",
+                // The result in words: accepted / refused / no reply.
+                string_id_t res;
+                switch (static_cast<arctic::MaconResult>(raw_write_diag::event_result(p))) {
+                    case arctic::MaconResult::Ok:                  res = STR_EVENT_DIAG_ACCEPTED; break;
+                    case arctic::MaconResult::Nack:
+                    case arctic::MaconResult::UnsupportedRegister: res = STR_EVENT_DIAG_REFUSED; break;
+                    default:                                       res = STR_EVENT_DIAG_NO_REPLY; break;
+                }
+                snprintf(buf, buf_size, i18n_get(STR_EVENT_DIAG_REGISTER_FMT),
                          (unsigned)raw_write_diag::event_addr(p), from,
-                         (unsigned)raw_write_diag::event_value(p),
-                         raw_write_diag::result_key(raw_write_diag::event_result(p)));
+                         (unsigned)raw_write_diag::event_value(p), i18n_get(res));
                 break;
             }
             if (dk != raw_write_diag::DiagEvent::None) {
-                snprintf(buf, buf_size, "%u s", (unsigned)raw_write_diag::event_seconds(p));
+                snprintf(buf, buf_size,
+                         i18n_get(dk == raw_write_diag::DiagEvent::BusPaused ? STR_EVENT_DIAG_FOR_FMT
+                                                                             : STR_EVENT_DIAG_AFTER_FMT),
+                         (unsigned)raw_write_diag::event_seconds(p));
                 break;
             }
             const uint8_t ap = event_param_ap(p);

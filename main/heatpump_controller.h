@@ -288,11 +288,18 @@ bool setUnitPower(bool on);
 // (demo mode only today). The web UI, touch screen and HA all use this.
 bool unitPowerSupported();
 
+// True when control writes (mode, setpoints, advanced parameters, power) can
+// take effect: demo mode (simulated) or an active bus master. In passive
+// (LISTEN) mode nothing is transmitted, so every write is refused rather than
+// changing only the local image (#433).
+bool controlWritesAvailable();
+
 #if CONFIG_TEST_ENDPOINTS
 // Test firmware only: force power control unavailable, or make every control
 // write (power, mode, setpoints, advanced parameters) fail as a NAK would.
 // -1 leaves a setting unchanged.
-void setControlTestOverrides(int power_unsupported, int writes_fail);
+// force_passive: behave as passive (LISTEN) mode for control writes.
+void setControlTestOverrides(int power_unsupported, int writes_fail, int force_passive = -1);
 // True while the writes_fail override is set (demo-mode writers that never
 // reach the controller setters honour it too).
 bool controlWritesForcedToFail();

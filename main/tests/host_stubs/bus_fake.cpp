@@ -7,6 +7,7 @@ namespace {
 bool g_connected = true;
 bool g_read_ok = true;
 bool g_write_ok = true;
+bool g_writes_available = true;
 uint16_t g_read_value = 0;
 std::vector<bus_fake::Write> g_writes;
 std::vector<uint8_t> g_reads;
@@ -18,6 +19,7 @@ void set_connected(bool connected) { g_connected = connected; }
 void set_read_value(uint16_t raw) { g_read_value = raw; }
 void set_read_ok(bool ok) { g_read_ok = ok; }
 void set_write_ok(bool ok) { g_write_ok = ok; }
+void set_writes_available(bool available) { g_writes_available = available; }
 
 const std::vector<Write>& writes() { return g_writes; }
 const std::vector<uint8_t>& reads() { return g_reads; }
@@ -26,6 +28,7 @@ void reset() {
     g_connected = true;
     g_read_ok = true;
     g_write_ok = true;
+    g_writes_available = true;
     g_read_value = 0;
     g_writes.clear();
     g_reads.clear();
@@ -36,6 +39,7 @@ void reset() {
 namespace arctic {
 
 bool isConnected() { return g_connected; }
+bool controlWritesAvailable() { return g_writes_available; }
 
 bool readAdvancedParam(uint8_t ap, uint16_t* raw_out) {
     g_reads.push_back(ap);

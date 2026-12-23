@@ -787,6 +787,14 @@ typedef enum {
     STR_EVENT_REGISTER_WRITTEN,
     STR_EVENT_BUS_PAUSED,
     STR_EVENT_BUS_RESUMED,
+    STR_EVENT_DIAG_REGISTER_FMT,
+    STR_EVENT_DIAG_ACCEPTED,
+    STR_EVENT_DIAG_REFUSED,
+    STR_EVENT_DIAG_NO_REPLY,
+    STR_EVENT_DIAG_FOR_FMT,
+    STR_EVENT_DIAG_AFTER_FMT,
+    STR_HP_CHANGE_NOT_APPLIED,
+    STR_HP_CHANGES_UNAVAILABLE,
 
     // ========================================================================
     // Must be last - used for array sizing

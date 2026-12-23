@@ -384,8 +384,8 @@ class TestAdvancedParameters:
 def power_hooks(device: DeviceClient):
     """Clear the testfw power hooks after the test, and any dialog left open."""
     yield device
-    device.set_demo_fields(power_unsupported=0, writes_fail=0)
-    for tag in ("hp_power_unavailable_close", "hp_power_failed_close"):
+    device.set_demo_fields(power_unsupported=0, writes_fail=0, force_passive=0)
+    for tag in ("hp_power_unavailable_close", "hp_power_failed_close", "ap_trigger_cancel"):
         if device.find_widget(tag=tag):
             device.click(tag=tag)
 
@@ -435,9 +435,13 @@ class TestControlWritesRefusedOnScreen:
             power_hooks.click(tag="hp_error_close")
         power_hooks.set_demo_fields(writes_fail=0)
 
-    def _expect_rejected_dialog(self, device: DeviceClient):
+    def _expect_rejected_dialog(self, device: DeviceClient, body="didn't accept the change"):
         device.wait_for_widget(tag="hp_error_close", timeout=3.0)
-        assert _has_text_containing(device, "didn't accept the change")
+        # A refusal is "Change not applied"; "Communication Error" is only for
+        # a real bus failure.
+        assert _has_text_containing(device, "Change not applied")
+        assert not _has_text_containing(device, "Communication Error")
+        assert _has_text_containing(device, body)
         device.click(tag="hp_error_close")
 
     def test_mode_refused(self, device: DeviceClient):
@@ -469,3 +473,26 @@ class TestControlWritesRefusedOnScreen:
         device.click(tag="edit_save")
         self._expect_rejected_dialog(device)
         assert device.session.get(url, timeout=device.timeout).json()["value"] == before
+
+    def test_trigger_refused(self, device: DeviceClient):
+        """The AP47 momentary trigger (its own callback, not the editor)
+        shows the refusal and changes nothing."""
+        url = f"{device.base_url}/api/heatpump/advanced/AP47"
+        before = device.session.get(url, timeout=device.timeout).json()["value"]
+        _open_control(device)
+        device.click(label="AP47")
+        device.wait_for_widget(tag="ap_trigger_run", timeout=3.0)
+        device.click(tag="ap_trigger_run")
+        self._expect_rejected_dialog(device)
+        assert device.find_widget(tag="ap_trigger_run") is None
+        assert device.session.get(url, timeout=device.timeout).json()["value"] == before
+
+    def test_passive_mode_refused(self, device: DeviceClient):
+        """Listening only (no demo, no active master): a write says so and
+        changes nothing, instead of pretending to save."""
+        device.set_demo_fields(working_mode=MODE_HEATING, writes_fail=0, force_passive=1)
+        _open_control(device)
+        _wait_for_text(device, "COOLING")
+        device.click(label="COOLING")
+        self._expect_rejected_dialog(device, body="only listening to the heat pump")
+        assert device.get_heatpump_status()["mode"] == "heating"

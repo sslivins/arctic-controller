@@ -131,6 +131,28 @@ class TestPowerNotAvailable:
         expect(page.locator("#toasts .toast.bad")).to_have_count(0)
         assert seen == []
 
+    def test_explanation_toast_stays_readable_and_dismisses(self, dashboard_page: Page):
+        """Error and explanation toasts last >= 60 ms per character (never
+        under 3.5 s) and a click dismisses them (UX guidelines, #433)."""
+        page = dashboard_page
+        _fake_status(page, connected=True, unit_on=True, power_control=False)
+        _open_control(page)
+        page.locator(".power-btn.view-only").click(force=True)
+        note = _toasts(page).filter(has_text=POWER_UNAVAILABLE_NOTE)
+        expect(note).to_have_count(1)
+        assert int(note.get_attribute("data-duration-ms")) >= max(3500, 60 * len(POWER_UNAVAILABLE_NOTE))
+        note.click()
+        expect(note).to_have_count(0)
+
+    def test_view_only_reads_as_status_not_button(self, dashboard_page: Page):
+        page = dashboard_page
+        _fake_status(page, connected=True, unit_on=True, power_control=False)
+        _open_control(page)
+        button = page.locator(".power-btn.view-only")
+        expect(button).to_have_css("font-weight", "400")
+        expect(button).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        assert button.bounding_box()["height"] >= 44
+
     def test_disconnected_stays_unavailable(self, dashboard_page: Page):
         page = dashboard_page
         _fake_status(page, connected=False, unit_on=False, power_control=False)

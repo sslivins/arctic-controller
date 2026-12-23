@@ -740,9 +740,17 @@ static const char* const strings_en[STR_COUNT] = {
     [STR_HP_POWER_OFF_FAILED] = "Couldn't turn the heat pump off",
     [STR_HP_POWER_FAILED_BODY] = "The heat pump didn't accept the command. Use the shut-off switch beside the heat pump, or its circuit breaker.",
     [STR_HP_WRITE_REJECTED] = "The heat pump didn't accept the change.",
-    [STR_EVENT_REGISTER_WRITTEN] = "Register Written",
-    [STR_EVENT_BUS_PAUSED] = "Bus Paused",
-    [STR_EVENT_BUS_RESUMED] = "Bus Resumed",
+    [STR_EVENT_REGISTER_WRITTEN] = "Diagnostic Write",
+    [STR_EVENT_BUS_PAUSED] = "Communication Paused",
+    [STR_EVENT_BUS_RESUMED] = "Communication Resumed",
+    [STR_EVENT_DIAG_REGISTER_FMT] = "Register %u: %s → %u, %s",
+    [STR_EVENT_DIAG_ACCEPTED] = "accepted",
+    [STR_EVENT_DIAG_REFUSED] = "refused",
+    [STR_EVENT_DIAG_NO_REPLY] = "no reply",
+    [STR_EVENT_DIAG_FOR_FMT] = "For %u s",
+    [STR_EVENT_DIAG_AFTER_FMT] = "After %u s",
+    [STR_HP_CHANGE_NOT_APPLIED] = "Change not applied",
+    [STR_HP_CHANGES_UNAVAILABLE] = "Changes aren't available in this mode. The controller is only listening to the heat pump.",
 };
 
 // French strings
@@ -1464,9 +1472,17 @@ static const char* const strings_fr[STR_COUNT] = {
     [STR_HP_POWER_OFF_FAILED] = "Impossible d'arrêter la pompe à chaleur",
     [STR_HP_POWER_FAILED_BODY] = "La pompe à chaleur n'a pas accepté la commande. Utilisez l'interrupteur de sectionnement près de la pompe à chaleur, ou son disjoncteur.",
     [STR_HP_WRITE_REJECTED] = "La pompe à chaleur n'a pas accepté la modification.",
-    [STR_EVENT_REGISTER_WRITTEN] = "Registre écrit",
-    [STR_EVENT_BUS_PAUSED] = "Bus en pause",
-    [STR_EVENT_BUS_RESUMED] = "Bus repris",
+    [STR_EVENT_REGISTER_WRITTEN] = "Écriture de diagnostic",
+    [STR_EVENT_BUS_PAUSED] = "Communication suspendue",
+    [STR_EVENT_BUS_RESUMED] = "Communication rétablie",
+    [STR_EVENT_DIAG_REGISTER_FMT] = "Registre %u : %s → %u, %s",
+    [STR_EVENT_DIAG_ACCEPTED] = "acceptée",
+    [STR_EVENT_DIAG_REFUSED] = "refusée",
+    [STR_EVENT_DIAG_NO_REPLY] = "sans réponse",
+    [STR_EVENT_DIAG_FOR_FMT] = "Pendant %u s",
+    [STR_EVENT_DIAG_AFTER_FMT] = "Après %u s",
+    [STR_HP_CHANGE_NOT_APPLIED] = "Modification non appliquée",
+    [STR_HP_CHANGES_UNAVAILABLE] = "Les modifications ne sont pas disponibles dans ce mode. Le contrôleur ne fait qu'écouter la pompe à chaleur.",
 };
 
 // Spanish strings
@@ -2188,9 +2204,17 @@ static const char* const strings_es[STR_COUNT] = {
     [STR_HP_POWER_OFF_FAILED] = "No se pudo apagar la bomba de calor",
     [STR_HP_POWER_FAILED_BODY] = "La bomba de calor no aceptó la orden. Use el interruptor de desconexión junto a la bomba de calor, o su interruptor automático (breaker).",
     [STR_HP_WRITE_REJECTED] = "La bomba de calor no aceptó el cambio.",
-    [STR_EVENT_REGISTER_WRITTEN] = "Registro escrito",
-    [STR_EVENT_BUS_PAUSED] = "Bus en pausa",
-    [STR_EVENT_BUS_RESUMED] = "Bus reanudado",
+    [STR_EVENT_REGISTER_WRITTEN] = "Escritura de diagnóstico",
+    [STR_EVENT_BUS_PAUSED] = "Comunicación en pausa",
+    [STR_EVENT_BUS_RESUMED] = "Comunicación reanudada",
+    [STR_EVENT_DIAG_REGISTER_FMT] = "Registro %u: %s → %u, %s",
+    [STR_EVENT_DIAG_ACCEPTED] = "aceptada",
+    [STR_EVENT_DIAG_REFUSED] = "rechazada",
+    [STR_EVENT_DIAG_NO_REPLY] = "sin respuesta",
+    [STR_EVENT_DIAG_FOR_FMT] = "Durante %u s",
+    [STR_EVENT_DIAG_AFTER_FMT] = "Después de %u s",
+    [STR_HP_CHANGE_NOT_APPLIED] = "Cambio no aplicado",
+    [STR_HP_CHANGES_UNAVAILABLE] = "Los cambios no están disponibles en este modo. El controlador solo escucha a la bomba de calor.",
 };
 
 // Language names in their own language (native names)

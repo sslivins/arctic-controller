@@ -239,12 +239,21 @@ static void set_demo_setpoint(int setpoint_type, int16_t value) {
     s_demo_setpoints[setpoint_type] = value;
 }
 
-// Helper: show error popup for write failures
-static void show_settings_write_error(const char* message) {
-    lv_obj_t* dialog = ui_dialog_create(
-        i18n_get(STR_HP_COMMUNICATION_ERROR), message);
+// Helper: show error popup for write failures. "Communication Error" is for
+// real bus/connection failures; a refusal uses "Change not applied".
+static void show_settings_write_error(const char* message,
+                                      string_id_t title = STR_HP_COMMUNICATION_ERROR) {
+    lv_obj_t* dialog = ui_dialog_create(i18n_get(title), message);
     ui_dialog_add_action(dialog, i18n_get(STR_CLOSE), "hp_error_close",
                          UI_DIALOG_ACTION_PRIMARY, ui_dialog_dismiss_cb);
+}
+
+// A connected write that did not take effect: the unit refused it, or this
+// controller is passive (LISTEN) and sends nothing.
+static void show_write_rejected() {
+    show_settings_write_error(i18n_get(arctic::controlWritesAvailable() ? STR_HP_WRITE_REJECTED
+                                                                        : STR_HP_CHANGES_UNAVAILABLE),
+                              STR_HP_CHANGE_NOT_APPLIED);
 }
 
 // Power control isn't available on this unit: repeat the note in a dialog.
@@ -614,7 +623,7 @@ static void mode_btn_event_cb(lv_event_t* e) {
         update_mode_btn_styles(idx);
         ESP_LOGI(TAG, "Mode changed to %s", arctic::workingModeToString(s_mode_values[idx]));
     } else {
-        show_settings_write_error(i18n_get(STR_HP_WRITE_REJECTED));
+        show_write_rejected();
     }
 }
 
@@ -1065,8 +1074,8 @@ static void edit_save_cb(lv_event_t* e) {
                      arctic::adv_write_result_name(r));
             // Connected but refused is not "not connected": say what happened.
             arctic::HeatPumpState hp_now = arctic::getState();
-            show_settings_write_error(i18n_get(hp_now.connected ? STR_HP_WRITE_REJECTED
-                                                                : STR_HP_CANNOT_SAVE));
+            if (hp_now.connected) show_write_rejected();
+            else show_settings_write_error(i18n_get(STR_HP_CANNOT_SAVE));
         }
         hide_edit_dialog();
         return;
@@ -1115,7 +1124,7 @@ static void edit_save_cb(lv_event_t* e) {
         } else {
             // Never silent: the label keeps the real value and a dialog says why.
             ESP_LOGE(TAG, "Failed to save setpoint %d", state.current_setpoint_type);
-            show_settings_write_error(i18n_get(STR_HP_WRITE_REJECTED));
+            show_write_rejected();
         }
         
         hide_edit_dialog();
@@ -1758,8 +1767,8 @@ static void ap_trigger_run_cb(lv_event_t* e) {
         ESP_LOGE(TAG, "Trigger AP%u failed: %s", (unsigned)ap,
                  arctic::adv_write_result_name(r));
         arctic::HeatPumpState hp_now = arctic::getState();
-        show_settings_write_error(i18n_get(hp_now.connected ? STR_HP_WRITE_REJECTED
-                                                            : STR_HP_CANNOT_SAVE));
+        if (hp_now.connected) show_write_rejected();
+        else show_settings_write_error(i18n_get(STR_HP_CANNOT_SAVE));
     } else {
         ESP_LOGI(TAG, "Triggered AP%u (momentary command)", (unsigned)ap);
     }
@@ -1877,6 +1886,9 @@ void heatpump_control_create_in(lv_obj_t* parent) {
     lv_label_set_long_mode(state.power_unavailable_note, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(state.power_unavailable_note, UI_FONT_BODY, LV_PART_MAIN);
     lv_obj_set_style_text_color(state.power_unavailable_note, COLOR_TEXT_DIM, LV_PART_MAIN);
+    // The container's 10 px row gap sits above it; add 6 px below so the note
+    // is 16 px clear of the next section header and reads with the button.
+    lv_obj_set_style_pad_bottom(state.power_unavailable_note, 6, LV_PART_MAIN);
     lv_obj_set_user_data(state.power_unavailable_note, (void*)"power_unavailable_note");
     lv_obj_add_flag(state.power_unavailable_note, LV_OBJ_FLAG_HIDDEN);
     

@@ -796,6 +796,65 @@ class TestControlWritesRefused:
         assert _get(f"/api/heatpump/advanced/{key}").json()["value"] == before
 
 
+WRITE_UNAVAILABLE = ("Changes aren't available in this mode. "
+                     "The controller is only listening to the heat pump.")
+
+
+def _set_passive(on: bool):
+    r = _post("/api/test/set-demo-field", json={"force_passive": 1 if on else 0})
+    assert r.status_code == 200, r.text
+    assert r.json()["success"] is True, r.text
+
+
+class TestPassiveWritesRefused:
+    """#433 review: with demo off and no active master (LISTEN), the controller
+    sends nothing. Mode, setpoints and advanced parameters used to update the
+    local image and answer success; now each is a 409 and nothing changes.
+    The test-firmware ``force_passive`` hook gives the demo bench that mode."""
+
+    @pytest.fixture(autouse=True)
+    def _passive(self):
+        _set_passive(True)
+        yield
+        _set_passive(False)
+
+    def test_mode_is_409_and_unchanged(self):
+        before = _get("/api/heatpump/status").json()["mode"]
+        target = "cooling" if before != "cooling" else "heating"
+        r = _put_once("/api/heatpump/mode", json={"mode": target})
+        assert r.status_code == 409, r.text
+        assert r.json()["error"] == WRITE_UNAVAILABLE
+        assert _get("/api/heatpump/status").json()["mode"] == before
+
+    @pytest.mark.parametrize("key", ["cooling", "heating", "hot_water"])
+    def test_setpoint_is_409_and_unchanged(self, key):
+        before = _get("/api/heatpump/status").json()["setpoints"][key]
+        r = _put_once("/api/heatpump/setpoints", json={key: before + 1})
+        assert r.status_code == 409, r.text
+        assert r.json()["error"] == WRITE_UNAVAILABLE
+        assert _get("/api/heatpump/status").json()["setpoints"][key] == before
+
+    def test_advanced_is_409_and_unchanged(self):
+        params = _get("/api/heatpump/advanced").json()["params"]
+        key, param = next((k, p) for k, p in params.items()
+                          if p.get("writable") and not p.get("sign_flag")
+                          and not p.get("options") and p["max"] > p["min"])
+        before = param["value"]
+        target = param["min"] if before != param["min"] else param["max"]
+        r = _put_once(f"/api/heatpump/advanced/{key}", data=str(target))
+        assert r.status_code == 409, r.text
+        assert r.json()["error"] == WRITE_UNAVAILABLE
+        assert _get(f"/api/heatpump/advanced/{key}").json()["value"] == before
+
+    def test_power_is_409_and_capability_false(self):
+        status = _get("/api/heatpump/status").json()
+        assert status["power_control"] is False
+        r = _put_once("/api/heatpump/power", json={"on": not status["unit_on"]})
+        assert r.status_code == 409, r.text
+        assert r.json()["error"].startswith("Power control isn't available on this unit.")
+        assert _get("/api/heatpump/status").json()["unit_on"] == status["unit_on"]
+
+
 class TestHeatpumpRawWrite:
     """PUT /api/heatpump/raw-write — admin single-register write (#433).
 

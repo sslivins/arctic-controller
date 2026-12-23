@@ -61,6 +61,7 @@
 #include "display_idle.h"
 #include <esp_timer.h>
 #include "png_encoder.h"
+#include "screenshot_top_layer.h"
 #include "slow_request.h"
 #include "geocoding.h"
 #include "weather.h"
@@ -2325,10 +2326,14 @@ static esp_err_t set_demo_field_post_handler(httpd_req_t* req)
         // Control hooks (#433): force "power control not available", or make
         // every control write fail as a NAK would, without a real bus.
         if (strcmp(item->string, "power_unsupported") == 0 ||
-            strcmp(item->string, "writes_fail") == 0) {
+            strcmp(item->string, "writes_fail") == 0 ||
+            strcmp(item->string, "force_passive") == 0) {
+            const int v = value ? 1 : 0;
             const bool unsupported = strcmp(item->string, "power_unsupported") == 0;
-            arctic::setControlTestOverrides(unsupported ? (value ? 1 : 0) : -1,
-                                            unsupported ? -1 : (value ? 1 : 0));
+            const bool fail = strcmp(item->string, "writes_fail") == 0;
+            const bool passive = strcmp(item->string, "force_passive") == 0;
+            arctic::setControlTestOverrides(unsupported ? v : -1, fail ? v : -1,
+                                            passive ? v : -1);
             cJSON_AddStringToObject(results, item->string, "ok");
             success_count++;
             continue;
@@ -3128,8 +3133,11 @@ static esp_err_t screenshot_get_handler(httpd_req_t* req)
     screen = lv_screen_active();
     const int64_t render_t0 = esp_timer_get_time();
     lv_result_t snap_res = lv_snapshot_take_to_draw_buf(screen, LV_COLOR_FORMAT_RGB888, &snapshot);
+    uint32_t top_stride = 0;
+    uint8_t* top = snap_res == LV_RESULT_OK ? screenshot_take_top_layer(w, h, &top_stride) : nullptr;
     const int64_t render_us = esp_timer_get_time() - render_t0;
     bsp_display_unlock();
+    if (top) screenshot_blend_top_layer((uint8_t*)pixel_buf, stride, top, top_stride, w, h);
 
     if (snap_res != LV_RESULT_OK) {
         ESP_LOGE(TAG, "Failed to take snapshot");

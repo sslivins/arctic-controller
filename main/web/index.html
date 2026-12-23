@@ -534,7 +534,11 @@
       position: relative; overflow: hidden;
     }
     .power-btn.on { color: var(--cp-danger); }
-    .power-btn.view-only { color: var(--cp-text); cursor: not-allowed; }
+    /* A status, not a button: no fill, no bold, no press feedback. */
+    .power-btn.view-only, .power-btn.view-only:hover, .power-btn.view-only:active {
+      min-height: 44px; background: transparent; border: 1px solid var(--cp-border);
+      color: var(--cp-text); font-weight: 400; cursor: default; transform: none; box-shadow: none;
+    }
     .power-btn:disabled { color: var(--cp-text-muted); cursor: not-allowed; }
     .power-note { margin: 10px 0 0; }
     .power-progress { position: absolute; inset: auto 0 0; height: 5px; background: var(--cp-accent); transform-origin: left; }
@@ -744,6 +748,7 @@
     .toast { padding: 12px 14px; border: 1px solid var(--cp-border); border-radius: 10px; background: var(--cp-panel-strong); box-shadow: var(--cp-shadow); }
     .toast.good { border-color: var(--cp-success); }
     .toast.bad { border-color: var(--cp-danger); }
+    .toast.dismissable { cursor: pointer; }
     .login {
       min-height: 100vh; display: grid; place-items: center; padding: 20px;
       background: var(--cp-bg);
@@ -1163,12 +1168,25 @@
     function runQueue() {
       while (queue.length && activeRequests < 3) queue.shift()();
     }
-    function toast(message, kind = "") {
+    // Errors and explanations stay up long enough to read (60 ms per
+    // character, never less than 3.5 s) and a click or tap dismisses them.
+    // Short success toasts keep the plain 3.5 s.
+    function toastDurationMs(message, kind = "", explain = false) {
+      return kind === "bad" || explain ? Math.max(3500, 60 * String(message).length) : 3500;
+    }
+    function toast(message, kind = "", { explain = false } = {}) {
       const el = document.createElement("div");
       el.className = `toast ${kind}`;
       el.textContent = message;
+      const ms = toastDurationMs(message, kind, explain);
+      el.dataset.durationMs = String(ms);
+      if (kind === "bad" || explain) {
+        el.classList.add("dismissable");
+        el.setAttribute("role", "alert");
+        el.addEventListener("click", () => el.remove());
+      }
       $("#toasts").appendChild(el);
-      setTimeout(() => el.remove(), 3500);
+      setTimeout(() => el.remove(), ms);
     }
     function temp(value, kind = "absolute") {
       if (value === null || value === undefined) return "--";
@@ -2119,7 +2137,8 @@
         : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
     }
     const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    const diagEventNames = { register_written: "Register written", bus_paused: "Bus paused", bus_resumed: "Bus resumed" };
+    const diagEventNames = { register_written: "Diagnostic write", bus_paused: "Communication paused", bus_resumed: "Communication resumed" };
+    const diagResultWords = { ack: "accepted", nak: "refused", unsupported_register: "refused" };
     function eventName(event) {
       if (event.type === "param_changed" && diagEventNames[event.diag]) return diagEventNames[event.diag];
       return eventNames[event.type] || titleCase(event.type);
@@ -2149,8 +2168,9 @@
         case "firmware_updated": return event.to_version ? `${event.from_version || "?"} → ${event.to_version}` : "";
         case "param_changed": {
           if (event.diag === "register_written")
-            return `@${event.addr}: ${event.from ?? "?"} → ${event.to} (${event.result})`;
-          if (event.diag === "bus_paused" || event.diag === "bus_resumed") return `${event.seconds} s`;
+            return `Register ${event.addr}: ${event.from ?? "?"} → ${event.to}, ${diagResultWords[event.result] || "no reply"}`;
+          if (event.diag === "bus_paused") return `For ${event.seconds} s`;
+          if (event.diag === "bus_resumed") return `After ${event.seconds} s`;
           const kind = event.temperature_kind || "none";
           const show = (v, label) => v == null ? "?" : label ? label
             : kind !== "none" ? temp(v, kind) : `${v}${event.unit ? ` ${event.unit}` : ""}`;
@@ -4737,7 +4757,7 @@
     }
 
     async function handleAction(action, el) {
-      if (action === "power-unavailable") { toast(POWER_UNAVAILABLE_NOTE); return; }
+      if (action === "power-unavailable") { toast(POWER_UNAVAILABLE_NOTE, "", { explain: true }); return; }
       if (action === "form-revert" || action === "ap-default") {
         const form = el.closest("form");
         if (!form) return;

@@ -525,8 +525,9 @@ def _diag_payload(ap: int, frm: int, to: int) -> int:
 
 class TestDiagEventLabels:
     """Raw-write and bus-pause records are param_changed with a reserved AP
-    byte. The touch screen must title them "Register Written" / "Bus Paused" /
-    "Bus Resumed", not "Parameter Changed" with an AP164 detail."""
+    byte. The touch screen must title them "Diagnostic Write" / "Communication
+    Paused" / "Communication Resumed" (result in words on the detail line), not
+    "Parameter Changed" with an AP164 detail."""
 
     def test_diag_events_have_their_own_titles(self, device: DeviceClient):
         import struct
@@ -557,10 +558,12 @@ class TestDiagEventLabels:
             return [w.text_en or w.text or "" for w in device.widgets]
 
         device.wait_until("diag event titles rendered",
-                          lambda: any("Register Written" in t for t in texts()))
+                          lambda: any("Diagnostic Write" in t for t in texts()))
         shown = texts()
-        assert any("Bus Paused" in t for t in shown), shown
-        assert any("Bus Resumed" in t for t in shown), shown
-        assert any("@36: 129 \u2192 1 (ack)" in t for t in shown), shown
+        assert any("Communication Paused" in t for t in shown), shown
+        assert any("Communication Resumed" in t for t in shown), shown
+        assert any("Register 36: 129 \u2192 1, accepted" in t for t in shown), shown
+        assert any("For 20 s" in t for t in shown), shown
+        assert any("After 20 s" in t for t in shown), shown
         assert not any("Parameter Changed" in t for t in shown), shown
         _close_event_log(device)

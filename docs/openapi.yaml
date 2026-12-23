@@ -2711,6 +2711,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               required: [addr, value]
               properties:
                 addr:
@@ -2755,6 +2756,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body too large (the body is drained, then the connection is closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: Not the bus master, bus TX paused, or another write is in progress
           content:
@@ -2792,6 +2799,7 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               required: [seconds]
               properties:
                 seconds:
@@ -2830,8 +2838,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body too large (the body is drained, then the connection is closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
-          description: Not the bus master, or the call would extend an active pause
+          description: >-
+            Not the bus master; the call would extend an active pause; or the
+            previous pause has not resumed polling yet (a new pause starts
+            only after the first poll after a resume; retry shortly)
           content:
             application/json:
               schema:
@@ -2951,7 +2968,8 @@ paths:
           description: >-
             Power control isn't available on this unit (for example when the
             controller is the bus master: the power write has not been
-            verified on a real unit). The error says what to do instead.
+            verified on a real unit; or when it is only listening). The error
+            says what to do instead.
           content:
             application/json:
               schema:
@@ -2967,7 +2985,9 @@ paths:
               example:
                 error: The heat pump didn't accept the power command.
         '503':
-          description: Heat pump not connected
+          description: >-
+            Heat pump not connected. Checked first, so a disconnected unit
+            answers 503 even when power control isn't available (409).
           content:
             application/json:
               schema:
@@ -3029,6 +3049,16 @@ paths:
                     type: string
                   demo_mode:
                     type: boolean
+        '409':
+          description: >-
+            Changes aren't available in this mode: the controller is only listening
+            (not demo mode, not the bus master), so nothing is sent and nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Changes aren't available in this mode. The controller is only listening to the heat pump.
         '400':
           description: Invalid mode
           content:
@@ -3118,6 +3148,16 @@ paths:
                         type: integer
                   demo_mode:
                     type: boolean
+        '409':
+          description: >-
+            Changes aren't available in this mode: the controller is only listening
+            (not demo mode, not the bus master), so nothing is sent and nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Changes aren't available in this mode. The controller is only listening to the heat pump.
         '400':
           description: No valid setpoints provided
           content:
@@ -4097,6 +4137,16 @@ paths:
                     type: integer
                   demo_mode:
                     type: boolean
+        '409':
+          description: >-
+            Changes aren't available in this mode: the controller is only listening
+            (not demo mode, not the bus master), so nothing is sent and nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Changes aren't available in this mode. The controller is only listening to the heat pump.
         '400':
           description: Invalid value, out of range, or write refused by guardrail
           content:

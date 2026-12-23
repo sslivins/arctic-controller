@@ -1,8 +1,8 @@
 """Diagnostic raw-write / bus-pause events get their own titles on the dashboard.
 
 They are stored as ``param_changed`` with a reserved AP byte (so v3.16.0 keeps
-them) and the API adds a ``diag`` field. The page must show "Register written",
-"Bus paused" and "Bus resumed", never the reserved "AP164" / "AP240" / "AP241".
+them) and the API adds a ``diag`` field. The page must show "Diagnostic write",
+"Communication paused" and "Communication resumed", with the result in words, never the reserved "AP164" / "AP240" / "AP241".
 The device's answer is faked with page.route, so this runs on any bench.
 """
 
@@ -36,7 +36,7 @@ def test_diag_events_are_labelled(dashboard_page: Page):
 
     titles = page.locator("#event-list .event-title")
     details = page.locator("#event-list .event-detail")
-    expect(titles).to_have_text(["Bus resumed", "Register written", "Bus paused"])
-    expect(details).to_have_text(["20 s", "@36: 129 → 1 (ack)", "20 s"])
+    expect(titles).to_have_text(["Communication resumed", "Diagnostic write", "Communication paused"])
+    expect(details).to_have_text(["After 20 s", "Register 36: 129 → 1, accepted", "For 20 s"])
     expect(page.locator("#event-list")).not_to_contain_text("AP164")
     expect(page.locator("#event-list")).not_to_contain_text("Advanced parameter changed")

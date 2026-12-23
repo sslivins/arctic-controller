@@ -59,6 +59,9 @@ rather than matching the surrounding legacy layout.
 - **Hover is a bonus, not the only way in.** Tooltips may add detail
   (such as a full timestamp), but anything a user needs on a phone must
   be visible without hovering.
+- **A message stays up long enough to read (web).** Error and
+  explanation toasts last at least 60 ms per character, and a click or
+  tap dismisses them.
 
 ## Unavailable and disconnected states
 
@@ -93,6 +96,8 @@ rather than matching the surrounding legacy layout.
 - Times follow the device time zone and the user's 12/24 h setting.
 - **Short dates add the year when it isn't the current year** ("Dec 5",
   but "Dec 5, 2025"). A date without a year must never be ambiguous.
+- **Diagnostic records get plain titles.** Register numbers, raw values
+  and protocol results go on the detail line, with the result in words.
 
 ## Colour, type and icons
 
@@ -119,7 +124,8 @@ rather than matching the surrounding legacy layout.
 
 Every UI change comes with before and after screenshots:
 
-- Touch screen: `/api/screenshot` from the dev controller.
+- Touch screen: `/api/screenshot` from the dev controller. Touch
+  screenshots must include any open dialog (the LVGL top layer).
 - Web UI: Playwright, light and dark theme, desktop width and phone width
   (`max-width: 520px`).
 - At least one non-English language for any new or changed text.

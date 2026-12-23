@@ -63,6 +63,7 @@
 #include "tls_manager.h"
 #include "png_uncompressed.h"
 #include "jpeg_screenshot.h"
+#include "screenshot_top_layer.h"
 #include "slow_request.h"
 #include "httpd_watch.h"
 #include <esp_http_server.h>
@@ -255,6 +256,10 @@ static constexpr const char* POWER_REJECTED_MESSAGE =
 // answer) or the controller couldn't send. Answered with 502.
 static constexpr const char* WRITE_REJECTED_MESSAGE =
     "The heat pump didn't accept the change.";
+// Passive (LISTEN) mode: the controller only listens, so nothing is sent.
+// Answered with 409 before any write.
+static constexpr const char* WRITE_UNAVAILABLE_MESSAGE =
+    "Changes aren't available in this mode. The controller is only listening to the heat pump.";
 
 // API handlers
 static esp_err_t health_get_handler(httpd_req_t* req);
@@ -3513,14 +3518,13 @@ static bool read_integration_body(
     static bool ha_supports_mode()
     {
         const arctic::HeatPumpState state = arctic::getState();
-        return state.connected &&
-               (arctic::isDemoMode() || macon_master::is_active());
+        return state.connected && arctic::controlWritesAvailable();
     }
 
     static bool ha_supports_setpoint(const char* kind)
     {
         const arctic::HeatPumpState state = arctic::getState();
-        if (!state.connected) {
+        if (!state.connected || !arctic::controlWritesAvailable()) {
             return false;
         }
         if (arctic::isDemoMode()) {
@@ -5669,6 +5673,12 @@ static esp_err_t heatpump_advanced_put_handler(httpd_req_t* req)
     
     int16_t value = (int16_t)val_long;
     
+    // Passive (LISTEN) mode sends nothing: refuse up front (#433).
+    if (!arctic::controlWritesAvailable()) {
+        send_json_error(req, "409 Conflict", WRITE_UNAVAILABLE_MESSAGE);
+        return ESP_OK;
+    }
+
     // Write through the arctic-macon guardrail (validates range/enum, confirmed
     // register, and write-lock) so we never blind-write an unverified/locked reg.
     // For enum ("choice") params the body carries an opaque option id, not a
@@ -6855,6 +6865,12 @@ static esp_err_t heatpump_mode_put_handler(httpd_req_t* req)
     }
     
     cJSON_Delete(root);
+
+    // Passive (LISTEN) mode sends nothing: refuse up front (#433).
+    if (!arctic::controlWritesAvailable()) {
+        send_json_error(req, "409 Conflict", WRITE_UNAVAILABLE_MESSAGE);
+        return ESP_OK;
+    }
     
     bool success = arctic::setWorkingMode(mode);
     // A refusal is an error status, never 200 + success:false (#433).
@@ -6909,6 +6925,13 @@ static esp_err_t heatpump_setpoints_put_handler(httpd_req_t* req)
         return ESP_OK;
     }
     
+    // Passive (LISTEN) mode sends nothing: refuse up front (#433).
+    if (!arctic::controlWritesAvailable()) {
+        cJSON_Delete(root);
+        send_json_error(req, "409 Conflict", WRITE_UNAVAILABLE_MESSAGE);
+        return ESP_OK;
+    }
+
     bool any_set = false;
     bool all_success = true;
     
@@ -8905,7 +8928,10 @@ static esp_err_t screenshot_send_jpeg(httpd_req_t* req, int32_t w, int32_t h,
     }
     lv_obj_t* screen = lv_screen_active();
     lv_result_t snap_res = lv_snapshot_take_to_draw_buf(screen, LV_COLOR_FORMAT_RGB888, &snapshot);
+    uint32_t top_stride = 0;
+    uint8_t* top = snap_res == LV_RESULT_OK ? screenshot_take_top_layer(w, h, &top_stride) : nullptr;
     bsp_display_unlock();
+    if (top) screenshot_blend_top_layer((uint8_t*)ctx.in_buf, stride, top, top_stride, w, h);
 
     if (snap_res != LV_RESULT_OK) {
         ESP_LOGE(TAG, "Snapshot capture failed");
@@ -9032,7 +9058,10 @@ static esp_err_t screenshot_get_handler(httpd_req_t* req)
     }
     screen = lv_screen_active();
     lv_result_t snap_res = lv_snapshot_take_to_draw_buf(screen, LV_COLOR_FORMAT_RGB888, &snapshot);
+    uint32_t top_stride = 0;
+    uint8_t* top = snap_res == LV_RESULT_OK ? screenshot_take_top_layer(w, h, &top_stride) : nullptr;
     bsp_display_unlock();
+    if (top) screenshot_blend_top_layer((uint8_t*)pixel_buf, stride, top, top_stride, w, h);
 
     if (snap_res != LV_RESULT_OK) {
         ESP_LOGE(TAG, "Snapshot capture failed");
