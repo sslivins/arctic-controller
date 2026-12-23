@@ -377,9 +377,9 @@ jobs:
             echo "### Installation"
             echo ""
             echo "**For fresh install (via USB):**"
-            echo "Download all files and flash with esptool:"
+            echo "Download all files and flash with esptool 5.x (\`pip install \"esptool>=5,<6\"\`):"
             echo '```bash'
-            echo "esptool.py --chip esp32p4 write_flash \\"
+            echo "esptool --chip esp32p4 write-flash \\"
             echo "  0x2000 bootloader.bin \\"
             echo "  0x8000 partition-table.bin \\"
             echo "  0x49000 ota_data_initial.bin \\"

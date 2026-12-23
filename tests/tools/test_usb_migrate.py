@@ -665,3 +665,68 @@ def test_restore_lock_clear_error_still_resets(env, monkeypatch):
     assert bytes(env.flash) == env.original              # restored and verified
     assert tool.ops[-1] == "reset"                       # not left in download mode
     assert um.lock_path(MAC).exists()                    # kept; reported for removal by hand
+
+# ---------------------------------------------------------------------------
+# esptool 5.x only, and the documented manual sequence
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("out", ["esptool v5.2.0\n5.2.0\n", "5.1.0\n",
+                                 "WARNING: DEPRECATED: 'esptool.py' is deprecated. Please use 'esptool' "
+                                 "instead.\nesptool v5.4.0\n"])
+def test_esptool_5_is_accepted(out):
+    assert um.esptool_version(out)[0] == 5
+
+
+@pytest.mark.parametrize("out", ["esptool.py v4.12.0\n4.12.0\n", "esptool.py v3.3\n"])
+def test_older_esptool_is_refused_with_the_install_line(out):
+    with pytest.raises(um.Abort) as exc:
+        um.esptool_version(out)
+    assert 'pip install "esptool>=5,<6"' in str(exc.value)
+
+
+def test_unparseable_esptool_version_is_refused():
+    with pytest.raises(um.Abort):
+        um.esptool_version("command not found\n")
+
+
+def _doc_bash_blocks(section: str) -> list[list[str]]:
+    """Commands of every ```bash block in a docs/usb-migration.md section,
+    with continuation lines joined and `E="..."` expanded."""
+    text = (ROOT / "docs" / "usb-migration.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+    body = text.split(f"\n## {section}\n", 1)[1].split("\n## ", 1)[0]
+    blocks = []
+    for raw in body.split("```bash\n")[1:]:
+        code = raw.split("```", 1)[0].replace("\\\n", " ")
+        env, cmds = {}, []
+        for line in code.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("E="):
+                env["$E"] = line[2:].strip('"')
+                continue
+            for k, v in env.items():
+                if line.startswith(k + " "):
+                    line = v + line[len(k):]
+            cmds.append(" ".join(line.split()))
+        blocks.append(cmds)
+    return blocks
+
+
+@pytest.mark.parametrize("section,index", [("Manual commands", 0), ("Recovery", 1)])
+def test_documented_sequence_resets_only_at_the_end(section, index):
+    """Every esptool step but the last keeps the P4 in download mode, so the
+    new firmware cannot boot and touch otadata before the readback."""
+    cmds = [c for c in _doc_bash_blocks(section)[index] if c.startswith("esptool ")]
+    assert len(cmds) >= 3
+    for c in cmds[:-1]:
+        assert "--after no-reset" in c, c
+    assert "--after hard-reset" in cmds[-1]
+    joined = "\n".join(cmds)
+    for v4 in ("esptool.py", "hard_reset", "no_reset", "read_mac", "flash_id", "read_flash",
+               "write_flash", "verify_flash", "erase_region", "--flash_mode"):
+        assert v4 not in joined, v4
+    if section == "Manual commands":
+        order = [next(i for i, c in enumerate(cmds) if f" {op} " in c + " ")
+                 for op in ("erase-region", "write-flash", "verify-flash 0x8000")]
+        assert order == sorted(order)
+        assert "0x2000 boot.bin" in joined and " 0x0 bootloader" not in joined

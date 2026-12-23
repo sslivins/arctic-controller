@@ -44,9 +44,23 @@ entry stays after the release, so a unit still on 3.16 can be migrated later.
 
 ## Procedure (recommended: the script)
 
-Requirements: Python 3.10+, `esptool` v5 (`pip install esptool`) or v4, the
-`gh` CLI for `--source release`, a USB-C cable to the Tab5. The unit's MAC is
-on the label and in `/api/info` (`mac`).
+Requirements: Python 3.10+, **esptool 5.x** (the version bundled with ESP-IDF
+v6.1, and the only one tested on hardware; `usb_migrate.py` refuses older
+esptool), the `gh` CLI for `--source release`, a USB-C cable to the Tab5. The
+unit's MAC is on the label and in `/api/info` (`mac`).
+
+One-time setup (Linux/macOS; on Windows use `py -3 -m venv $HOME\arctic-usb`,
+`& $HOME\arctic-usb\Scripts\Activate.ps1` and a `COMn` port):
+
+```bash
+python3 -m venv ~/arctic-usb
+. ~/arctic-usb/bin/activate
+pip install "esptool>=5,<6"
+esptool version                      # must print 5.x
+gh auth status
+gh repo clone sslivins/arctic-controller -- --branch v3.17.0
+cd arctic-controller
+```
 
 ```bash
 python tools/usb_migrate.py migrate --port /dev/ttyACM0 \
@@ -115,45 +129,32 @@ If you stop before the erase, run the last line (`--after hard-reset read-mac`)
 anyway: `espefuse` leaves the P4 in download mode, and the controller stays
 offline until it is reset or power-cycled.
 
-esptool **v5**:
+esptool 5.x. Every step but the last uses `--after no-reset`, so the P4 stays
+in download mode until the readback has finished; only the last line resets it
+into the new firmware (otherwise the firmware could boot and write otadata
+before the verify):
 
 ```bash
-esptool --chip esp32p4 -p $P read-mac
-esptool --chip esp32p4 -p $P flash-id                       # 16MB
-espefuse --chip esp32p4 -p $P summary --format json          # SPI_BOOT_CRYPT_CNT 0, SECURE_BOOT_EN false
-esptool --chip esp32p4 -p $P -b 460800 read-flash 0x8000 0xC00 cur_table.bin   # sha256 = transition "from"
-esptool --chip esp32p4 -p $P -b 460800 read-flash 0 0x1000000 full.bin
-esptool --chip esp32p4 -p $P -b 460800 verify-flash 0x0 full.bin
-esptool --chip esp32p4 -p $P -b 460800 erase-region 0x910000 0x6F0000
-esptool --chip esp32p4 -p $P -b 460800 write-flash --flash-mode keep --flash-freq keep --flash-size keep \
+E="esptool --chip esp32p4 -p $P -b 460800 --after no-reset"
+$E read-mac
+$E flash-id                                               # 16MB
+espefuse --chip esp32p4 -p $P summary --format json       # SPI_BOOT_CRYPT_CNT 0, SECURE_BOOT_EN false
+$E read-flash 0x8000 0xC00 cur_table.bin                  # sha256 = transition "from"
+$E read-flash 0 0x1000000 full.bin
+$E verify-flash 0x0 full.bin
+$E erase-region 0x910000 0x6F0000
+$E write-flash --flash-mode keep --flash-freq keep --flash-size keep \
   0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
-esptool --chip esp32p4 -p $P -b 460800 verify-flash \
+$E verify-flash \
   0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
 dd if=full.bin of=nvs.bin bs=4096 skip=9 count=64
 dd if=full.bin of=boot.bin bs=4096 skip=2 count=6
-esptool --chip esp32p4 -p $P verify-flash 0x9000 nvs.bin 0x2000 boot.bin
+$E verify-flash 0x9000 nvs.bin 0x2000 boot.bin
 esptool --chip esp32p4 -p $P --after hard-reset read-mac
 ```
 
-esptool **v4** (same arguments, underscores):
-
-```bash
-esptool.py --chip esp32p4 -p $P read_mac
-esptool.py --chip esp32p4 -p $P flash_id
-espefuse.py --chip esp32p4 -p $P summary --format json
-esptool.py --chip esp32p4 -p $P -b 460800 read_flash 0x8000 0xC00 cur_table.bin
-esptool.py --chip esp32p4 -p $P -b 460800 read_flash 0 0x1000000 full.bin
-esptool.py --chip esp32p4 -p $P -b 460800 verify_flash 0x0 full.bin
-esptool.py --chip esp32p4 -p $P -b 460800 erase_region 0x910000 0x6F0000
-esptool.py --chip esp32p4 -p $P -b 460800 write_flash --flash_mode keep --flash_freq keep --flash_size keep \
-  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
-esptool.py --chip esp32p4 -p $P -b 460800 verify_flash \
-  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
-esptool.py --chip esp32p4 -p $P verify_flash 0x9000 nvs.bin 0x2000 boot.bin
-esptool.py --chip esp32p4 -p $P --after hard_reset read_mac
-```
-
-No bootloader is written in either form.
+No bootloader is written. These are esptool 5.x spellings (hyphens); older
+esptool is not supported.
 
 ## Recovery
 
@@ -167,8 +168,13 @@ python tools/usb_migrate.py restore --port /dev/ttyACM0 --backup-dir ~/arctic-ba
 This works after any interruption too, including one that killed the script
 itself. It checks the backup against `backup.json`, the MAC and flash ID, writes the
 whole image back with `keep` header flags, verifies it and resets. Manually:
-`esptool ... write-flash --flash-mode keep --flash-freq keep --flash-size keep 0x0 full.bin`,
-then `verify-flash 0x0 full.bin`.
+
+```bash
+E="esptool --chip esp32p4 -p $P -b 460800 --after no-reset"
+$E write-flash --flash-mode keep --flash-freq keep --flash-size keep 0x0 full.bin
+$E verify-flash 0x0 full.bin
+esptool --chip esp32p4 -p $P --after hard-reset read-mac
+```
 
 To go back to 3.16 after a successful migration, restore the backup (that
 brings back the old table, otadata and both app slots exactly). Writing a

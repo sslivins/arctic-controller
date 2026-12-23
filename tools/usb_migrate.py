@@ -26,8 +26,8 @@ already have erased history, and a new backup would capture the damage.
 Run restore from the recorded backup first; a verified restore or a
 verified migration removes the lock.
 
-Works with esptool v5 (`esptool`, `read-flash`, `default-reset`) and v4
-(`esptool.py`, `read_flash`, `default_reset`); the version is detected.
+Needs esptool 5.x (the version bundled with ESP-IDF v6.1, and the only one
+tested on hardware): `pip install "esptool>=5,<6"`. Older esptool is refused.
 """
 
 from __future__ import annotations
@@ -82,8 +82,24 @@ def log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# esptool / espefuse, v4 or v5
+# esptool / espefuse 5.x
 # ---------------------------------------------------------------------------
+ESPTOOL_INSTALL = 'pip install "esptool>=5,<6"'
+
+
+def esptool_version(out: str) -> tuple[int, int]:
+    """Parse `esptool version` output; refuse anything older than 5.x."""
+    m = re.search(r"(?:esptool(?:\.py)?\s+v?|^)(\d+)\.(\d+)", out, re.M)
+    if not m:
+        raise Abort(f"cannot tell the esptool version from: {out.strip()[:200]}\n"
+                    f"Install esptool 5.x: {ESPTOOL_INSTALL}")
+    major, minor = int(m.group(1)), int(m.group(2))
+    if major < 5:
+        raise Abort(f"esptool {major}.{minor} is too old: this tool needs esptool 5.x "
+                    f"(the version bundled with ESP-IDF v6.1). Install it with: {ESPTOOL_INSTALL}")
+    return major, minor
+
+
 class Tool:
     def __init__(self, port: str, baud: int, esptool: str | None, espefuse: str | None):
         self.port = port
@@ -91,18 +107,18 @@ class Tool:
         self.esptool = (esptool or self._find("esptool", "esptool.py")).split()
         self.espefuse = (espefuse or self._find("espefuse", "espefuse.py")).split()
         out = self._run(self.esptool + ["version"], check=True)
-        m = re.search(r"(?:esptool(?:\.py)?\s+v?|^)(\d+)\.(\d+)", out, re.M)
-        if not m:
-            raise Abort(f"cannot tell the esptool version from: {out.strip()[:200]}")
-        self.major = int(m.group(1))
-        log(f"esptool {m.group(1)}.{m.group(2)} ({' '.join(self.esptool)})")
+        self.major, minor = esptool_version(out)
+        log(f"esptool {self.major}.{minor} ({' '.join(self.esptool)})")
 
     @staticmethod
     def _find(*names: str) -> str:
+        # esptool 5 still installs the deprecated `esptool.py` alias, which is
+        # what some environments put on PATH; the version check above refuses
+        # a 4.x behind either name.
         for n in names:
             if shutil.which(n):
                 return n
-        return f"{sys.executable} -m esptool" if names[0] == "esptool" else f"{sys.executable} -m espefuse"
+        return f"{sys.executable} -m {names[0]}"
 
     def _run(self, cmd: list[str], check: bool = True) -> str:
         try:
@@ -114,22 +130,12 @@ class Tool:
             raise Abort(f"command failed ({p.returncode}): {' '.join(cmd)}\n{tail}")
         return p.stdout
 
-    def spell(self, v5: str) -> str:
-        return v5 if self.major >= 5 else v5.replace("-", "_")
-
     def esp(self, *args: str, after: str = "no-reset") -> str:
         cmd = self.esptool + [
             "--chip", "esp32p4", "-p", self.port, "-b", str(self.baud),
-            "--before", self.spell("default-reset"), "--after", self.spell(after),
+            "--before", "default-reset", "--after", after,
         ]
-        sub, *rest = args
-        return self._run(cmd + [self.spell(sub)] + [self._opt(r) for r in rest])
-
-    def _opt(self, arg: str) -> str:
-        # v4 spells long options with underscores (--flash_mode).
-        if self.major < 5 and arg.startswith("--"):
-            return arg.replace("-", "_").replace("__", "--", 1)
-        return arg
+        return self._run(cmd + list(args))
 
     def efuse_summary(self) -> dict:
         out = self._run(self.espefuse + ["--chip", "esp32p4", "-p", self.port, "summary", "--format", "json"])
@@ -618,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--port", required=True)
         p.add_argument("--baud", type=int, default=460800)
         p.add_argument("--backup-dir", required=True)
-        p.add_argument("--esptool", help="esptool command (default: esptool, esptool.py or python -m esptool)")
+        p.add_argument("--esptool", help="esptool command (5.x; default: esptool, esptool.py or python -m esptool)")
         p.add_argument("--espefuse", help="espefuse command")
         if name == "migrate":
             p.add_argument("--expect-mac", required=True)
