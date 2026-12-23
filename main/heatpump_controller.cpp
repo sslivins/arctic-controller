@@ -832,6 +832,13 @@ uint16_t getRawRegisters(uint16_t* out, uint16_t max_count, uint16_t* base_out) 
     return n;
 }
 
+bool getRawRegister(uint16_t addr, uint16_t* out) {
+    imageLock();
+    const bool ok = s_image.get_register(addr, out);
+    imageUnlock();
+    return ok;
+}
+
 MaconListenerStats getListenerStats() {
     imageLock();
     MaconListenerStats s = s_listener.stats();

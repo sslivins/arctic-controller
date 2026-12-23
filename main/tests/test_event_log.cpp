@@ -157,6 +157,9 @@ void event_names_are_the_documented_api_strings() {
     CHECK(std::strcmp(event_type_name(EVENT_EXT_SENSOR_LOST), "ext_sensor_lost") == 0);
     CHECK(std::strcmp(event_type_name(EVENT_EXT_SENSOR_RESTORED), "ext_sensor_restored") == 0);
     CHECK(std::strcmp(event_type_name(EVENT_PARAM_CHANGED), "param_changed") == 0);
+    CHECK(std::strcmp(event_type_name(EVENT_REGISTER_WRITTEN), "register_written") == 0);
+    // Persisted by index: 3.16.1 adds the same type at the same index.
+    CHECK_EQ_INT((int)EVENT_REGISTER_WRITTEN, 35);
 }
 
 void event_payloads_decode_to_the_documented_api_keys() {
@@ -260,7 +263,7 @@ void categories_match_the_intended_grouping() {
 
     const event_type_t changes[] = {EVENT_POWER_ON, EVENT_POWER_OFF,
                                     EVENT_MODE_CHANGED, EVENT_SETPOINT_CHANGED,
-                                    EVENT_PARAM_CHANGED};
+                                    EVENT_PARAM_CHANGED, EVENT_REGISTER_WRITTEN};
     for (event_type_t t : changes) {
         CHECK(event_type_category(t) == EVENT_CATEGORY_CHANGES);
     }
