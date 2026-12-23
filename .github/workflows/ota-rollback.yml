@@ -209,6 +209,16 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      - name: Take the bench lease
+        # Same host lease and recovery preflight as device-tests and the USB
+        # migration rehearsal (#429): this job reflashes the bench, so it
+        # must not start while other bench work or hand work holds it, or
+        # while an unfinished USB migration has left its backup behind.
+        run: bash .github/scripts/bench_lease.sh take 3600
+
+      - name: No unrecovered USB migration on the bench
+        run: python3 .github/scripts/migration_backup.py preflight
+
       - name: Download poison firmware
         uses: actions/download-artifact@v8
         with:
@@ -548,3 +558,7 @@ jobs:
           WIFI_SSID: ${{ secrets.MI_WIFI_SSID }}
           WIFI_PASSWORD: ${{ secrets.MI_WIFI_PASSWORD }}
           RECOVERY_API_KEY: ${{ secrets.ARCTIC_API_KEY }}
+
+      - name: Release the bench lease
+        if: always()
+        run: bash .github/scripts/bench_lease.sh release

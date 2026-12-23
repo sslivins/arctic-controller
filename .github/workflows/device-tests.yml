@@ -1627,6 +1627,8 @@ jobs:
 
       - name: Assert serial capture produced usable output
         if: always()
+        env:
+          PT_MIGRATION_OUTCOME: ${{ steps.pt_migration.outcome }}
         run: |
           # The crash gate ("Detect firmware crashes on device") and the httpd
           # handler-registration gate below both draw their verdict from
@@ -1665,6 +1667,12 @@ jobs:
           # After a USB migration the capture restarts on the migrated unit;
           # pre-migration output must not satisfy the check for that part.
           MARK='^--- usb partition-table migration done '
+          # A migration that succeeded must have left its marker; without it the
+          # post-migration boot cannot be told apart from pre-migration output.
+          if [ "${PT_MIGRATION_OUTCOME:-}" = "success" ] && ! grep -qE "$MARK" controller-serial.log; then
+            echo "::error title=No USB migration marker::the USB migration step succeeded but controller-serial.log has no migration marker, so the migrated unit's serial output cannot be identified."
+            exit 1
+          fi
           if grep -qE "$MARK" controller-serial.log; then
             POST=$(awk -v m="$MARK" 'found {print} $0 ~ m {found=1}' controller-serial.log \
                    | grep -vE '^--- .* ---$' | grep -cE '[^[:space:]]' || true)

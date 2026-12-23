@@ -113,8 +113,11 @@ def run_path() -> Path:
 
 def cmd_path(_a) -> int:
     d = run_path()
-    _private_dir(state_dir())
-    _private_dir(runs_dir())
+    for p in (state_dir(), runs_dir()):
+        if not p.exists():
+            _private_dir(p)
+            _fsync_dir(p.parent)
+        _private_dir(p)
     if d.exists():
         print(f"::error::{d} already exists; it may hold the only backup", flush=True)
         return 1

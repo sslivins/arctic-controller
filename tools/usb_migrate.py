@@ -242,15 +242,59 @@ def check_artifacts(d: Path, expect_app_sha: str, manifest: dict) -> dict:
 
 def make_backup_dir(path: Path) -> Path:
     """A new private directory. An existing path is refused: it may hold the
-    only good backup of a unit whose migration was interrupted."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    only good backup of a unit whose migration was interrupted. Every
+    directory it creates is fsynced into its parent (seal_backup re-syncs
+    the whole chain before the lock authorizes the first write)."""
+    missing = []
+    p = path.parent.absolute()
+    while not p.exists():
+        missing.append(p)
+        p = p.parent
+    for d in reversed(missing):
+        try:
+            d.mkdir()
+        except FileExistsError:
+            pass
+        _fsync_dir(d.parent)
     try:
         path.mkdir(mode=0o700)
     except FileExistsError:
         raise Abort(f"{path} already exists; use a new --backup-dir (an earlier backup is never overwritten)")
     os.chmod(path, 0o700)
     check_private(path, 0o700)
+    _fsync_dir(path.parent)
     return path
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def backup_chain(bdir: Path) -> list[Path]:
+    """The backup directory and every ancestor up to the filesystem root:
+    each holds a directory entry the backup's names depend on."""
+    d = bdir.absolute()
+    return [d, *d.parents]
+
+
+def seal_backup(bdir: Path) -> None:
+    """Make the verified backup durable before anything authorizes a flash
+    write (#429 review, blocker 2): every file, then the backup directory,
+    then each ancestor, bottom-up. The unit lock is written only after this
+    returns, so a host power loss can never leave a lock naming a backup
+    whose data or names did not reach disk. Any failure aborts the
+    migration before the first write; the backup is kept."""
+    try:
+        for f in sorted(bdir.iterdir()):
+            _fsync_file(f)
+        for d in backup_chain(bdir):
+            _fsync_dir(d)
+    except OSError as e:
+        raise Abort(f"could not make the backup in {bdir} durable ({e}); nothing written, backup kept")
 
 
 def check_private(path: Path, mode: int) -> None:
@@ -275,6 +319,7 @@ def write_private(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
     os.chmod(path, 0o400)
     check_private(path, 0o400)
+    _fsync_dir(path.parent)
 
 
 def state_dir() -> Path:
@@ -315,7 +360,9 @@ def write_lock(mac: str, bdir: Path, meta: dict) -> None:
     retried run can never replace it, and a reader never sees a partial
     record), and the directory is fsynced."""
     lp = lock_path(mac)
-    lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not lp.parent.exists():
+        lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _fsync_dir(lp.parent.parent)
     body = json.dumps({"mac": mac, "backup_dir": str(bdir.resolve()),
                        "sha256_full": meta["sha256_full"], "started_utc": meta["created_utc"]},
                       indent=2, sort_keys=True).encode()
@@ -439,6 +486,8 @@ def migrate(a) -> int:
             raise Abort("full.bin on disk differs from the image read")
         write_private(bdir / "backup.json", json.dumps(meta, indent=2, sort_keys=True).encode())
         del blob
+        # Durable before the lock (the marker that authorizes writing) exists.
+        seal_backup(bdir)
         log(f"backup verified: full {meta['sha256_full'][:16]}, nvs {meta['sha256_nvs'][:16]}, "
             f"bootloader {meta['sha256_bootloader'][:16]}")
     except Abort:

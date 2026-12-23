@@ -417,3 +417,35 @@ def test_inert_documentation_does_not_require_hardware(files):
 )
 def test_source_changes_require_hardware(files, reason):
     assert _is_relevant(files), reason
+
+
+def _bench_jobs():
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job_id, job in (doc.get("jobs") or {}).items():
+            runs_on = job.get("runs-on")
+            labels = runs_on if isinstance(runs_on, list) else [runs_on]
+            if "vm-mi" in labels:
+                yield path.name, job_id, job
+
+
+def test_every_bench_job_takes_the_lease_and_checks_recovery_first():
+    """#429 review: every job on the bench runner (it reflashes or drives
+    .154) holds the host lease and refuses to start over an unfinished USB
+    migration, before any step touches the device, and releases the lease
+    whatever happens."""
+    jobs = list(_bench_jobs())
+    assert {(w, j) for w, j, _ in jobs} >= {("device-tests.yml", "device-tests"),
+                                           ("ota-rollback.yml", "rollback-test"),
+                                           ("ota-resilience.yml", "resilience-test"),
+                                           ("usb-migration-rehearsal.yml", "rehearse")}, jobs
+    for wf, job_id, job in jobs:
+        runs = [str(s.get("run", "")) for s in job["steps"]]
+        take = next(i for i, r in enumerate(runs) if "bench_lease.sh take" in r)
+        pre = next(i for i, r in enumerate(runs) if "migration_backup.py preflight" in r)
+        device = [i for i, r in enumerate(runs)
+                  if any(k in r for k in ("esptool", "usb_migrate.py", "ota/upload", "pytest"))]
+        assert take < pre, (wf, job_id)
+        assert not device or pre < min(device), (wf, job_id)
+        rel = [s for s in job["steps"] if "bench_lease.sh release" in str(s.get("run", ""))]
+        assert rel and rel[-1].get("if") == "always()", (wf, job_id)

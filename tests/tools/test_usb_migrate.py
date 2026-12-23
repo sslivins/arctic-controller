@@ -449,3 +449,100 @@ def test_ci_killed_runner_blocks_the_next_run(env, run, monkeypatch, capsys):
 def test_ci_run_dir_is_never_reused(env, run, capsys):
     assert mb.main(["path"]) == 1
     assert run.is_dir()
+
+# ---------------------------------------------------------------------------
+# Durability order (#429 review delta, blocker 2): the verified backup's data,
+# its directory and every ancestor are fsynced before the lock (the marker
+# that authorizes the first flash write) is published.
+# ---------------------------------------------------------------------------
+def _trace_syncs(env, monkeypatch, fail=None):
+    """Record fsyncs, lock publication and flash ops in one ordered log;
+    optionally make the sync of `fail` (a path) raise."""
+    log: list[tuple[str, str]] = []
+    real_dir, real_file, real_lock = um._fsync_dir, um._fsync_file, um.write_lock
+
+    def sync_dir(p):
+        log.append(("dir", str(Path(p).absolute())))
+        if fail is not None and Path(p).absolute() == Path(fail).absolute():
+            raise OSError(5, "EIO")
+        real_dir(p)
+
+    def sync_file(p):
+        log.append(("file", str(Path(p).absolute())))
+        if fail is not None and Path(p).absolute() == Path(fail).absolute():
+            raise OSError(5, "EIO")
+        real_file(p)
+
+    def lock(*a, **k):
+        log.append(("lock", ""))
+        return real_lock(*a, **k)
+
+    monkeypatch.setattr(um, "_fsync_dir", sync_dir)
+    monkeypatch.setattr(um, "_fsync_file", sync_file)
+    monkeypatch.setattr(um, "write_lock", lock)
+    tool = FakeTool(env.flash)
+    orig_op = tool._op
+
+    def op(name):
+        log.append(("flash", name))
+        orig_op(name)
+
+    tool._op = op
+    env.use(tool)
+    return log
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory fsync is POSIX-only")
+def test_backup_is_durable_before_the_lock(env, monkeypatch):
+    bdir = env.tmp / "nested" / "deeper" / "bk"
+    log = _trace_syncs(env, monkeypatch)
+    assert _migrate(env, bdir) == 0
+    lock_at = log.index(("lock", ""))
+    first_write = next(i for i, e in enumerate(log) if e[0] == "flash" and e[1].startswith(("erase", "write")))
+    assert lock_at < first_write
+    before = log[:lock_at]
+    seal_start = max(i for i, e in enumerate(before) if e == ("file", str((bdir / "backup.json").absolute())))
+    sealed = before[seal_start:]
+    for name in ("backup.json", "bootloader_slice.bin", "cur_table.bin", "full.bin", "nvs_slice.bin"):
+        assert ("file", str((bdir / name).absolute())) in sealed, name
+    chain = [("dir", str(d)) for d in um.backup_chain(bdir)]
+    assert sealed[-len(chain):] == chain                     # bottom-up, right before the lock
+    # The new directories were fsynced into their parents when created.
+    for d in (env.tmp / "nested", env.tmp / "nested" / "deeper", bdir):
+        assert ("dir", str(d.parent.absolute())) in log[:lock_at]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory fsync is POSIX-only")
+@pytest.mark.parametrize("which", ["full.bin", "backup.json", "bdir", "parent", "root"])
+def test_failed_backup_sync_never_writes_flash(env, monkeypatch, which):
+    bdir = env.tmp / "p" / "bk"
+    target = {"full.bin": bdir / "full.bin", "backup.json": bdir / "backup.json", "bdir": bdir,
+              "parent": bdir.parent, "root": Path("/")}[which]
+    # Fail only inside seal_backup: let the creation-time syncs pass.
+    real_seal = um.seal_backup
+
+    def seal(b):
+        log_fail[0] = True
+        return real_seal(b)
+
+    log_fail = [False]
+    log = _trace_syncs(env, monkeypatch)
+    real_dir, real_file = um._fsync_dir, um._fsync_file
+
+    def failing(real):
+        def f(p):
+            if log_fail[0] and Path(p).absolute() == target.absolute():
+                raise OSError(5, "EIO")
+            real(p)
+        return f
+
+    monkeypatch.setattr(um, "_fsync_dir", failing(real_dir))
+    monkeypatch.setattr(um, "_fsync_file", failing(real_file))
+    monkeypatch.setattr(um, "seal_backup", seal)
+    assert _migrate(env, bdir) == 1
+    assert ("lock", "") not in log
+    assert not um.lock_path(MAC).exists()
+    assert not any(e[0] == "flash" and e[1].startswith(("erase", "write")) for e in log)
+    assert env.tool.ops[-1] == "reset"                       # back to its own firmware
+    assert bytes(env.flash) == env.original
+    assert (bdir / "backup.json").is_file() and (bdir / "full.bin").is_file()   # backup kept
