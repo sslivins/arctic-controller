@@ -62,6 +62,8 @@ class FakeTool:
             raise Interrupt(name)
 
     def esp(self, sub, *args, after="no-reset"):
+        if after == "hard-reset":
+            self.ops.append("reset")
         if sub == "read-mac":
             return f"Chip is ESP32-P4\nMAC: {MAC}\n"
         if sub == "flash-id":
@@ -160,7 +162,7 @@ def test_existing_backup_dir_is_refused(env):
     (bdir / "full.bin").write_bytes(b"keep me")
     assert _migrate(env, bdir) == 1
     assert (bdir / "full.bin").read_bytes() == b"keep me"
-    assert env.tool.ops == []
+    assert env.tool.ops == ["reset"]   # no read or write, and back to its own firmware
     assert bytes(env.flash) == env.original
 
 
@@ -261,3 +263,33 @@ def test_real_espefuse_output(name):
     """Summaries captured from espefuse v4 and v5 on the bench unit."""
     doc = json.loads((ROOT / "tests" / "tools" / name).read_text())
     um.efuses_off(FakeTool(bytearray(), efuse=doc))
+
+
+def test_efuse_abort_resets_the_untouched_device(env):
+    # espefuse leaves the P4 in download mode: an abort before the first write
+    # must reset it into its own firmware, and nothing may be written.
+    env.use(FakeTool(env.flash, efuse={"SPI_BOOT_CRYPT_CNT": {"value": "Enable"}, "SECURE_BOOT_EN": {"value": False}}))
+    assert _migrate(env, env.tmp / "bk") == 1
+    assert env.tool.ops[-1] == "reset"
+    assert not any(op.startswith(("write", "erase")) for op in env.tool.ops)
+    assert bytes(env.flash) == env.original
+    assert not um.lock_path(MAC).exists()
+
+
+def test_already_migrated_resets_the_device(env):
+    env.use(FakeTool(env.flash))
+    assert _migrate(env, env.tmp / "bk1") == 0
+    tool = env.use(FakeTool(env.flash))
+    assert _migrate(env, env.tmp / "bk2") == 0
+    assert tool.ops[-1] == "reset"
+    assert not any(op.startswith(("write", "erase")) for op in tool.ops)
+
+
+def test_restore_efuse_abort_resets(env):
+    env.use(FakeTool(env.flash))
+    bdir = env.tmp / "bk"
+    assert _migrate(env, bdir) == 0
+    tool = env.use(FakeTool(env.flash, efuse={"SPI_BOOT_CRYPT_CNT": {"value": "Disable"}, "SECURE_BOOT_EN": {"value": True}}))
+    assert _restore(bdir) == 1
+    assert tool.ops[-1] == "reset"
+    assert not any(op.startswith("write") for op in tool.ops)

@@ -68,6 +68,12 @@ The script stops before the first write unless every check passes:
 5. A full 16 MiB `read-flash` backup, confirmed with `verify-flash` against
    the chip, plus sha256 of the NVS and bootloader slices in `backup.json`.
 
+`espefuse` leaves the ESP32-P4 in download mode (it does not reset the chip),
+and the script's reads use `--after no-reset`. So if any of checks 1-5 fails,
+or the table is already the approved one, the script hard-resets the unit back
+into its own, unchanged firmware before it exits. Nothing has been written at
+that point.
+
 Then it writes, verifies and resets:
 
 6. `erase-region 0x910000 0x6F0000`.
@@ -97,6 +103,9 @@ the lock names (below); a verified restore or a verified migration removes it.
 ## Manual commands
 
 Only if the script cannot be used. Same order, same checks. `$P` is the port.
+If you stop before the erase, run the last line (`--after hard-reset read-mac`)
+anyway: `espefuse` leaves the P4 in download mode, and the controller stays
+offline until it is reset or power-cycled.
 
 esptool **v5**:
 

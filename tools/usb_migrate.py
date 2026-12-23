@@ -172,6 +172,16 @@ def identity(tool: Tool) -> dict:
             "flash_id": f"{man.group(1) if man else '?'}:{dev.group(1) if dev else '?'}"}
 
 
+def reset_untouched(tool: Tool) -> None:
+    """Best-effort hard reset when nothing was written, so the unit boots its own
+    firmware again. espefuse leaves the ESP32-P4 in download mode."""
+    try:
+        tool.esp("read-mac", after="hard-reset")
+        log("nothing was written; the device was reset into its own firmware")
+    except Abort as exc:
+        log(f"nothing was written, but the reset failed ({exc}); power-cycle the unit")
+
+
 def efuses_off(tool: Tool) -> dict:
     s = tool.efuse_summary()
     try:
@@ -329,56 +339,64 @@ def migrate(a) -> int:
 
     check_no_lock(a.expect_mac)
     tool = make_tool(a)
-    # 2. Identity.
-    ident = identity(tool)
-    if ident["mac"] != a.expect_mac.lower():
-        raise Abort(f"device MAC {ident['mac']} is not --expect-mac {a.expect_mac}")
-    log(f"device {ident['mac']} esp32p4, flash 16MB ({ident['flash_id']})")
-    # 3. eFuses.
-    ef = efuses_off(tool)
-    log("eFuses: flash encryption off, secure boot off")
-    # 4. Source layout.
-    bdir = make_backup_dir(Path(a.backup_dir))
-    cur = bdir / "cur_table.bin.part"
-    tool.read(TABLE_OFF, TABLE_LEN, cur)
-    cur_bytes = cur.read_bytes()
-    cur.unlink()
-    write_private(bdir / "cur_table.bin", cur_bytes)
-    cur_sha = hashlib.sha256(cur_bytes).hexdigest()
-    if cur_sha == manifest["expected"]:
-        log("already migrated: the device has the approved table; nothing written")
-        return 0
-    if cur_sha != trans["from"]:
-        raise Abort(f"the device's table {cur_sha} is not this transition's source {trans['from']}")
-    log(f"source table ok ({cur_sha[:16]} = transition {trans['id']} from)")
-    # 5. Full backup, proven equal to flash.
-    full = bdir / "full.bin"
-    raw = bdir / "full.bin.read"
-    log("reading the whole flash (16 MiB, about 6 minutes at 460800 baud)...")
-    tool.read(0, FLASH_SIZE, raw)
-    tool.verify("0x0", str(raw))
-    blob = raw.read_bytes()
-    raw.unlink()
-    write_private(full, blob)
-    nvs = bdir / "nvs_slice.bin"
-    boot = bdir / "bootloader_slice.bin"
-    write_private(nvs, blob[NVS_OFF:NVS_OFF + NVS_LEN])
-    write_private(boot, blob[BOOTLOADER_OFF:BOOTLOADER_OFF + BOOTLOADER_LEN])
-    if hashlib.sha256(blob[TABLE_OFF:TABLE_OFF + TABLE_LEN]).hexdigest() != cur_sha:
-        raise Abort("the backup's table differs from the table just read")
-    meta = {
-        **ident, "efuse": ef, "size": len(blob), "sha256_full": hashlib.sha256(blob).hexdigest(),
-        "sha256_nvs": sha256_file(nvs), "sha256_bootloader": sha256_file(boot),
-        "source_table_sha": cur_sha, "transition": trans["id"],
-        "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    }
-    # Re-read what landed on disk: the backup is proven from the files, not memory.
-    if sha256_file(full) != meta["sha256_full"]:
-        raise Abort("full.bin on disk differs from the image read")
-    write_private(bdir / "backup.json", json.dumps(meta, indent=2, sort_keys=True).encode())
-    del blob
-    log(f"backup verified: full {meta['sha256_full'][:16]}, nvs {meta['sha256_nvs'][:16]}, "
-        f"bootloader {meta['sha256_bootloader'][:16]}")
+    # Until the first write the device is unchanged: any abort resets it
+    # into its own firmware instead of leaving it in download mode (the
+    # espefuse and esptool reads below don't reset it).
+    try:
+        # 2. Identity.
+        ident = identity(tool)
+        if ident["mac"] != a.expect_mac.lower():
+            raise Abort(f"device MAC {ident['mac']} is not --expect-mac {a.expect_mac}")
+        log(f"device {ident['mac']} esp32p4, flash 16MB ({ident['flash_id']})")
+        # 3. eFuses.
+        ef = efuses_off(tool)
+        log("eFuses: flash encryption off, secure boot off")
+        # 4. Source layout.
+        bdir = make_backup_dir(Path(a.backup_dir))
+        cur = bdir / "cur_table.bin.part"
+        tool.read(TABLE_OFF, TABLE_LEN, cur)
+        cur_bytes = cur.read_bytes()
+        cur.unlink()
+        write_private(bdir / "cur_table.bin", cur_bytes)
+        cur_sha = hashlib.sha256(cur_bytes).hexdigest()
+        if cur_sha == manifest["expected"]:
+            log("already migrated: the device has the approved table; nothing written")
+            reset_untouched(tool)
+            return 0
+        if cur_sha != trans["from"]:
+            raise Abort(f"the device's table {cur_sha} is not this transition's source {trans['from']}")
+        log(f"source table ok ({cur_sha[:16]} = transition {trans['id']} from)")
+        # 5. Full backup, proven equal to flash.
+        full = bdir / "full.bin"
+        raw = bdir / "full.bin.read"
+        log("reading the whole flash (16 MiB, about 6 minutes at 460800 baud)...")
+        tool.read(0, FLASH_SIZE, raw)
+        tool.verify("0x0", str(raw))
+        blob = raw.read_bytes()
+        raw.unlink()
+        write_private(full, blob)
+        nvs = bdir / "nvs_slice.bin"
+        boot = bdir / "bootloader_slice.bin"
+        write_private(nvs, blob[NVS_OFF:NVS_OFF + NVS_LEN])
+        write_private(boot, blob[BOOTLOADER_OFF:BOOTLOADER_OFF + BOOTLOADER_LEN])
+        if hashlib.sha256(blob[TABLE_OFF:TABLE_OFF + TABLE_LEN]).hexdigest() != cur_sha:
+            raise Abort("the backup's table differs from the table just read")
+        meta = {
+            **ident, "efuse": ef, "size": len(blob), "sha256_full": hashlib.sha256(blob).hexdigest(),
+            "sha256_nvs": sha256_file(nvs), "sha256_bootloader": sha256_file(boot),
+            "source_table_sha": cur_sha, "transition": trans["id"],
+            "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        # Re-read what landed on disk: the backup is proven from the files, not memory.
+        if sha256_file(full) != meta["sha256_full"]:
+            raise Abort("full.bin on disk differs from the image read")
+        write_private(bdir / "backup.json", json.dumps(meta, indent=2, sort_keys=True).encode())
+        del blob
+        log(f"backup verified: full {meta['sha256_full'][:16]}, nvs {meta['sha256_nvs'][:16]}, "
+            f"bootloader {meta['sha256_bootloader'][:16]}")
+    except Abort:
+        reset_untouched(tool)
+        raise
 
     # Mutation. The bootloader is not written; image header fields are kept.
     restore_hint = (f"python tools/usb_migrate.py restore --port {a.port} --backup-dir {bdir}")
@@ -426,7 +444,11 @@ def restore(a) -> int:
         raise Abort(f"device MAC {ident['mac']} is not the backup's {meta['mac']}")
     if ident["flash_id"] != meta["flash_id"]:
         raise Abort("the flash chip differs from the backup's")
-    efuses_off(tool)
+    try:
+        efuses_off(tool)
+    except Abort:
+        reset_untouched(tool)
+        raise
     log("restoring the full backup...")
     tool.write_keep("0x0", str(full))
     tool.verify("0x0", str(full))
