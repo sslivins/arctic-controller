@@ -102,11 +102,14 @@ int main()
     CHECK(raw_write_diag::validate_pause(false, 20, &secs) != nullptr);
 
     // ---- Fix 1: events use EVENT_PARAM_CHANGED, which v3.16.0 decodes -----
-    // event_log.h, history_storage.cpp and the AP table are byte-identical to
-    // v3.16.0 (git diff v3.16.0 is empty for them), so these checks run the
-    // v3.16.0 reader.
-    CHECK((int)EVENT_TYPE_COUNT == 35);          // no new event type
+    // The diag events add no event type: they reuse EVENT_PARAM_CHANGED (34),
+    // below v3.16.0's EVENT_TYPE_COUNT of 35, so the v3.16.0 reader accepts
+    // them. 3.17.0 adds type 35 (fault_capture_suppressed, #429), which the
+    // 3.16.1+ reader skips; that is separate from these payloads.
     CHECK((int)EVENT_PARAM_CHANGED == 34);
+    CHECK((int)EVENT_PARAM_CHANGED < 35);        // v3.16.0's EVENT_TYPE_COUNT
+    CHECK((int)EVENT_FAULT_CAPTURE_SUPPRESSED == 35);
+    CHECK((int)EVENT_TYPE_COUNT == 36);
     const uint32_t diag[] = {
         raw_write_diag::event_payload(36, true, 129, 1, 0),
         raw_write_diag::event_payload(57, false, 0, 96, (unsigned)arctic::MaconResult::NoResponse),
