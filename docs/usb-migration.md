@@ -101,7 +101,12 @@ erased, and a fresh backup would capture the damage. Restore from the backup
 the lock names (below); a verified restore or a verified migration removes it.
 The lock is published exclusively (a second run, or a retry racing the first,
 is refused and the unit is reset untouched), written completely and fsynced
-before any flash write. `restore` refuses a backup that the lock does not name.
+before any flash write. Before the lock is written the backup is made durable:
+every file in it is fsynced, then the backup directory, then each parent
+directory up to `/` (so a host power loss cannot leave a lock that names a
+backup whose directory entries were lost). If any of those syncs fails, nothing
+is written, the unit is reset untouched and the backup is kept. `restore`
+refuses a backup that the lock does not name.
 
 ## Manual commands
 

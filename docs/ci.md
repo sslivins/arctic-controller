@@ -240,10 +240,14 @@ pins it: `expected` is the sha256 of the table this tree builds, and each
 group) rehearses migrate -> restore on the bench from `ota_1` with the same
 checks, and `--expect restored` (the pre-USB events are back).
 
-**Bench lease.** Every job that drives the bench (device-tests, the rehearsal)
-first takes a host-side lease, `.github/scripts/bench_lease.sh take`
-(`flock` on `/var/tmp/arctic-bench.lock` held by a background process; the
-owner is in `arctic-bench.lock.owner`), and releases it at the end; the runner
+**Bench lease.** Every job that drives the bench (device-tests, the rehearsal,
+the OTA rollback and resilience workflows) first takes a host-side lease,
+`.github/scripts/bench_lease.sh take`, then runs the "No unrecovered USB
+migration" preflight before any flash, OTA or test step, and releases the
+lease in an `if: always()` step at the end (`tests/test_ci_policy.py` checks
+this order for every job on the bench runner). The lease is a `flock` on
+`/var/tmp/arctic-bench.lock` held by a background process (the owner is in
+`arctic-bench.lock.owner`); the runner
 kills a job's leftover processes, which also frees it. People working on the
 bench by hand from ghr-mi take the same lease. It is not a shared
 `concurrency` group because GitHub keeps one pending run per group and
