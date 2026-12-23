@@ -82,6 +82,7 @@ struct Counters {
     uint32_t op_errors = 0;
     uint32_t read_errors = 0;            // flash reads that failed (scan, walk)
     uint32_t region_ops = 0;             // writes + erases issued to the region
+    uint32_t reclaim_waits = 0;          // writer passes that waited for reclaimed space
 };
 
 struct FileSummary {
@@ -372,6 +373,9 @@ private:
     void push_kill(uint16_t sector, uint8_t what, uint32_t file_id);
     void run_kill(const Kill& k);
     int alloc_sector(uint64_t now_mono);
+    bool sector_available() const;
+    bool reclaim_ready(uint64_t now_mono);
+    bool room_for_frame(uint64_t now_mono);
 
     // scan helpers
     void scan_head(uint16_t s, const SectorHeader& h);
@@ -440,6 +444,8 @@ private:
     size_t kill_cap_ = 0;
     size_t kill_head_ = 0;
     size_t kill_count_ = 0;
+    uint8_t reclaim_evictions_ = 0;      // evictions for the allocation being waited on
+    static constexpr uint8_t kMaxReclaimEvictions = 4;
     // PSRAM scratch for sorting, so nothing large lands on the task stack.
     FileInfo** order_ = nullptr;
     uint32_t* ids_ = nullptr;

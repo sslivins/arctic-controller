@@ -62,8 +62,18 @@ struct NorFlash : Flash {
     long fail_read_sector = -1;   // reads touching this sector fail
     bool writes_fail = false;     // every write/erase returns false (nothing lands)
     long failed_writes = 0;
+    bool fail_kills = false;      // invalidation writes (zeroed header, tombstone) fail
 
     explicit NorFlash(uint32_t sectors) : mem((size_t)sectors * kSectorSize, 0xFF) {}
+
+    static bool is_kill(uint32_t off, const void* src, size_t n) {
+        const uint8_t* s = static_cast<const uint8_t*>(src);
+        for (size_t i = 0; i < n; ++i) {
+            if (s[i]) return false;
+        }
+        const uint32_t in = off % kSectorSize;
+        return (in == 0 && n == 24) || (in == kTombOff && n == 4);
+    }
 
     bool read(uint32_t off, void* dst, size_t n) override {
         if (off + n > mem.size()) return false;
@@ -78,6 +88,10 @@ struct NorFlash : Flash {
         if (dead) return true;
         if (off + n > mem.size()) return false;
         if (writes_fail) {
+            failed_writes++;
+            return false;
+        }
+        if (fail_kills && is_kill(off, src, n)) {
             failed_writes++;
             return false;
         }
@@ -1226,6 +1240,104 @@ void test_eviction_never_splits_a_protected_episode() {
     }
 }
 
+// Review #429 delta, item 3: reclaim is spread over writer passes. A full
+// store keeps every service() call to at most one flash write or erase while
+// it evicts, including when the invalidations themselves fail, and failed
+// invalidations evict at most a bounded number of files per allocation.
+struct PassStats {
+    long max_ops = 0;
+    long calls = 0;
+};
+
+void run_measured(Rig& rig, uint64_t until, const std::vector<std::pair<uint64_t, uint16_t>>& trips,
+                  PassStats* ps) {
+    NorFlash& fl = *rig.flash;
+    while (rig.now < until) {
+        rig.now += 1000;
+        rig.push(rig.now);
+        for (const auto& t : trips) {
+            if (t.first == rig.now) rig.st->trip(t.second, rig.now, rig.env->unix_s);
+        }
+        for (int i = 0; i < 50; ++i) {
+            const long before = fl.ops + fl.failed_writes;
+            const uint32_t d = rig.st->service(rig.now + (uint64_t)i * 20);
+            const long n = fl.ops + fl.failed_writes - before;
+            if (n > ps->max_ops) ps->max_ops = n;
+            ps->calls++;
+            if (d >= 1000) break;
+        }
+        if (rig.env->unix_s) rig.env->unix_s++;
+    }
+}
+
+void test_full_store_reclaim_is_bounded_per_pass() {
+    NorFlash flash(48);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.pre_s = 60;
+    cfg.post_s = 60;
+    cfg.quiet_s = 30;
+    Rig rig(&flash, &env, cfg, 1);
+    PassStats ps;
+    // Two codes alternating, long enough to wrap the region many times.
+    for (uint64_t t = 100; t < 6000; t += 200) {
+        run_measured(rig, (t + 150) * 1000, {{t * 1000, (uint16_t)(6 + (t / 200) % 2)}}, &ps);
+    }
+    const Counters c = rig.st->counters();
+    std::printf("  full store: %ld passes, max %ld flash ops/pass, %u evictions, %u reclaim waits, %u dropped\n",
+                ps.calls, ps.max_ops, (unsigned)c.early_evictions, (unsigned)c.reclaim_waits,
+                (unsigned)c.dropped);
+    CHECK(c.early_evictions + c.expired > 0);
+    CHECK(c.reclaim_waits > 0);
+    CHECK(ps.max_ops <= 1);
+    CHECK(flash.violations == 0);
+    // The newest file downloads whole.
+    auto files = rig.files();
+    CHECK(!files.empty());
+    if (!files.empty()) {
+        Download d = download(*rig.st, files.back().id);
+        CHECK(d.last == Store::Step::End && d.mismatches == 0);
+    }
+}
+
+void test_failed_invalidations_do_not_cascade() {
+    NorFlash flash(48);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.pre_s = 60;
+    cfg.post_s = 60;
+    cfg.quiet_s = 30;
+    Rig rig(&flash, &env, cfg, 1);
+    PassStats ps;
+    uint64_t t = 100;
+    // Fill the store until it has to evict.
+    for (; t < 20000 && rig.st->counters().early_evictions + rig.st->counters().expired == 0; t += 200) {
+        run_measured(rig, (t + 150) * 1000, {{t * 1000, (uint16_t)(6 + (t / 200) % 2)}}, &ps);
+    }
+    CHECK(rig.st->counters().early_evictions + rig.st->counters().expired > 0);
+    const size_t before_files = rig.files().size();
+    const uint32_t ev0 = rig.st->counters().early_evictions + rig.st->counters().expired;
+    flash.fail_kills = true;   // nothing evicted from now on ever becomes reusable
+    uint32_t trips = 0;
+    for (const uint64_t end = t + 2000; t < end; t += 200) {
+        run_measured(rig, (t + 150) * 1000, {{t * 1000, (uint16_t)(6 + (t / 200) % 2)}}, &ps);
+        trips++;
+    }
+    const Counters c = rig.st->counters();
+    const uint32_t evicted = c.early_evictions + c.expired - ev0;
+    std::printf("  failed kills: %u trips, %u evictions (of %u files), max %ld flash ops/pass, %u dropped\n",
+                (unsigned)trips, (unsigned)evicted, (unsigned)before_files, ps.max_ops, (unsigned)c.dropped);
+    CHECK(ps.max_ops <= 1);
+    CHECK(flash.failed_writes > 0);
+    CHECK(c.dropped > 0);                         // runs out of space: drops, never hangs
+    // At most kMaxReclaimEvictions per allocation the writer waited on, and
+    // the trip queue kept draining (no stuck writer).
+    CHECK(evicted <= 4 * (trips + 1));
+    CHECK(rig.st->busy() == false || rig.st->counters().op_errors > 0);
+}
+
 // Review #429 finding 6: the limiter rebuild sees every trip record, not the
 // first 1024 in index order.
 void test_limiter_rebuild_past_1024_records() {
@@ -1497,6 +1609,8 @@ int main() {
         {"a failed delete keeps the file and its sectors", test_failed_delete_keeps_the_file_and_its_sectors},
         {"a commit bound inside a chunk fails the walk", test_commit_bound_inside_a_chunk_fails_the_walk},
         {"eviction never splits a protected episode", test_eviction_never_splits_a_protected_episode},
+        {"full store: reclaim bounded per pass", test_full_store_reclaim_is_bounded_per_pass},
+        {"failed invalidations do not cascade", test_failed_invalidations_do_not_cascade},
         {"limiter rebuild past 1024 records", test_limiter_rebuild_past_1024_records},
         {"overrun resumes at the oldest frame", test_overrun_resumes_at_the_oldest_frame},
         {"a producer drop is a gap at short spacing", test_producer_drop_is_a_gap_at_short_spacing},

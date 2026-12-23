@@ -357,34 +357,71 @@ bool Store::evict_one(uint64_t now_mono) {
     return true;
 }
 
+// Takes a free sector (erased, or dirty with its erase queued) or fails; it
+// never evicts. Callers make room first with reclaim_ready() / room_for_frame().
 int Store::alloc_sector(uint64_t now_mono) {
-    for (size_t attempt = 0; attempt < kMaxFiles + 2; ++attempt) {
-        for (uint32_t i = 0; i < nsectors_; ++i) {
-            const uint32_t s = (alloc_cursor_ + i) % nsectors_;
-            if (sec_[s].state == kSecErased) {
-                alloc_cursor_ = (s + 1) % nsectors_;
-                return (int)s;
-            }
+    (void)now_mono;
+    for (uint32_t i = 0; i < nsectors_; ++i) {
+        const uint32_t s = (alloc_cursor_ + i) % nsectors_;
+        if (sec_[s].state == kSecErased) {
+            alloc_cursor_ = (s + 1) % nsectors_;
+            return (int)s;
         }
-        for (uint32_t i = 0; i < nsectors_; ++i) {
-            const uint32_t s = (alloc_cursor_ + i) % nsectors_;
-            if (sec_[s].state == kSecDirty) {
-                alloc_cursor_ = (s + 1) % nsectors_;
-                op_push(kOpErase, (uint16_t)s, 0, nullptr, 0);
-                return (int)s;
-            }
-        }
-        if (!evict_one(now_mono)) return -1;
-        // The evicted sectors are Dying until their kills land: run them now
-        // (small writes) so the next pass can reuse what became durable.
-        while (kill_count_) {
-            const Kill k = kills_[kill_head_];
-            kill_head_ = (kill_head_ + 1) % kill_cap_;
-            kill_count_--;
-            run_kill(k);
+    }
+    for (uint32_t i = 0; i < nsectors_; ++i) {
+        const uint32_t s = (alloc_cursor_ + i) % nsectors_;
+        if (sec_[s].state == kSecDirty) {
+            alloc_cursor_ = (s + 1) % nsectors_;
+            op_push(kOpErase, (uint16_t)s, 0, nullptr, 0);
+            return (int)s;
         }
     }
     return -1;
+}
+
+bool Store::sector_available() const {
+    for (uint32_t s = 0; s < nsectors_; ++s) {
+        if (sec_[s].state == kSecErased || sec_[s].state == kSecDirty) return true;
+    }
+    return false;
+}
+
+// Reclaim is spread over writer passes: alloc_sector() never evicts or runs
+// kills itself. A caller that will need a sector asks here first; false means
+// "wait": the kill queue is draining (one small write per service() pass, the
+// same budget as any other op) and the caller retries on a later pass. At
+// most one file is evicted per call and kMaxReclaimEvictions per allocation,
+// so failing invalidations cannot cascade through the store in one pass or
+// one episode. When nothing can be reclaimed it answers true and the
+// allocation fails as "no space", as before.
+bool Store::reclaim_ready(uint64_t now_mono) {
+    if (sector_available()) {
+        reclaim_evictions_ = 0;
+        return true;
+    }
+    if (kill_count_) {
+        counters_.reclaim_waits++;
+        return false;
+    }
+    if (reclaim_evictions_ < kMaxReclaimEvictions && evict_one(now_mono)) {
+        reclaim_evictions_++;
+        if (sector_available()) return true;
+        counters_.reclaim_waits++;
+        return false;
+    }
+    return true;
+}
+
+// Whether the next append (a GAP plus a frame, each at most kMaxFrameBytes, in
+// up to three chunks) fits without a new sector, or the sector it needs can be
+// allocated now. Checked before encoding, so a wait never leaves the encoder
+// or the stream half-written.
+bool Store::room_for_frame(uint64_t now_mono) {
+    OpenFile& o = *o_;
+    const uint32_t worst = 3 * kChunkHeaderSize + 2 * (uint32_t)kMaxFrameBytes;
+    if (o.pos + o.staged + worst <= kSectorSize) return true;
+    if (o.nsec >= kMaxFileSectors) return true;   // closes on the sector cap; no allocation
+    return reclaim_ready(now_mono);
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,10 +1352,12 @@ bool Store::feed_frames(uint64_t now_mono, const TripEvent* next_trip) {
             return true;
         }
         if (next_trip && next_trip->t_mono >= o.post_end) {
+            if (!room_for_frame(now_mono)) return false;   // the trailing GAP may need a sector
             close_file(kClosePostDone, now_mono);
             return true;
         }
         if (!next_trip && now_mono >= o.post_end + cfg_.close_grace_ms) {
+            if (!room_for_frame(now_mono)) return false;
             close_file(kClosePostDone, now_mono);
             return true;
         }
@@ -1333,10 +1372,12 @@ bool Store::feed_frames(uint64_t now_mono, const TripEvent* next_trip) {
         return true;
     }
     if (!o.pre_phase && f.t_ms >= o.post_end) {
+        if (!room_for_frame(now_mono)) return false;
         close_file(kClosePostDone, now_mono);
         return true;
     }
     if (!o.pre_phase && next_trip && f.t_ms >= next_trip->t_mono) return false;
+    if (!room_for_frame(now_mono)) return false;   // reclaim in progress: retry next pass
     // One frame per min_frame_ms. The bus refresh that produces frames has a
     // few tens of ms of jitter, so a frame up to kFrameJitterMs early still
     // counts: the effective minimum spacing is min_frame_ms - 50 ms (950 ms
@@ -1404,6 +1445,11 @@ void Store::pump(uint64_t now_mono) {
         const bool have_t = peek_trip(&t);
         if (o_->active && feed_frames(now_mono, have_t ? &t : nullptr)) continue;
         if (have_t) {
+            // A trip opens a file (needs a sector) or adds a record, and maybe
+            // a trailing GAP, to the open one: wait while space is reclaimed.
+            const bool opens = !o_->active || t.t_mono >= o_->post_end || o_->nrecords >= kMaxTripRecords;
+            if (o_->active && !room_for_frame(now_mono)) break;
+            if (opens && !reclaim_ready(now_mono)) break;
             pop_trip(&t);
             handle_trip(t, now_mono);
             continue;
