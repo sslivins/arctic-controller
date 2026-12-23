@@ -270,6 +270,8 @@ static constexpr const char* WRITE_UNAVAILABLE_MESSAGE =
 
 // API handlers
 static esp_err_t health_get_handler(httpd_req_t* req);
+static esp_err_t fault_captures_list_handler(httpd_req_t* req);
+static esp_err_t fault_capture_get_handler(httpd_req_t* req);
 static esp_err_t status_get_handler(httpd_req_t* req);
 static esp_err_t time_get_handler(httpd_req_t* req);
 static esp_err_t time_config_handler(httpd_req_t* req);
