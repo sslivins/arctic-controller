@@ -464,6 +464,79 @@ static void perf_averager() {
     CHECK_EQ_L(a.take(60000, &heat, &cop), false);
 }
 
+// A dead feed stops counting at its validity expiry, not at the next cut, and
+// a cut that crosses the expiry divides only by the valid time (#429).
+static void averager_expiry() {
+    uint16_t w = 0;
+    PowerAverager p(90000);
+    p.add(0, true, 1000);
+    CHECK_EQ_L(p.take(30000, &w), 1);
+    CHECK_EQ_L(w, 1000);
+    CHECK_EQ_L(p.take(60000, &w), 1);
+    CHECK_EQ_L(p.take(90000, &w), 1);   // still inside the hold
+    CHECK_EQ_L(p.take(120000, &w), 0);  // expired at 90 s: nothing to report
+    CHECK_EQ_L(p.take(150000, &w), 0);
+
+    // The cut crosses the expiry: 15 s of the old reading (75..90 s), none
+    // of the dead 90..100 s gap, then 20 s of the new one.
+    PowerAverager q(90000);
+    q.add(0, true, 1000);
+    CHECK_EQ_L(q.take(75000, &w), 1);
+    q.add(100000, true, 4000);
+    CHECK_EQ_L((long)q.valid_ms(), 15000);
+    CHECK_EQ_L(q.take(120000, &w), 1);
+    CHECK_EQ_L(w, (15000 + 80000) / 35);   // 2714, denominator 35 s
+
+    // A lone stale reading isn't reported as current.
+    PowerAverager lone(90000);
+    lone.add(0, true, 700);
+    CHECK_EQ_L(lone.take(91000, &w), 1);   // 90 s of valid time
+    CHECK_EQ_L(w, 700);
+    PowerAverager old(90000);
+    old.add(0, true, 700);
+    CHECK_EQ_L(old.take(0, &w), 1);
+    CHECK_EQ_L(old.take(200000, &w), 1);   // 90 s integrated, then dead
+    CHECK_EQ_L(old.take(230000, &w), 0);
+
+    // A deadline exactly on a reading: the reading belongs to the next cut.
+    PowerAverager d(90000);
+    d.add(0, true, 100);
+    CHECK_EQ_L(d.take(30000, &w), 1);
+    CHECK_EQ_L(w, 100);
+    d.add(30000, true, 900);
+    CHECK_EQ_L((long)d.valid_ms(), 0);
+    CHECK_EQ_L(d.take(60000, &w), 1);
+    CHECK_EQ_L(w, 900);
+
+    // Clock going back integrates nothing.
+    PowerAverager back(90000);
+    back.add(10000, true, 500);
+    CHECK_EQ_L((long)back.valid_ms(), 0);
+    back.take(5000, &w);
+    CHECK_EQ_L((long)back.valid_ms(), 0);
+
+    // Partial feed: valid, invalid, valid; only valid time is averaged.
+    PowerAverager part(90000);
+    part.add(0, true, 1000);      // 10 s
+    part.add(10000, false, 0);    // 10 s invalid
+    part.add(20000, true, 4000);  // 10 s
+    CHECK_EQ_L(part.take(30000, &w), 1);
+    CHECK_EQ_L(w, 2500);
+
+    // Heat and COP expire the same way.
+    energy::PerfAverager a(90000);
+    uint16_t heat = 0, cop = 0;
+    a.add(0, true, 6000, 2000);
+    CHECK_EQ_L(a.take(60000, &heat, &cop), true);
+    CHECK_EQ_L(cop, 300);
+    a.add(70000, true, 3000, 3000);   // 60..70 s at COP 3, 70..100 s at COP 1
+    CHECK_EQ_L(a.take(100000, &heat, &cop), true);
+    CHECK_EQ_L(heat, (6000 * 10 + 3000 * 30) / 40);
+    CHECK_EQ_L(cop, (uint16_t)((150000 * 100 + 110000 / 2) / 110000));
+    CHECK_EQ_L(a.take(160000, &heat, &cop), true);    // 100..160 s, still held
+    CHECK_EQ_L(a.take(190000, &heat, &cop), false);   // expired at 160 s
+}
+
 int main() {
     integrates_per_bucket();
     gaps_and_disconnects_are_not_booked();
@@ -479,6 +552,7 @@ int main() {
     outdoor_while_running();
     power_averager();
     perf_averager();
+    averager_expiry();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

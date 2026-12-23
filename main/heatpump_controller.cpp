@@ -30,6 +30,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include <atomic>
 #include <math.h>
 #include <atomic>
 #include <string.h>
@@ -41,7 +42,9 @@ static const char* TAG = "arctic";
 namespace arctic {
 
 // Forward declaration: decode the real-Tuya register cache into HeatPumpState.
-static void applyMaconMapping();
+// cov: which windows this ingest refreshed (nullptr = the demo/test paths,
+// where every reading is current). now: one timestamp for the whole update.
+static void applyMaconMapping(const MaconCoverage* cov = nullptr, uint32_t now = 0);
 static void pushCaptureFrame(uint8_t mask);
 
 // State protected by mutex
@@ -75,11 +78,15 @@ static uint64_t s_migrate_ws = 0;
 // Serialises persistEnergyLedger() between the recorder task and a restart.
 static SemaphoreHandle_t s_persist_mutex = nullptr;
 static energy::Day s_ledger_day = {};
-static energy::PowerAverager s_power_avg;
-static energy::PerfAverager s_perf_avg;
+static constexpr uint32_t TELEMETRY_FRESHNESS_MS = 90000;
+// 30 s averages. A reading counts only until the snapshot would call the
+// unit disconnected (TELEMETRY_FRESHNESS_MS after the window that carried it),
+// so a dead feed stops contributing at the same moment it goes invalid.
+static energy::PowerAverager s_power_avg(TELEMETRY_FRESHNESS_MS);
+static energy::PerfAverager s_perf_avg(TELEMETRY_FRESHNESS_MS);
 // Telemetry v3 averages (#429): compressor Hz x10 and AC current x10.
-static energy::PowerAverager s_hz_avg;
-static energy::PowerAverager s_amps_avg;
+static energy::PowerAverager s_hz_avg(TELEMETRY_FRESHNESS_MS);
+static energy::PowerAverager s_amps_avg(TELEMETRY_FRESHNESS_MS);
 // 30 s sample cuts, under s_state_mutex. The queue is PSRAM; the recorder
 // drains it within one interval, so 4 entries only cover a stalled recorder.
 static constexpr uint32_t kTelemetryCutMs = HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC * 1000;
@@ -87,7 +94,8 @@ static constexpr size_t kCutQueue = 4;
 EXT_RAM_BSS_ATTR static TelemetryCut s_cut_queue[kCutQueue];
 static uint8_t s_cut_head = 0;
 static uint8_t s_cut_count = 0;
-static uint32_t s_next_cut_ms = 0;
+// Written under s_state_mutex; telemetryMsUntilCut() reads it lock-free.
+static std::atomic<uint32_t> s_next_cut_ms{0};
 static uint32_t s_cuts_dropped = 0;
 // Per-run summaries, under s_state_mutex. Finished runs wait here for
 // persistEnergyLedger() to store them.
@@ -106,8 +114,6 @@ static bool s_mode_valid = false;
 static bool s_compressor_valid = false;
 // Whether the heating setpoint has been decoded at all.
 static bool s_heating_setpoint_decoded = false;
-
-static constexpr uint32_t TELEMETRY_FRESHNESS_MS = 90000;
 
 // Connection state tracking
 static bool s_was_connected = false;  // For logging state changes
@@ -686,17 +692,19 @@ static TelemetrySnapshot buildTelemetrySnapshotLocked(uint32_t now);
 // using the accumulators as they stand: nothing after the deadline has been
 // added yet (the ingest side calls this before adding the new reading).
 static void cutIfDueLocked(uint32_t now) {
-    if (s_next_cut_ms == 0) {
-        s_next_cut_ms = (now / kTelemetryCutMs + 1) * kTelemetryCutMs;
+    uint32_t next = s_next_cut_ms.load(std::memory_order_relaxed);
+    if (next == 0) {
+        s_next_cut_ms.store((now / kTelemetryCutMs + 1) * kTelemetryCutMs, std::memory_order_relaxed);
         return;
     }
     // A long stall (e.g. debugger) skips stale deadlines rather than looping.
-    if ((int32_t)(now - s_next_cut_ms) > (int32_t)(kCutQueue * kTelemetryCutMs)) {
-        s_next_cut_ms = (now / kTelemetryCutMs) * kTelemetryCutMs;
+    if ((int32_t)(now - next) > (int32_t)(kCutQueue * kTelemetryCutMs)) {
+        next = (now / kTelemetryCutMs) * kTelemetryCutMs;
     }
-    while ((int32_t)(now - s_next_cut_ms) >= 0) {
-        const uint32_t b = s_next_cut_ms;
-        s_next_cut_ms += kTelemetryCutMs;
+    while ((int32_t)(now - next) >= 0) {
+        const uint32_t b = next;
+        next += kTelemetryCutMs;
+        s_next_cut_ms.store(next, std::memory_order_relaxed);
         TelemetryCut c;
         c.snap = buildTelemetrySnapshotLocked(b);
         if (time_mgr_is_synced()) {
@@ -740,7 +748,7 @@ bool popTelemetryCut(TelemetryCut* out) {
 
 uint32_t telemetryMsUntilCut() {
     const uint32_t now = getTimeMs();
-    const uint32_t next = s_next_cut_ms;   // racy read is fine: a hint
+    const uint32_t next = s_next_cut_ms.load(std::memory_order_relaxed);
     if (next == 0) return kTelemetryCutMs;
     const int32_t d = (int32_t)(next - now);
     return d > 0 ? (uint32_t)d : 0;
@@ -748,7 +756,11 @@ uint32_t telemetryMsUntilCut() {
 
 uint32_t telemetryCutsDropped() { return s_cuts_dropped; }
 
-static void applyMaconMapping() {
+static void applyMaconMapping(const MaconCoverage* cov, uint32_t now) {
+    if (now == 0) now = getTimeMs();
+    // Readings carried only by the telemetry window: a holding-only update
+    // must not re-add (and so re-age) the cached values.
+    const bool telemetry_fresh = cov == nullptr || cov->telemetry_updated;
     // The arctic-macon library owns the register->field mapping. Copy the opaque
     // image under its own lock, release it, then decode the copy — so the image
     // lock and the state lock are never held simultaneously. This adapter only
@@ -801,7 +813,11 @@ static void applyMaconMapping() {
 
     // Telemetry sample boundary first: the cut must see only readings from
     // before the deadline (#429 rev 3 item 8).
-    cutIfDueLocked(getTimeMs());
+    cutIfDueLocked(now);
+    if (cov != nullptr) {
+        if (cov->status_updated) s_holding_window_ms = now;
+        if (cov->telemetry_updated) s_telemetry_window_ms = now;
+    }
 
     // Temperatures (signed whole °C).
     s_state.water_tank_temp      = ms.water_tank_c;
@@ -815,7 +831,6 @@ static void applyMaconMapping() {
     s_state.outdoor_coil_temp    = ms.outdoor_coil_c;
 
     {
-        const uint32_t now = getTimeMs();
         auto plausible = [](bool valid, int16_t c) { return valid && c >= -50 && c <= 150; };
         s_tank_trend.update(now, ms.water_tank_c, plausible(ms.water_tank_valid, ms.water_tank_c));
         s_outlet_trend.update(now, ms.outlet_c, plausible(ms.outlet_valid, ms.outlet_c));
@@ -859,7 +874,6 @@ static void applyMaconMapping() {
         // first poll that sees the defrost flag the coil is already warming.
         static int16_t s_pre_defrost_coil_c = 0;
         static bool s_pre_defrost_coil_valid = false;
-        const uint32_t now = getTimeMs();
         if (ms.defrost_on && s_state.defrost_start_ms == 0) {
             s_state.defrost_start_ms = now ? now : 1;
             s_state.defrost_start_coil_c = s_pre_defrost_coil_valid ? s_pre_defrost_coil_c : ms.outdoor_coil_c;
@@ -903,12 +917,14 @@ static void applyMaconMapping() {
     // Preferred over the old V*I/10 estimate, which is now 10x low because the
     // library normalises ac_current to whole amps.
     s_state.realtime_power_w    = ms.realtime_power_w;
-    s_power_avg.add(getTimeMs(), ms.realtime_power_valid, ms.realtime_power_w);
-    s_perf_avg.add(getTimeMs(), perf.valid && ms.realtime_power_valid,
-                   (uint32_t)(perf.thermal_w < 0 ? -perf.thermal_w : perf.thermal_w),
-                   ms.realtime_power_w);
-    s_hz_avg.add(getTimeMs(), ms.compressor_freq_valid, (uint32_t)ms.compressor_freq * 10u);
-    s_amps_avg.add(getTimeMs(), ms.ac_current_valid, (uint32_t)ms.ac_current * 10u);
+    if (telemetry_fresh) {
+        s_power_avg.add(now, ms.realtime_power_valid, ms.realtime_power_w);
+        s_perf_avg.add(now, perf.valid && ms.realtime_power_valid,
+                       (uint32_t)(perf.thermal_w < 0 ? -perf.thermal_w : perf.thermal_w),
+                       ms.realtime_power_w);
+        s_hz_avg.add(now, ms.compressor_freq_valid, (uint32_t)ms.compressor_freq * 10u);
+        s_amps_avg.add(now, ms.ac_current_valid, (uint32_t)ms.ac_current * 10u);
+    }
     bookEnergy(ms, perf_cfg, sel, external, perf_in, perf);
     s_state.thermal_w = perf.valid ? perf.thermal_w : 0;
     s_state.cop_x100  = perf.valid ? perf.cop_x100 : 0;
@@ -980,12 +996,11 @@ uint16_t getObservedWindows(MaconObservedWindow* out, uint16_t max_count) {
 // bookkeeping. Shared by the passive listener and the active-master paths. The
 // caller must NOT hold the image lock (applyMaconMapping re-acquires it).
 static void applyIngestResult(const MaconCoverage& cov, uint32_t now) {
-    // Map the image into HeatPumpState using the library-owned decode.
-    applyMaconMapping();
+    // Map the image into HeatPumpState using the library-owned decode. It
+    // stamps the window times under the same lock as the averagers.
+    applyMaconMapping(&cov, now);
 
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    if (cov.status_updated) s_holding_window_ms = now;
-    if (cov.telemetry_updated) s_telemetry_window_ms = now;
     s_state.connected = true;
     s_state.last_successful_read_ms = now;
     s_state.last_attempt_ms = s_state.last_successful_read_ms;

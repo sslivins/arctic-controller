@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <stdint.h>
 #include <string.h>
 
@@ -425,30 +426,30 @@ private:
 // 30 s telemetry samples (a point reading would alias the unit's ramps).
 class PowerAverager {
 public:
+    // A reading stays valid for hold_ms after it arrived: past that the feed
+    // is dead, and nothing more is integrated until a new reading arrives.
+    explicit PowerAverager(uint32_t hold_ms = kDefaultHoldMs) : hold_ms_(hold_ms) {}
+
     void add(uint32_t now_ms, bool valid, uint32_t watts) {
-        if (has_last_ && last_valid_) {
-            const uint32_t dt = now_ms - last_ms_;
-            if (dt > 0 && dt <= kMaxStepMs) {
-                sum_ += (uint64_t)last_w_ * dt;
-                ms_ += dt;
-            }
-        }
+        integrate_to(now_ms);
         has_last_ = true;
         last_ms_ = now_ms;
+        done_ms_ = now_ms;
         last_valid_ = valid;
         last_w_ = watts;
     }
 
     // Average since the last take(); false when there was no valid reading.
-    // A single reading with nothing to weight it by still counts.
+    // A single reading with nothing to weight it by still counts while it is
+    // fresh. The denominator is only the time a reading was valid.
     bool take(uint32_t now_ms, uint16_t* watts) {
-        add(now_ms, last_valid_, last_w_);
+        integrate_to(now_ms);
         bool ok = false;
         if (ms_ > 0) {
             const uint64_t avg = sum_ / ms_;
             *watts = (uint16_t)(avg > 0xFFFE ? 0xFFFE : avg);
             ok = true;
-        } else if (has_last_ && last_valid_) {
+        } else if (fresh(now_ms)) {
             *watts = (uint16_t)(last_w_ > 0xFFFE ? 0xFFFE : last_w_);
             ok = true;
         }
@@ -457,11 +458,33 @@ public:
         return ok;
     }
 
+    // Valid time accumulated since the last take() (tests).
+    uint64_t valid_ms() const { return ms_; }
+
 private:
-    static constexpr uint32_t kMaxStepMs = 120000;
+    static constexpr uint32_t kDefaultHoldMs = 90000;
+    bool fresh(uint32_t now_ms) const {
+        return has_last_ && last_valid_ && (uint32_t)(now_ms - last_ms_) <= hold_ms_;
+    }
+    // Weights the last reading from where integration stopped up to now or
+    // its expiry, whichever is first. A clock going back integrates nothing.
+    void integrate_to(uint32_t now_ms) {
+        if (!has_last_ || !last_valid_) return;
+        const uint32_t end_off = std::min<uint32_t>(now_ms - last_ms_, hold_ms_);
+        const uint32_t done_off = done_ms_ - last_ms_;
+        if ((int32_t)(now_ms - last_ms_) < 0) return;
+        if (end_off > done_off) {
+            const uint32_t dt = end_off - done_off;
+            sum_ += (uint64_t)last_w_ * dt;
+            ms_ += dt;
+            done_ms_ = last_ms_ + end_off;
+        }
+    }
+    uint32_t hold_ms_;
     bool has_last_ = false;
     bool last_valid_ = false;
     uint32_t last_ms_ = 0;
+    uint32_t done_ms_ = 0;
     uint32_t last_w_ = 0;
     uint64_t sum_ = 0;
     uint64_t ms_ = 0;
@@ -471,19 +494,16 @@ private:
 // performance estimate was valid counts, and COP is heat energy over the
 // electrical energy of that same time, so a sample that straddles a start or
 // a defrost reports the COP of the part where the unit was really working.
+// Readings expire after hold_ms like PowerAverager.
 class PerfAverager {
 public:
+    explicit PerfAverager(uint32_t hold_ms = kDefaultHoldMs) : hold_ms_(hold_ms) {}
+
     void add(uint32_t now_ms, bool valid, uint32_t heat_w, uint32_t power_w) {
-        if (has_last_ && last_valid_) {
-            const uint32_t dt = now_ms - last_ms_;
-            if (dt > 0 && dt <= kMaxStepMs) {
-                heat_sum_ += (uint64_t)last_heat_w_ * dt;
-                power_sum_ += (uint64_t)last_power_w_ * dt;
-                ms_ += dt;
-            }
-        }
+        integrate_to(now_ms);
         has_last_ = true;
         last_ms_ = now_ms;
+        done_ms_ = now_ms;
         last_valid_ = valid && power_w > 0;
         last_heat_w_ = heat_w;
         last_power_w_ = power_w;
@@ -491,14 +511,14 @@ public:
 
     // False when the estimate was never valid since the last take().
     bool take(uint32_t now_ms, uint16_t* heat_w, uint16_t* cop_x100) {
-        add(now_ms, last_valid_, last_heat_w_, last_power_w_);
+        integrate_to(now_ms);
         uint64_t heat = 0, power = 0;
         bool ok = false;
         if (ms_ > 0) {
             heat = heat_sum_ / ms_;
             power = power_sum_ / ms_;
             ok = power > 0;
-        } else if (has_last_ && last_valid_) {
+        } else if (has_last_ && last_valid_ && (uint32_t)(now_ms - last_ms_) <= hold_ms_) {
             heat = last_heat_w_;
             power = last_power_w_;
             ok = true;
@@ -514,11 +534,28 @@ public:
         return ok;
     }
 
+    uint64_t valid_ms() const { return ms_; }
+
 private:
-    static constexpr uint32_t kMaxStepMs = 120000;
+    static constexpr uint32_t kDefaultHoldMs = 90000;
+    void integrate_to(uint32_t now_ms) {
+        if (!has_last_ || !last_valid_) return;
+        if ((int32_t)(now_ms - last_ms_) < 0) return;
+        const uint32_t end_off = std::min<uint32_t>(now_ms - last_ms_, hold_ms_);
+        const uint32_t done_off = done_ms_ - last_ms_;
+        if (end_off > done_off) {
+            const uint32_t dt = end_off - done_off;
+            heat_sum_ += (uint64_t)last_heat_w_ * dt;
+            power_sum_ += (uint64_t)last_power_w_ * dt;
+            ms_ += dt;
+            done_ms_ = last_ms_ + end_off;
+        }
+    }
+    uint32_t hold_ms_;
     bool has_last_ = false;
     bool last_valid_ = false;
     uint32_t last_ms_ = 0;
+    uint32_t done_ms_ = 0;
     uint32_t last_heat_w_ = 0;
     uint32_t last_power_w_ = 0;
     uint64_t heat_sum_ = 0;
