@@ -491,6 +491,20 @@ void a_disconnected_write_reports_ok_but_not_sent() {
     CHECK_EQ_INT(bus_fake::writes().size(), 0);
 }
 
+// Passive (only listening): nothing goes on the wire and the caller is told
+// it was not sent, even though the guardrail passed (#433).
+void a_passive_write_is_not_sent() {
+    live_device();
+    bus_fake::set_writes_available(false);
+    const AdvancedParam* p = find_writable();
+    REQUIRE_PARAM(p, "a plainly writable parameter");
+
+    bool bus_ok = true;
+    CHECK(advanced_param_write(p->ap, p->max_val, &bus_ok) == AdvWriteResult::OK);
+    CHECK(bus_ok == false);
+    CHECK_EQ_INT(bus_fake::writes().size(), 0);
+}
+
 void a_rejected_bus_write_is_reported() {
     live_device();
     bus_fake::set_write_ok(false);
@@ -868,6 +882,7 @@ int main() {
     SCENARIO("an out of range value is refused in demo mode too",
              an_out_of_range_value_is_refused_in_demo_mode_too);
     SCENARIO("a valid write reaches the wire", a_valid_write_reaches_the_wire);
+    SCENARIO("a passive write is not sent", a_passive_write_is_not_sent);
     SCENARIO("a disconnected write reports ok but not sent",
              a_disconnected_write_reports_ok_but_not_sent);
     SCENARIO("a rejected bus write is reported", a_rejected_bus_write_is_reported);

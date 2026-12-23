@@ -374,3 +374,125 @@ class TestAdvancedParameters:
         )
         assert not any("(AP" in (w.text_en or w.text or "") for w in device.widgets), \
             "AP names should not repeat the code in parentheses"
+
+
+# =========================================================================
+# Power control not available / refused (#433)
+# =========================================================================
+
+@pytest.fixture
+def power_hooks(device: DeviceClient):
+    """Clear the testfw power hooks after the test, and any dialog left open."""
+    yield device
+    device.set_demo_fields(power_unsupported=0, writes_fail=0, force_passive=0)
+    for tag in ("hp_power_unavailable_close", "hp_power_failed_close", "ap_trigger_cancel"):
+        if device.find_widget(tag=tag):
+            device.click(tag=tag)
+
+
+class TestPowerControlRefused:
+    """Power is view-only when the unit can't be switched, and a refused write
+    never looks like it worked."""
+
+    def test_unavailable_shows_note_and_dialog(self, power_hooks: DeviceClient):
+        device = power_hooks
+        device.set_demo_fields(unit_on=1, power_unsupported=1)
+        _open_control(device)
+        device.wait_for_widget(tag="power_unavailable_note", timeout=5.0)
+        assert _has_text_containing(device, "POWERED ON")
+        assert not device.get_heatpump_status()["power_control"]
+
+        device.click(tag="power_btn")
+        device.wait_for_widget(tag="hp_power_unavailable_close", timeout=3.0)
+        assert _has_text_containing(device, "Power control not available")
+        assert device.get_heatpump_status()["unit_on"] is True
+        device.click(tag="hp_power_unavailable_close")
+
+    def test_refused_power_on_shows_dialog_and_no_state_change(self, power_hooks: DeviceClient):
+        device = power_hooks
+        device.set_demo_fields(unit_on=0, writes_fail=1)
+        _open_control(device)
+        _wait_for_text(device, "POWERED OFF")
+        assert device.find_widget(tag="power_unavailable_note") is None
+
+        device.click(tag="power_btn")
+        device.wait_for_widget(tag="hp_power_failed_close", timeout=3.0)
+        assert _has_text_containing(device, "Couldn't turn the heat pump on")
+        assert _has_text_containing(device, "POWERED OFF")
+        assert device.get_heatpump_status()["unit_on"] is False
+        device.click(tag="hp_power_failed_close")
+
+class TestControlWritesRefusedOnScreen:
+    """#433 audit: a mode, setpoint or parameter write the unit refuses shows
+    a dialog and leaves the shown value alone (the setpoint used to fail
+    silently)."""
+
+    @pytest.fixture(autouse=True)
+    def _writes_fail(self, power_hooks: DeviceClient):
+        power_hooks.set_demo_fields(writes_fail=1)
+        yield
+        if power_hooks.find_widget(tag="hp_error_close"):
+            power_hooks.click(tag="hp_error_close")
+        power_hooks.set_demo_fields(writes_fail=0)
+
+    def _expect_rejected_dialog(self, device: DeviceClient, body="didn't accept the change"):
+        device.wait_for_widget(tag="hp_error_close", timeout=3.0)
+        # A refusal is "Change not applied"; "Communication Error" is only for
+        # a real bus failure.
+        assert _has_text_containing(device, "Change not applied")
+        assert not _has_text_containing(device, "Communication Error")
+        assert _has_text_containing(device, body)
+        device.click(tag="hp_error_close")
+
+    def test_mode_refused(self, device: DeviceClient):
+        device.set_demo_fields(working_mode=MODE_HEATING)
+        _open_control(device)
+        _wait_for_text(device, "COOLING")
+        device.click(label="COOLING")
+        self._expect_rejected_dialog(device)
+        assert device.get_heatpump_status()["mode"] == "heating"
+
+    def test_setpoint_refused(self, device: DeviceClient):
+        device.set_demo_fields(cooling_setpoint=18)
+        _open_control(device)
+        device.click(label="Cooling Setpoint")
+        device.set_slider("edit_slider", 25)
+        device.click(tag="edit_save")
+        self._expect_rejected_dialog(device)
+        assert device.get_heatpump_status()["setpoints"]["cooling"] == 18
+        _wait_for_text(device, "18 °C")
+        assert not _has_text_containing(device, "25 °C")
+
+    def test_advanced_parameter_refused(self, device: DeviceClient):
+        url = f"{device.base_url}/api/heatpump/advanced/AP29"
+        before = device.session.get(url, timeout=device.timeout).json()["value"]
+        target = 90 if before != 90 else 0
+        _open_control(device)
+        device.click(label="AP29")
+        device.set_slider("edit_slider", target)
+        device.click(tag="edit_save")
+        self._expect_rejected_dialog(device)
+        assert device.session.get(url, timeout=device.timeout).json()["value"] == before
+
+    def test_trigger_refused(self, device: DeviceClient):
+        """The AP47 momentary trigger (its own callback, not the editor)
+        shows the refusal and changes nothing."""
+        url = f"{device.base_url}/api/heatpump/advanced/AP47"
+        before = device.session.get(url, timeout=device.timeout).json()["value"]
+        _open_control(device)
+        device.click(label="AP47")
+        device.wait_for_widget(tag="ap_trigger_run", timeout=3.0)
+        device.click(tag="ap_trigger_run")
+        self._expect_rejected_dialog(device)
+        assert device.find_widget(tag="ap_trigger_run") is None
+        assert device.session.get(url, timeout=device.timeout).json()["value"] == before
+
+    def test_passive_mode_refused(self, device: DeviceClient):
+        """Listening only (no demo, no active master): a write says so and
+        changes nothing, instead of pretending to save."""
+        device.set_demo_fields(working_mode=MODE_HEATING, writes_fail=0, force_passive=1)
+        _open_control(device)
+        _wait_for_text(device, "COOLING")
+        device.click(label="COOLING")
+        self._expect_rejected_dialog(device, body="set up to monitor only")
+        assert device.get_heatpump_status()["mode"] == "heating"

@@ -534,6 +534,13 @@
       position: relative; overflow: hidden;
     }
     .power-btn.on { color: var(--cp-danger); }
+    /* A status, not a button: no fill, no bold, no press feedback. */
+    .power-btn.view-only, .power-btn.view-only:hover, .power-btn.view-only:active {
+      min-height: 44px; background: transparent; border: 1px solid var(--cp-border);
+      color: var(--cp-text); font-weight: 400; cursor: default; transform: none; box-shadow: none;
+    }
+    .power-btn:disabled { color: var(--cp-text-muted); cursor: not-allowed; }
+    .power-note { margin: 10px 0 0; }
     .power-progress { position: absolute; inset: auto 0 0; height: 5px; background: var(--cp-accent); transform-origin: left; }
     @keyframes hold { from { transform: scaleX(0); } to { transform: scaleX(1); } }
     .ap-group { margin-top: 8px; border: 1px solid var(--cp-border); border-radius: 10px; overflow: hidden; }
@@ -741,6 +748,7 @@
     .toast { padding: 12px 14px; border: 1px solid var(--cp-border); border-radius: 10px; background: var(--cp-panel-strong); box-shadow: var(--cp-shadow); }
     .toast.good { border-color: var(--cp-success); }
     .toast.bad { border-color: var(--cp-danger); }
+    .toast.dismissable { cursor: pointer; }
     .login {
       min-height: 100vh; display: grid; place-items: center; padding: 20px;
       background: var(--cp-bg);
@@ -1160,12 +1168,25 @@
     function runQueue() {
       while (queue.length && activeRequests < 3) queue.shift()();
     }
-    function toast(message, kind = "") {
+    // Errors and explanations stay up long enough to read (60 ms per
+    // character, never less than 3.5 s) and a click or tap dismisses them.
+    // Short success toasts keep the plain 3.5 s.
+    function toastDurationMs(message, kind = "", explain = false) {
+      return kind === "bad" || explain ? Math.max(3500, 60 * String(message).length) : 3500;
+    }
+    function toast(message, kind = "", { explain = false } = {}) {
       const el = document.createElement("div");
       el.className = `toast ${kind}`;
       el.textContent = message;
+      const ms = toastDurationMs(message, kind, explain);
+      el.dataset.durationMs = String(ms);
+      if (kind === "bad" || explain) {
+        el.classList.add("dismissable");
+        el.setAttribute("role", "alert");
+        el.addEventListener("click", () => el.remove());
+      }
       $("#toasts").appendChild(el);
-      setTimeout(() => el.remove(), 3500);
+      setTimeout(() => el.remove(), ms);
     }
     function temp(value, kind = "absolute") {
       if (value === null || value === undefined) return "--";
@@ -2011,14 +2032,33 @@
         <div class="ap-value">${input}${p.writable ? `<div class="btn-row"><button class="btn primary" type="submit">Save</button>
           <button class="btn" type="button" data-action="form-revert">Revert</button></div>` : ""}</div></form>`;
     }
+    // Power card states: loading, available, not available on this unit
+    // (view-only, reason underneath), disconnected.
+    const POWER_UNAVAILABLE_NOTE = "Turning the heat pump on or off isn't available on this unit. Use the shut-off switch beside the heat pump, or its circuit breaker.";
+    const POWER_FAILED_BODY = "The heat pump didn't accept the command. Use the shut-off switch beside the heat pump, or its circuit breaker.";
+    function powerCard() {
+      const hp = state.hp || {};
+      if (!state.coreLoaded || hp.unit_on === undefined) {
+        return `<button class="power-btn" type="button" disabled>--</button>`;
+      }
+      if (!hp.connected) {
+        return `<button class="power-btn" type="button" disabled>Unavailable</button>`;
+      }
+      if (hp.power_control === false) {
+        return `<button class="power-btn view-only" type="button" data-action="power-unavailable" aria-disabled="true"
+          aria-describedby="power-unavailable-note">${hp.unit_on ? "Powered on" : "Powered off"}</button>
+          <p class="metric-sub power-note" id="power-unavailable-note">${esc(POWER_UNAVAILABLE_NOTE)}</p>`;
+      }
+      return `<button class="power-btn ${hp.unit_on ? "on" : ""}" type="button" data-action="power-hold">
+            ${hp.unit_on ? "Hold for 3 seconds to power off" : "Power on"}
+            ${state.powerHolding ? `<span class="power-progress" style="animation:hold 3s linear"></span>` : ""}</button>`;
+    }
     function controlPage() {
       const groups = {};
       Object.entries(state.params).forEach(([key, p]) => (groups[p.category || "Other"] ||= []).push([key, p]));
       return `<div class="page">${pageHead("Control", "Power, mode selection, setpoints, and technician parameters.")}
         <div class="grid grid-2">
-          <section class="card"><h2>Power</h2><button class="power-btn ${state.hp.unit_on ? "on" : ""}" data-action="power-hold">
-            ${state.hp.unit_on ? "Hold for 3 seconds to power off" : "Power on"}
-            ${state.powerHolding ? `<span class="power-progress" style="animation:hold 3s linear"></span>` : ""}</button></section>
+          <section class="card"><h2>Power</h2>${powerCard()}</section>
           <section class="card"><h2>Mode selection</h2><div class="mode-grid">${modes.map(mode =>
             `<button class="mode-btn ${state.hp.mode === mode ? "active" : ""}" data-action="mode" data-value="${mode}">${modeLabel(mode)}</button>`).join("")}</div>${
             modes.includes(state.hp.mode) || !state.hp.mode || state.hp.mode === "unknown" ? "" :
@@ -2097,7 +2137,10 @@
         : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
     }
     const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const diagEventNames = { register_written: "Diagnostic write", bus_paused: "Communication paused", bus_resumed: "Communication resumed" };
+    const diagResultWords = { ack: "accepted", nak: "refused", unsupported_register: "refused" };
     function eventName(event) {
+      if (event.type === "param_changed" && diagEventNames[event.diag]) return diagEventNames[event.diag];
       return eventNames[event.type] || titleCase(event.type);
     }
     // One short line that says what changed; empty when the name says it all.
@@ -2124,6 +2167,10 @@
         case "wifi_roamed": return event.to_rssi_dbm != null ? `${event.from_rssi_dbm} → ${event.to_rssi_dbm} dBm, channel ${event.channel}` : "";
         case "firmware_updated": return event.to_version ? `${event.from_version || "?"} → ${event.to_version}` : "";
         case "param_changed": {
+          if (event.diag === "register_written")
+            return `Register ${event.addr}: ${event.from ?? "?"} → ${event.to}, ${diagResultWords[event.result] || "no reply"}`;
+          if (event.diag === "bus_paused") return `For ${event.seconds} s`;
+          if (event.diag === "bus_resumed") return `After ${event.seconds} s`;
           const kind = event.temperature_kind || "none";
           const show = (v, label) => v == null ? "?" : label ? label
             : kind !== "none" ? temp(v, kind) : `${v}${event.unit ? ` ${event.unit}` : ""}`;
@@ -3768,7 +3815,7 @@
     // Control page is open, without clobbering an edit in progress.
     function controlSignature() {
       const hp = state.hp || {};
-      return JSON.stringify([hp.unit_on, hp.mode, hp.setpoints, hp.param_changes]);
+      return JSON.stringify([hp.unit_on, hp.power_control, hp.connected, hp.mode, hp.setpoints, hp.param_changes]);
     }
     async function refreshControlLive() {
       const sig = controlSignature();
@@ -4153,7 +4200,15 @@
     }
     async function mutate(url, options, success) {
       state.busy = true;
-      try { const data = await api(url, options); if (success) toast(success, "good"); return data; }
+      try {
+        const data = await api(url, options);
+        // Older firmware answered some refusals with 200 {success:false}:
+        // that is a failure, never a success toast.
+        if (data && data.success === false) {
+          throw new Error(data.error || data.message || "The controller didn't apply the change.");
+        }
+        if (success) toast(success, "good"); return data;
+      }
       catch (error) { toast(error.message, "bad"); error.toastShown = true; throw error; }
       finally { state.busy = false; }
     }
@@ -4702,6 +4757,7 @@
     }
 
     async function handleAction(action, el) {
+      if (action === "power-unavailable") { toast(POWER_UNAVAILABLE_NOTE, "", { explain: true }); return; }
       if (action === "form-revert" || action === "ap-default") {
         const form = el.closest("form");
         if (!form) return;
@@ -5123,16 +5179,28 @@
         await mutate("/api/factory-reset", jsonOptions("POST", { confirm: "factory-reset" }), "Factory reset started");
       }
     }
-    function startPowerHold(el) {
-      if (!state.hp.unit_on) {
-        mutate("/api/heatpump/power", jsonOptions("PUT", { on: true }), "Power turned on")
-          .then(() => { state.hp.unit_on = true; render(); }); return;
+    // Power: the shown state only ever comes from /api/heatpump/status. A
+    // refused write shows an error, never a success toast.
+    async function sendPower(on) {
+      try {
+        await api("/api/heatpump/power", jsonOptions("PUT", { on })).then(data => {
+          if (data && data.success === false) throw new Error(data.error || "");
+        });
+        toast(on ? "Power turned on" : "Power turned off", "good");
+      } catch (error) {
+        const title = on ? "Couldn't turn the heat pump on" : "Couldn't turn the heat pump off";
+        // 409: not available on this unit; the server's reason says what to do.
+        toast(error.status === 409 && error.message ? error.message : `${title}. ${POWER_FAILED_BODY}`, "bad");
       }
+      try { state.hp = await api("/api/heatpump/status"); } catch (_) { /* next poll */ }
+      render();
+    }
+    function startPowerHold(el) {
+      if (!state.hp.unit_on) { sendPower(true); return; }
       state.powerHolding = true; render();
-      state.powerHoldTimer = setTimeout(async () => {
+      state.powerHoldTimer = setTimeout(() => {
         state.powerHolding = false;
-        await mutate("/api/heatpump/power", jsonOptions("PUT", { on: false }), "Power turned off");
-        state.hp.unit_on = false; render();
+        sendPower(false);
       }, 3000);
     }
     function cancelPowerHold() {

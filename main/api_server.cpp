@@ -45,6 +45,7 @@
 #include "status_bar.h"        // status_bar_get_notifications() for /api/notifications
 #include "event_log.h"
 #include "event_json.h"
+#include "raw_write_diag.h"
 #include "fault_help_links.h"
 #include "factory_reset.h"
 #include "boot_stats.h"
@@ -62,6 +63,11 @@
 #include "tls_manager.h"
 #include "png_uncompressed.h"
 #include "jpeg_screenshot.h"
+#ifdef CONFIG_TEST_ENDPOINTS
+// Top-layer (dialog) compositing is test-firmware only; production
+// screenshots stay as in 3.16.0 (#433). The header refuses other builds.
+#include "screenshot_top_layer.h"
+#endif
 #include "slow_request.h"
 #include "httpd_watch.h"
 #include <esp_http_server.h>
@@ -244,6 +250,21 @@ static esp_err_t web_logout_handler(httpd_req_t* req);
 static esp_err_t favicon_handler(httpd_req_t* req);
 static void send_json_error(httpd_req_t* req, const char* status, const char* message);
 
+// Power control errors (English; HA shows the same text).
+static constexpr const char* POWER_UNAVAILABLE_MESSAGE =
+    "Power control isn't available on this unit. Use the shut-off switch beside "
+    "the heat pump, or its circuit breaker.";
+static constexpr const char* POWER_REJECTED_MESSAGE =
+    "The heat pump didn't accept the power command.";
+// Mode, setpoint and advanced-parameter writes the unit refused (NAK, no
+// answer) or the controller couldn't send. Answered with 502.
+static constexpr const char* WRITE_REJECTED_MESSAGE =
+    "The heat pump didn't accept the change.";
+// Passive (LISTEN) mode: the controller only listens, so nothing is sent.
+// Answered with 409 before any write.
+static constexpr const char* WRITE_UNAVAILABLE_MESSAGE =
+    "This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.";
+
 // API handlers
 static esp_err_t health_get_handler(httpd_req_t* req);
 static esp_err_t status_get_handler(httpd_req_t* req);
@@ -286,6 +307,9 @@ static esp_err_t heatpump_catalog_handler(httpd_req_t* req);
 // Shipped in production for field-fault diagnosis; API key or session required.
 static esp_err_t heatpump_raw_handler(httpd_req_t* req);
 static esp_err_t heatpump_windows_handler(httpd_req_t* req);
+// Diagnostic single-register write (allowlisted addresses, MASTER mode only).
+static esp_err_t heatpump_raw_write_handler(httpd_req_t* req);
+static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_get_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_single_get_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_put_handler(httpd_req_t* req);
@@ -1514,6 +1538,24 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(heatpump_windows_uri);
+
+    // PUT /api/heatpump/raw-write - diagnostic single-register write
+    httpd_uri_t heatpump_raw_write_uri = {
+        .uri = "/api/heatpump/raw-write",
+        .method = HTTP_PUT,
+        .handler = heatpump_raw_write_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(heatpump_raw_write_uri);
+
+    // PUT /api/heatpump/diag/pause-polling - diagnostic master bus TX pause
+    httpd_uri_t heatpump_pause_polling_uri = {
+        .uri = "/api/heatpump/diag/pause-polling",
+        .method = HTTP_PUT,
+        .handler = heatpump_pause_polling_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(heatpump_pause_polling_uri);
     
     // GET /api/heatpump/advanced - List all advanced (AP) parameters
     httpd_uri_t heatpump_advanced_uri = {
@@ -3474,20 +3516,19 @@ static bool read_integration_body(
     static bool ha_supports_power()
     {
         const arctic::HeatPumpState state = arctic::getState();
-        return state.connected && arctic::isDemoMode();
+        return state.connected && arctic::unitPowerSupported();
     }
 
     static bool ha_supports_mode()
     {
         const arctic::HeatPumpState state = arctic::getState();
-        return state.connected &&
-               (arctic::isDemoMode() || macon_master::is_active());
+        return state.connected && arctic::controlWritesAvailable();
     }
 
     static bool ha_supports_setpoint(const char* kind)
     {
         const arctic::HeatPumpState state = arctic::getState();
-        if (!state.connected) {
+        if (!state.connected || !arctic::controlWritesAvailable()) {
             return false;
         }
         if (arctic::isDemoMode()) {
@@ -3512,7 +3553,7 @@ static bool read_integration_body(
             return "Heat pump not connected";
         }
         if (strcmp(operation, "power") == 0) {
-            return "Power control is unsupported by the active runtime";
+            return POWER_UNAVAILABLE_MESSAGE;
         }
         if (strcmp(operation, "mode") == 0) {
             return "Selected-mode control is unsupported by the active runtime";
@@ -3919,7 +3960,7 @@ static esp_err_t ha_power_put_handler(httpd_req_t* req)
     if (!written) {
         ha_command_finish(slot, false, command_id, "power", payload);
         send_json_error(
-            req, "503 Service Unavailable", "Power command was not accepted");
+            req, "503 Service Unavailable", POWER_REJECTED_MESSAGE);
         return ESP_OK;
     }
     ha_command_finish(slot, true, command_id, "power", payload);
@@ -4930,6 +4971,8 @@ static esp_err_t heatpump_status_handler(httpd_req_t* req)
     
     // Unified path — demo mode populates hp state at the arctic:: level
     cJSON_AddBoolToObject(root, "unit_on", hp.unit_on);
+    // Whether PUT /api/heatpump/power can work right now (same check as HA).
+    cJSON_AddBoolToObject(root, "power_control", hp.connected && arctic::unitPowerSupported());
     cJSON_AddStringToObject(root, "mode", arctic::workingModeToString(hp.working_mode));
     cJSON_AddStringToObject(root, "operation", arctic::heatPumpOperationToString(hp.operation));
     cJSON_AddBoolToObject(root, "defrosting", hp.isDefrosting());
@@ -5634,6 +5677,12 @@ static esp_err_t heatpump_advanced_put_handler(httpd_req_t* req)
     
     int16_t value = (int16_t)val_long;
     
+    // Passive (LISTEN) mode sends nothing: refuse up front (#433).
+    if (!arctic::controlWritesAvailable()) {
+        send_json_error(req, "409 Conflict", WRITE_UNAVAILABLE_MESSAGE);
+        return ESP_OK;
+    }
+
     // Write through the arctic-macon guardrail (validates range/enum, confirmed
     // register, and write-lock) so we never blind-write an unverified/locked reg.
     // For enum ("choice") params the body carries an opaque option id, not a
@@ -5655,16 +5704,18 @@ static esp_err_t heatpump_advanced_put_handler(httpd_req_t* req)
         return ESP_OK;
     }
     
+    // A refusal is an error status, never 200 + success:false (#433).
+    if (!bus_ok) {
+        send_json_error(req, "502 Bad Gateway", WRITE_REJECTED_MESSAGE);
+        return ESP_OK;
+    }
+
     set_json_content_type(req);
     cJSON* resp = cJSON_CreateObject();
     cJSON_AddBoolToObject(resp, "success", bus_ok);
     cJSON_AddNumberToObject(resp, "ap", ap);
     cJSON_AddNumberToObject(resp, "value", value);
     cJSON_AddBoolToObject(resp, "demo_mode", arctic::isDemoMode());
-    
-    if (!bus_ok) {
-        cJSON_AddStringToObject(resp, "error", "Write failed");
-    }
     
     char* json_str = cJSON_PrintUnformatted(resp);
     httpd_resp_sendstr(req, json_str);
@@ -5923,6 +5974,347 @@ static cJSON* perf_read_json_body(httpd_req_t* req, size_t max)
     free(body);
     if (!root) send_json_error(req, "400 Bad Request", "Invalid JSON");
     return root;
+}
+
+// ---- Diagnostic endpoints: bounded body read ----
+//
+// perf_read_json_body() retries socket timeouts forever, so a client that
+// sends headers and part of a body could hold the server thread. The
+// diagnostic handlers bound the whole body read instead: short per-recv
+// timeouts and kDiagBodyTotalUs in total. An incomplete body gets 408/400 and
+// the handler returns ESP_FAIL so the server closes the session.
+
+static constexpr int64_t kDiagBodyTotalUs = 3000 * 1000;
+static constexpr int kDiagBodyRecvMs = 500;
+
+static void diag_set_rcvtimeo(httpd_req_t* req, int ms)
+{
+    const int fd = httpd_req_to_sockfd(req);
+    if (fd < 0) return;
+    struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+// Largest rejected body (401/413) still read and discarded before replying.
+static constexpr size_t kDiagDrainMax = 4096;
+
+// Read and discard a request body (at most `max` bytes, same 3 s bound as
+// diag_read_json_body). True when the whole body was consumed: the session
+// can then stay open, so the client reliably gets the reply. Closing with
+// unread bytes makes lwIP send a RST that can destroy the 401/413 in flight.
+static bool diag_drain_body(httpd_req_t* req, size_t max)
+{
+    if (req->content_len == 0) return true;
+    if (req->content_len > max) return false;
+    char buf[128];
+    const int64_t deadline = esp_timer_get_time() + kDiagBodyTotalUs;
+    diag_set_rcvtimeo(req, kDiagBodyRecvMs);
+    size_t got = 0;
+    while (got < req->content_len && esp_timer_get_time() < deadline) {
+        const size_t want = req->content_len - got;
+        const int r = httpd_req_recv(req, buf, want < sizeof(buf) ? want : sizeof(buf));
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    diag_set_rcvtimeo(req, API_RECV_TIMEOUT * 1000);
+    return raw_write_diag::body_verdict(got, req->content_len, esp_timer_get_time(), deadline) ==
+           raw_write_diag::BodyVerdict::Ok;
+}
+
+// Returns ESP_OK with *out set (parsed body, or nullptr after a 400/413 the
+// caller just returns ESP_OK for), or ESP_FAIL after a 408/400 for a body that
+// did not arrive in time (the caller returns ESP_FAIL to close the session).
+static esp_err_t diag_read_json_body(httpd_req_t* req, size_t max, cJSON** out)
+{
+    *out = nullptr;
+    if (req->content_len == 0) {
+        send_json_error(req, "400 Bad Request", "Empty request body");
+        return ESP_OK;
+    }
+    if (req->content_len > max) {
+        // Discard a moderately sized body (bounded) so the 413 is not lost to
+        // a TCP reset; a huge or slow one closes the session unread.
+        const bool drained = diag_drain_body(req, kDiagDrainMax);
+        send_json_error(req, "413 Payload Too Large", "Request body too large");
+        return drained ? ESP_OK : ESP_FAIL;
+    }
+    char body[160];
+    const int64_t deadline = esp_timer_get_time() + kDiagBodyTotalUs;
+    diag_set_rcvtimeo(req, kDiagBodyRecvMs);
+    size_t got = 0;
+    while (got < req->content_len) {
+        if (esp_timer_get_time() >= deadline) break;
+        const int r = httpd_req_recv(req, body + got, req->content_len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    diag_set_rcvtimeo(req, API_RECV_TIMEOUT * 1000);
+    // Absolute bound, checked again after the last recv (a recv may end past it).
+    const raw_write_diag::BodyVerdict verdict =
+        raw_write_diag::body_verdict(got, req->content_len, esp_timer_get_time(), deadline);
+    if (verdict != raw_write_diag::BodyVerdict::Ok) {
+        const bool late = verdict == raw_write_diag::BodyVerdict::Timeout;
+        ESP_LOGW(TAG, "%s: body incomplete or late (%u/%u bytes%s), closing", req->uri, (unsigned)got,
+                 (unsigned)req->content_len, late ? ", timed out" : "");
+        if (late) send_json_error(req, "408 Request Timeout", "Request body not received in time");
+        else send_json_error(req, "400 Bad Request", "Incomplete request body");
+        return ESP_FAIL;
+    }
+    body[got] = '\0';
+    *out = cJSON_Parse(body);
+    if (!*out) send_json_error(req, "400 Bad Request", "Invalid JSON");
+    return ESP_OK;
+}
+
+// The diag bodies are closed objects (openapi additionalProperties: false):
+// a non-object body or any key outside `allowed` gets a 400 before anything
+// is checked or written. Returns true after sending that 400.
+static bool diag_reject_unknown_keys(httpd_req_t* req, const cJSON* root,
+                                     const char* const* allowed, size_t n)
+{
+    if (!cJSON_IsObject(root)) {
+        send_json_error(req, "400 Bad Request", "Request body must be a JSON object");
+        return true;
+    }
+    for (const cJSON* it = root->child; it != nullptr; it = it->next) {
+        bool ok = false;
+        for (size_t i = 0; i < n && !ok; ++i) ok = it->string && strcmp(it->string, allowed[i]) == 0;
+        if (!ok) {
+            send_json_error(req, "400 Bad Request", "Unknown field in request body");
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- PUT /api/heatpump/raw-write (diagnostic single-register write) ----
+//
+// Validation, the worker-slot reservation, the bus write and the event run on
+// the server thread: the event log writes flash synchronously, which needs an
+// internal-RAM stack, and a bus write waits at most one in-flight poll
+// transaction (as setpoint writes do). The slot is reserved BEFORE the write,
+// so a 503 means nothing was written. The ~2 s wait for a fresh poll of the
+// register's window and the re-read run on the slow_req worker, with the
+// result in a per-request heap struct. One write at a time.
+
+namespace {
+struct RawWritePending {
+    uint16_t addr;
+    uint8_t value;
+    bool before_known;
+    uint16_t before;
+    arctic::MaconResult result;
+    uint32_t window_ok_at_write;
+    int64_t written_us;
+};
+// True from the claim until the request is finished or dropped (no expiry).
+std::atomic<bool> s_raw_write_busy{false};
+}  // namespace
+
+static uint32_t raw_write_window_ok(uint16_t addr)
+{
+    return macon_master::get_bus_stats().window_ok[macon_master::window_for_addr(addr)];
+}
+
+static void raw_write_release(void* ctx)
+{
+    free(ctx);
+    s_raw_write_busy.store(false);
+}
+
+static esp_err_t heatpump_raw_write_finish(httpd_req_t* req)
+{
+    RawWritePending* pp = static_cast<RawWritePending*>(slow_request_ctx());
+    if (pp == nullptr) {  // not reachable: the handler always commits a ctx
+        send_json_error(req, "500 Internal Server Error", "Lost request state");
+        return ESP_OK;
+    }
+    const RawWritePending p = *pp;
+    // The claim (s_raw_write_busy) stays held until the read-back snapshot
+    // below, so an overlapping raw-write gets 409 instead of changing the
+    // register under this request's `after`.
+
+    // `after` only from a poll of the register's window that ran after the
+    // write: wait >= 2 s for one, at most 3 s.
+    bool refreshed = false;
+    if (p.result == arctic::MaconResult::Ok) {
+        for (;;) {
+            const int64_t waited = esp_timer_get_time() - p.written_us;
+            const uint32_t now_ok = raw_write_window_ok(p.addr);
+            if (slow_request_aborting() ||
+                raw_write_diag::readback_done(waited, now_ok, p.window_ok_at_write)) {
+                refreshed = raw_write_diag::readback_refreshed(now_ok, p.window_ok_at_write);
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+    uint16_t after = 0;
+    const bool after_known = refreshed && arctic::getRawRegister(p.addr, &after);
+    raw_write_release(pp);  // snapshot taken: the next write may start
+
+    char body[128];
+    char before_s[8], after_s[8];
+    if (p.before_known) snprintf(before_s, sizeof(before_s), "%u", (unsigned)(p.before & 0xFF));
+    else snprintf(before_s, sizeof(before_s), "null");
+    if (after_known) snprintf(after_s, sizeof(after_s), "%u", (unsigned)(after & 0xFF));
+    else snprintf(after_s, sizeof(after_s), "null");
+    snprintf(body, sizeof(body),
+             "{\"addr\":%u,\"before\":%s,\"written\":%u,\"ack\":%s,\"after\":%s}",
+             (unsigned)p.addr, before_s, (unsigned)p.value,
+             p.result == arctic::MaconResult::Ok ? "true" : "false", after_s);
+    set_json_content_type(req);
+    return httpd_resp_sendstr(req, body);
+}
+
+static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
+{
+    if (slow_request_on_worker()) {
+        return heatpump_raw_write_finish(req);
+    }
+    if (!check_api_auth(req)) {
+        // Consume a small body first (bounded), then answer. A large, late or
+        // partial body closes the session instead of an unbounded drain.
+        const bool drained = diag_drain_body(req, kDiagDrainMax);
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return raw_write_diag::close_after_reject(req->content_len, drained) ? ESP_FAIL : ESP_OK;
+    }
+    cJSON* root = nullptr;
+    if (diag_read_json_body(req, 128, &root) != ESP_OK) return ESP_FAIL;
+    if (!root) return ESP_OK;
+    static const char* const kRawWriteKeys[] = {"addr", "value"};
+    if (diag_reject_unknown_keys(req, root, kRawWriteKeys, 2)) {
+        cJSON_Delete(root);
+        return ESP_OK;
+    }
+    const cJSON* a = cJSON_GetObjectItem(root, "addr");
+    const cJSON* v = cJSON_GetObjectItem(root, "value");
+    uint16_t addr = 0;
+    uint8_t value = 0;
+    const char* bad = raw_write_diag::validate(cJSON_IsNumber(a), cJSON_IsNumber(a) ? a->valuedouble : 0,
+                                               cJSON_IsNumber(v), cJSON_IsNumber(v) ? v->valuedouble : 0,
+                                               &addr, &value);
+    cJSON_Delete(root);
+    if (bad) {
+        send_json_error(req, "400 Bad Request", bad);
+        return ESP_OK;
+    }
+    if (!macon_master::is_active()) {
+        send_json_error(req, "409 Conflict", "Register writes need the controller to be the bus master");
+        return ESP_OK;
+    }
+    if (macon_master::tx_paused()) {
+        send_json_error(req, "409 Conflict", "Bus TX is paused (pause-polling)");
+        return ESP_OK;
+    }
+    bool idle = false;
+    if (!s_raw_write_busy.compare_exchange_strong(idle, true)) {
+        send_json_error(req, "409 Conflict", "Another register write is in progress");
+        return ESP_OK;
+    }
+    RawWritePending* p = static_cast<RawWritePending*>(calloc(1, sizeof(RawWritePending)));
+    if (p == nullptr) {
+        s_raw_write_busy.store(false);
+        send_json_error(req, "500 Internal Server Error", "Out of memory");
+        return ESP_OK;
+    }
+    // Reserve the worker slot first: on failure it has sent 503 and nothing
+    // is written.
+    slow_request_ticket_t ticket;
+    if (!slow_request_reserve(req, &ticket)) {
+        raw_write_release(p);
+        return ESP_OK;
+    }
+    // From here the response is sent by the worker on the async copy.
+    p->addr = addr;
+    p->value = value;
+    p->before_known = macon_master::get_bus_stats().has_last_ok &&
+                      arctic::getRawRegister(addr, &p->before);
+    p->window_ok_at_write = 0;
+    // A pause that started after the check above makes this WriteFailed with
+    // nothing sent (the pause is re-checked under the bus mutex).
+    p->result = macon_master::write_register(addr, value, &p->window_ok_at_write);
+    p->written_us = esp_timer_get_time();
+    event_log_record(EVENT_PARAM_CHANGED,
+                     raw_write_diag::event_payload(addr, p->before_known, (uint8_t)p->before, value,
+                                                   (unsigned)p->result));
+    ESP_LOGW(TAG, "raw-write @%u: before=%d written=%u result=%s", (unsigned)addr,
+             p->before_known ? (int)(p->before & 0xFF) : -1, (unsigned)value,
+             raw_write_diag::result_key((unsigned)p->result));
+    slow_request_commit(&ticket, heatpump_raw_write_handler, p, raw_write_release);
+    return ESP_OK;
+}
+
+// ---- PUT /api/heatpump/diag/pause-polling (diagnostic bus TX pause) ----
+//
+// Installs a RAM-only deadline under the bus mutex; the master poll task
+// checks it under the same mutex before every transaction and resumes (and
+// logs the resume) on its own when it passes. A call while paused may shorten
+// the pause but never extend it (409), so one pause never exceeds 300 s.
+static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        // Consume a small body first (bounded), then answer. A large, late or
+        // partial body closes the session instead of an unbounded drain.
+        const bool drained = diag_drain_body(req, kDiagDrainMax);
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return raw_write_diag::close_after_reject(req->content_len, drained) ? ESP_FAIL : ESP_OK;
+    }
+    cJSON* root = nullptr;
+    if (diag_read_json_body(req, 64, &root) != ESP_OK) return ESP_FAIL;
+    if (!root) return ESP_OK;
+    static const char* const kPauseKeys[] = {"seconds"};
+    if (diag_reject_unknown_keys(req, root, kPauseKeys, 1)) {
+        cJSON_Delete(root);
+        return ESP_OK;
+    }
+    const cJSON* s = cJSON_GetObjectItem(root, "seconds");
+    uint32_t seconds = 0;
+    const char* bad = raw_write_diag::validate_pause(cJSON_IsNumber(s),
+                                                     cJSON_IsNumber(s) ? s->valuedouble : 0,
+                                                     &seconds);
+    cJSON_Delete(root);
+    if (bad) {
+        send_json_error(req, "400 Bad Request", bad);
+        return ESP_OK;
+    }
+    if (!macon_master::is_active()) {
+        send_json_error(req, "409 Conflict", "Pausing needs the controller to be the bus master");
+        return ESP_OK;
+    }
+    int64_t until_us = 0;
+    const macon_master::PauseResult r = macon_master::pause_tx(seconds, &until_us);
+    if (r == macon_master::PauseResult::NotActive) {
+        send_json_error(req, "409 Conflict", "Pausing needs the controller to be the bus master");
+        return ESP_OK;
+    }
+    if (r == macon_master::PauseResult::NotResumed) {
+        send_json_error(req, "409 Conflict", "Previous pause has not resumed polling yet; retry shortly");
+        return ESP_OK;
+    }
+    if (r == macon_master::PauseResult::WouldExtend) {
+        send_json_error(req, "409 Conflict", "Would extend an active pause (it can only be shortened)");
+        return ESP_OK;
+    }
+    event_log_record(EVENT_PARAM_CHANGED, raw_write_diag::pause_payload(seconds));
+    ESP_LOGW(TAG, "pause-polling: bus TX paused for %u s (%s)", (unsigned)seconds,
+             r == macon_master::PauseResult::Shortened ? "shortened" : "new");
+
+    const time_t now_unix = time(nullptr);
+    char resume_s[24];
+    if (now_unix > 1700000000) {  // clock is set
+        snprintf(resume_s, sizeof(resume_s), "%lld", (long long)now_unix + seconds);
+    } else {
+        snprintf(resume_s, sizeof(resume_s), "null");
+    }
+    char body[160];
+    snprintf(body, sizeof(body),
+             "{\"seconds\":%u,\"deadline_uptime_ms\":%lld,\"resume_at\":%s}",
+             (unsigned)seconds, (long long)(until_us / 1000), resume_s);
+    set_json_content_type(req);
+    return httpd_resp_sendstr(req, body);
 }
 
 static cJSON* perf_config_json(void)
@@ -6431,8 +6823,18 @@ static esp_err_t heatpump_power_put_handler(httpd_req_t* req)
     
     bool power_on = cJSON_IsTrue(on_val);
     cJSON_Delete(root);
-    
+
+    // Say why up front rather than failing quietly (#433).
+    if (!arctic::unitPowerSupported()) {
+        send_json_error(req, "409 Conflict", POWER_UNAVAILABLE_MESSAGE);
+        return ESP_OK;
+    }
+
     bool success = arctic::setUnitPower(power_on);
+    if (!success) {
+        send_json_error(req, "502 Bad Gateway", POWER_REJECTED_MESSAGE);
+        return ESP_OK;
+    }
     
     set_json_content_type(req);
     cJSON* resp = cJSON_CreateObject();
@@ -6498,8 +6900,19 @@ static esp_err_t heatpump_mode_put_handler(httpd_req_t* req)
     }
     
     cJSON_Delete(root);
+
+    // Passive (LISTEN) mode sends nothing: refuse up front (#433).
+    if (!arctic::controlWritesAvailable()) {
+        send_json_error(req, "409 Conflict", WRITE_UNAVAILABLE_MESSAGE);
+        return ESP_OK;
+    }
     
     bool success = arctic::setWorkingMode(mode);
+    // A refusal is an error status, never 200 + success:false (#433).
+    if (!success) {
+        send_json_error(req, "502 Bad Gateway", WRITE_REJECTED_MESSAGE);
+        return ESP_OK;
+    }
     
     set_json_content_type(req);
     cJSON* resp = cJSON_CreateObject();
@@ -6547,6 +6960,13 @@ static esp_err_t heatpump_setpoints_put_handler(httpd_req_t* req)
         return ESP_OK;
     }
     
+    // Passive (LISTEN) mode sends nothing: refuse up front (#433).
+    if (!arctic::controlWritesAvailable()) {
+        cJSON_Delete(root);
+        send_json_error(req, "409 Conflict", WRITE_UNAVAILABLE_MESSAGE);
+        return ESP_OK;
+    }
+
     bool any_set = false;
     bool all_success = true;
     
@@ -6588,9 +7008,13 @@ static esp_err_t heatpump_setpoints_put_handler(httpd_req_t* req)
         return ESP_OK;
     }
     
+    // A refusal is an error status, never 200 + success:false (#433). The body
+    // still lists what was asked for; other fields in it may have applied.
+    if (!all_success) httpd_resp_set_status(req, "502 Bad Gateway");
     set_json_content_type(req);
     cJSON* resp = cJSON_CreateObject();
     cJSON_AddBoolToObject(resp, "success", all_success);
+    if (!all_success) cJSON_AddStringToObject(resp, "error", WRITE_REJECTED_MESSAGE);
     
     cJSON* setpoints = cJSON_AddObjectToObject(resp, "setpoints");
     if (cooling_val != -999) cJSON_AddNumberToObject(setpoints, "cooling", cooling_val);
@@ -8539,7 +8963,14 @@ static esp_err_t screenshot_send_jpeg(httpd_req_t* req, int32_t w, int32_t h,
     }
     lv_obj_t* screen = lv_screen_active();
     lv_result_t snap_res = lv_snapshot_take_to_draw_buf(screen, LV_COLOR_FORMAT_RGB888, &snapshot);
+#ifdef CONFIG_TEST_ENDPOINTS
+    uint32_t top_stride = 0;
+    uint8_t* top = snap_res == LV_RESULT_OK ? screenshot_take_top_layer(w, h, &top_stride) : nullptr;
     bsp_display_unlock();
+    if (top) screenshot_blend_top_layer((uint8_t*)ctx.in_buf, stride, top, top_stride, w, h);
+#else
+    bsp_display_unlock();
+#endif
 
     if (snap_res != LV_RESULT_OK) {
         ESP_LOGE(TAG, "Snapshot capture failed");
@@ -8666,7 +9097,14 @@ static esp_err_t screenshot_get_handler(httpd_req_t* req)
     }
     screen = lv_screen_active();
     lv_result_t snap_res = lv_snapshot_take_to_draw_buf(screen, LV_COLOR_FORMAT_RGB888, &snapshot);
+#ifdef CONFIG_TEST_ENDPOINTS
+    uint32_t top_stride = 0;
+    uint8_t* top = snap_res == LV_RESULT_OK ? screenshot_take_top_layer(w, h, &top_stride) : nullptr;
     bsp_display_unlock();
+    if (top) screenshot_blend_top_layer((uint8_t*)pixel_buf, stride, top, top_stride, w, h);
+#else
+    bsp_display_unlock();
+#endif
 
     if (snap_res != LV_RESULT_OK) {
         ESP_LOGE(TAG, "Snapshot capture failed");

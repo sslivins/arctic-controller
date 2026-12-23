@@ -9,6 +9,7 @@
 #include "heatpump_types.h"
 #include "macon_advanced_params.h"
 #include "macon_faults.h"
+#include "raw_write_diag.h"
 
 #include <cstdio>
 
@@ -107,6 +108,37 @@ void add_event_details(cJSON* evt, const event_entry_t& e)
             break;
         }
         case EVENT_PARAM_CHANGED: {
+            // Diagnostic build: raw-write / bus pause / resume are recorded as
+            // param_changed with a reserved AP byte (raw_write_diag.h).
+            switch (raw_write_diag::diag_kind(p)) {
+                case raw_write_diag::DiagEvent::RegisterWritten:
+                    cJSON_AddStringToObject(evt, "diag", "register_written");
+                    {
+                        char key[8];
+                        snprintf(key, sizeof(key), "AP%u", (unsigned)event_param_ap(p));
+                        cJSON_AddStringToObject(evt, "param", key);  // as v3.16.0 reports it
+                    }
+                    cJSON_AddNumberToObject(evt, "addr", raw_write_diag::event_addr(p));
+                    if (raw_write_diag::event_old_known(p))
+                        cJSON_AddNumberToObject(evt, "from", raw_write_diag::event_old(p));
+                    else
+                        cJSON_AddNullToObject(evt, "from");
+                    cJSON_AddNumberToObject(evt, "to", raw_write_diag::event_value(p));
+                    cJSON_AddStringToObject(evt, "result",
+                        raw_write_diag::result_key(raw_write_diag::event_result(p)));
+                    cJSON_AddBoolToObject(evt, "acked", raw_write_diag::event_result(p) == 0);
+                    break;
+                case raw_write_diag::DiagEvent::BusPaused:
+                case raw_write_diag::DiagEvent::BusResumed:
+                    cJSON_AddStringToObject(evt, "diag",
+                        raw_write_diag::diag_kind(p) == raw_write_diag::DiagEvent::BusPaused
+                            ? "bus_paused" : "bus_resumed");
+                    cJSON_AddNumberToObject(evt, "seconds", raw_write_diag::event_seconds(p));
+                    break;
+                case raw_write_diag::DiagEvent::None:
+                    break;
+            }
+            if (raw_write_diag::diag_kind(p) != raw_write_diag::DiagEvent::None) break;
             const uint8_t ap = event_param_ap(p);
             char key[8];
             snprintf(key, sizeof(key), "AP%u", (unsigned)ap);

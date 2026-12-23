@@ -11,6 +11,7 @@
 #include "heatpump_errors.h"
 #include "macon_advanced_params.h"
 #include "macon_faults.h"
+#include "raw_write_diag.h"
 #include "time_manager.h"
 #include "ui_common.h"
 #include "fonts/fonts.h"
@@ -144,6 +145,21 @@ static string_id_t event_type_to_str_id(event_type_t type) {
         case EVENT_PARAM_CHANGED:       return STR_EVENT_PARAM_CHANGED;
         default:                    return STR_EVENT_SYSTEM_START;
     }
+}
+
+// The title for one entry. Diagnostic raw-write / bus pause records are
+// EVENT_PARAM_CHANGED with a reserved AP byte (raw_write_diag.h); they get
+// their own titles instead of "Parameter Changed".
+static string_id_t event_title_str_id(const event_entry_t* evt) {
+    if (evt->type == EVENT_PARAM_CHANGED) {
+        switch (raw_write_diag::diag_kind(evt->payload)) {
+            case raw_write_diag::DiagEvent::RegisterWritten: return STR_EVENT_REGISTER_WRITTEN;
+            case raw_write_diag::DiagEvent::BusPaused:       return STR_EVENT_BUS_PAUSED;
+            case raw_write_diag::DiagEvent::BusResumed:      return STR_EVENT_BUS_RESUMED;
+            case raw_write_diag::DiagEvent::None:            break;
+        }
+    }
+    return event_type_to_str_id(evt->type);
 }
 
 static const char* event_type_icon(event_type_t type) {
@@ -423,6 +439,33 @@ static void format_event_detail(char* buf, size_t buf_size, const event_entry_t*
             break;
         }
         case EVENT_PARAM_CHANGED: {
+            const raw_write_diag::DiagEvent dk = raw_write_diag::diag_kind(p);
+            if (dk == raw_write_diag::DiagEvent::RegisterWritten) {
+                char from[8];
+                if (raw_write_diag::event_old_known(p))
+                    snprintf(from, sizeof(from), "%u", (unsigned)raw_write_diag::event_old(p));
+                else
+                    snprintf(from, sizeof(from), "?");
+                // The result in words: accepted / refused / no reply.
+                string_id_t res;
+                switch (static_cast<arctic::MaconResult>(raw_write_diag::event_result(p))) {
+                    case arctic::MaconResult::Ok:                  res = STR_EVENT_DIAG_ACCEPTED; break;
+                    case arctic::MaconResult::Nack:
+                    case arctic::MaconResult::UnsupportedRegister: res = STR_EVENT_DIAG_REFUSED; break;
+                    default:                                       res = STR_EVENT_DIAG_NO_REPLY; break;
+                }
+                snprintf(buf, buf_size, i18n_get(STR_EVENT_DIAG_REGISTER_FMT),
+                         (unsigned)raw_write_diag::event_addr(p), from,
+                         (unsigned)raw_write_diag::event_value(p), i18n_get(res));
+                break;
+            }
+            if (dk != raw_write_diag::DiagEvent::None) {
+                snprintf(buf, buf_size,
+                         i18n_get(dk == raw_write_diag::DiagEvent::BusPaused ? STR_EVENT_DIAG_FOR_FMT
+                                                                             : STR_EVENT_DIAG_AFTER_FMT),
+                         (unsigned)raw_write_diag::event_seconds(p));
+                break;
+            }
             const uint8_t ap = event_param_ap(p);
             const arctic::AdvancedParam* param = arctic::advanced_param_lookup(ap);
             char from[40], to[40];
@@ -479,7 +522,7 @@ static bool event_matches_search(const event_entry_t* evt) {
 
     char detail[128];
     format_event_detail(detail, sizeof(detail), evt);
-    return contains_case_insensitive(i18n_get(event_type_to_str_id(evt->type)), state.search_query) ||
+    return contains_case_insensitive(i18n_get(event_title_str_id(evt)), state.search_query) ||
            contains_case_insensitive(event_type_name(evt->type), state.search_query) ||
            contains_case_insensitive(detail, state.search_query);
 }
@@ -669,10 +712,17 @@ static void create_event_row(lv_obj_t* parent, const event_entry_t* evt) {
     lv_obj_set_style_border_width(top_row, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(top_row, 0, LV_PART_MAIN);
     lv_obj_clear_flag(top_row, LV_OBJ_FLAG_SCROLLABLE);
+    // Title takes the width the time leaves (12 px gap) and wraps, so a long
+    // FR/ES title never runs into the timestamp (#433).
+    lv_obj_set_layout(top_row, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(top_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(top_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(top_row, 12, LV_PART_MAIN);
 
     // Color indicator bar on left
     lv_color_t evt_color = event_type_color(evt->type);
     lv_obj_t* indicator = lv_obj_create(top_row);
+    lv_obj_add_flag(indicator, LV_OBJ_FLAG_IGNORE_LAYOUT);
     lv_obj_set_size(indicator, 4, LV_PCT(100));
     lv_obj_align(indicator, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_set_style_bg_color(indicator, evt_color, LV_PART_MAIN);
@@ -683,12 +733,15 @@ static void create_event_row(lv_obj_t* parent, const event_entry_t* evt) {
 
     // Event type icon + name
     char name_buf[96];
-    snprintf(name_buf, sizeof(name_buf), "%s  %s", event_type_icon(evt->type), i18n_get(event_type_to_str_id(evt->type)));
+    snprintf(name_buf, sizeof(name_buf), "%s  %s", event_type_icon(evt->type), i18n_get(event_title_str_id(evt)));
     lv_obj_t* name_lbl = lv_label_create(top_row);
     lv_label_set_text(name_lbl, name_buf);
     lv_obj_set_style_text_font(name_lbl, &montserrat_32_latin, LV_PART_MAIN);
     lv_obj_set_style_text_color(name_lbl, evt_color, LV_PART_MAIN);
-    lv_obj_align(name_lbl, LV_ALIGN_LEFT_MID, 16, 0);
+    lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(name_lbl, 0);
+    lv_obj_set_flex_grow(name_lbl, 1);
+    lv_obj_set_style_pad_left(name_lbl, 16, LV_PART_MAIN);  // clear of the indicator
 
     // Timestamp on the right
     format_event_time(time_buf, sizeof(time_buf), evt);
@@ -696,7 +749,6 @@ static void create_event_row(lv_obj_t* parent, const event_entry_t* evt) {
     lv_label_set_text(time_lbl, time_buf);
     lv_obj_set_style_text_font(time_lbl, &montserrat_24_latin, LV_PART_MAIN);
     lv_obj_set_style_text_color(time_lbl, COLOR_TEXT_DIM, LV_PART_MAIN);
-    lv_obj_align(time_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
 
     // Detail text (mode change, setpoint, error description)
     format_event_detail(detail_buf, sizeof(detail_buf), evt);

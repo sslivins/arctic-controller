@@ -409,7 +409,7 @@ cJSON* createCapabilities()
 
     cJSON* capabilities = cJSON_AddObjectToObject(root, "capabilities");
     cJSON_AddBoolToObject(capabilities, "read_state", true);
-    cJSON_AddBoolToObject(capabilities, "control_power", demo_controls);
+    cJSON_AddBoolToObject(capabilities, "control_power", connected && arctic::unitPowerSupported());
     cJSON_AddBoolToObject(capabilities, "control_mode", mode_control);
     cJSON_AddBoolToObject(
         capabilities, "control_setpoints",

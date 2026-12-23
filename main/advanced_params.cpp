@@ -113,8 +113,20 @@ arctic::AdvWriteResult advanced_param_write(uint8_t ap, int16_t value, bool* bus
 
     const int from = client_value(ap);
 
+    // Passive (LISTEN) mode: nothing would be sent; refuse, change nothing.
+    if (!arctic::controlWritesAvailable()) {
+        ESP_LOGW(TAG, "write AP%u: passive mode, not sent", (unsigned)ap);
+        return AdvWriteResult::OK;  // guardrail passed; *bus_ok stays false
+    }
+
     // Demo mode - accept the (valid) write without touching the bus.
     if (app_prefs_is_demo_mode()) {
+#if CONFIG_TEST_ENDPOINTS
+        if (arctic::controlWritesForcedToFail()) {
+            ESP_LOGW(TAG, "[DEMO] AP%u write refused by a test override", (unsigned)ap);
+            return AdvWriteResult::OK;  // guardrail passed; *bus_ok stays false
+        }
+#endif
         ESP_LOGI(TAG, "[DEMO] AP%u = %d (raw %u, not sent)",
                  (unsigned)ap, value, (unsigned)plan.raw());
         demo_store(ap, plan.raw());
@@ -158,8 +170,20 @@ arctic::AdvWriteResult advanced_param_write_option(uint8_t ap, size_t option_ind
 
     const int from = client_value(ap);
 
+    // Passive (LISTEN) mode: nothing would be sent; refuse, change nothing.
+    if (!arctic::controlWritesAvailable()) {
+        ESP_LOGW(TAG, "write AP%u: passive mode, not sent", (unsigned)ap);
+        return AdvWriteResult::OK;  // guardrail passed; *bus_ok stays false
+    }
+
     // Demo mode - accept the (valid) write without touching the bus.
     if (app_prefs_is_demo_mode()) {
+#if CONFIG_TEST_ENDPOINTS
+        if (arctic::controlWritesForcedToFail()) {
+            ESP_LOGW(TAG, "[DEMO] AP%u write refused by a test override", (unsigned)ap);
+            return AdvWriteResult::OK;  // guardrail passed; *bus_ok stays false
+        }
+#endif
         ESP_LOGI(TAG, "[DEMO] AP%u option %u (raw %u, not sent)",
                  (unsigned)ap, (unsigned)option_index, (unsigned)plan.raw());
         demo_store(ap, plan.raw());

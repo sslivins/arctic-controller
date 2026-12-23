@@ -2321,6 +2321,14 @@ paths:
                     type: boolean
                     description: Whether the unit is powered on
                     example: true
+                  power_control:
+                    type: boolean
+                    description: >-
+                      Whether PUT /api/heatpump/power can switch the unit in
+                      the controller's current setup (connected and power
+                      control available on this unit). The web UI and the
+                      touch screen show power as view-only when false.
+                    example: false
                   mode:
                     type: string
                     enum: [cooling, heating, freeze_protection, mode_3, mode_4, hot_water, hot_water_cooling, unknown]
@@ -2677,6 +2685,182 @@ paths:
 
         '400':
           $ref: '#/components/responses/BadRequest'
+  /api/heatpump/raw-write:
+    put:
+      tags:
+      - HeatPump
+      summary: Write one heat-pump register (diagnostic)
+      description: |
+        Diagnostic escape hatch: one verified fc06 byte write to wire address
+        `addr`, allowed only for addresses 35, 36, 37 and 57, and only while
+        the controller is the bus master. The write goes through the normal
+        bus path and is recorded as a `param_changed` event (`diag`:
+        `register_written`). The worker slot is reserved first, so a 503 means
+        nothing was written. `after` is the register as re-read by a poll of
+        its window that ran after the write (waits 2-3 s); null if no such
+        poll completed in 3 s or the write was not acknowledged. `before` is
+        null when unknown.
+      operationId: putHeatpumpRawWrite
+      x-internal: true
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      requestBody:
+        required: true
+        description: A JSON object with exactly these keys; any other key gets 400 and nothing is written.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [addr, value]
+              properties:
+                addr:
+                  type: integer
+                  enum: [35, 36, 37, 57]
+                value:
+                  type: integer
+                  minimum: 0
+                  maximum: 255
+      responses:
+        '200':
+          description: Write attempted; `ack` says whether the unit acknowledged it
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [addr, before, written, ack, after]
+                properties:
+                  addr:
+                    type: integer
+                  before:
+                    type: integer
+                    nullable: true
+                  written:
+                    type: integer
+                  ack:
+                    type: boolean
+                  after:
+                    type: integer
+                    nullable: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '408':
+          description: Request body not received within 3 s (connection closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: >-
+            Request body too large. A body of up to 4096 bytes that arrives within 3 s is read
+            and discarded, and the connection stays open; a larger, slower or partial body
+            gets the 413 and the connection is closed unread.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Not the bus master, bus TX paused, or another write is in progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Busy, try again shortly
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/heatpump/diag/pause-polling:
+    put:
+      tags:
+      - HeatPump
+      summary: Pause all master bus TX (diagnostic)
+      description: |
+        Stops all bus transmission by the controller (polls and writes) for
+        `seconds`, then resumes on its own. The deadline is held in RAM and
+        checked under the bus mutex before every transaction, so nothing is
+        sent once this returns 200; a reboot clears it. A call while paused
+        may shorten the pause but never extend it (409), so one pause never
+        exceeds 300 s. Logged as `param_changed` events (`diag`:
+        `bus_paused` / `bus_resumed`). Register writes are refused (409)
+        while paused.
+      operationId: putHeatpumpDiagPausePolling
+      x-internal: true
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      requestBody:
+        required: true
+        description: A JSON object with only `seconds`; any other key gets 400 and nothing is paused.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [seconds]
+              properties:
+                seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 300
+      responses:
+        '200':
+          description: Paused
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seconds, deadline_uptime_ms, resume_at]
+                properties:
+                  seconds:
+                    type: integer
+                  deadline_uptime_ms:
+                    type: integer
+                    description: Controller uptime (ms) when TX resumes
+                  resume_at:
+                    type: integer
+                    nullable: true
+                    description: Unix time TX resumes; null if the clock is not set
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '408':
+          description: Request body not received within 3 s (connection closed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: >-
+            Request body too large. A body of up to 4096 bytes that arrives within 3 s is read
+            and discarded, and the connection stays open; a larger, slower or partial body
+            gets the 413 and the connection is closed unread.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            Not the bus master; the call would extend an active pause; or the
+            previous pause has not resumed polling yet (a new pause starts
+            only after the first poll after a resume; retry shortly)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/heatpump/windows:
     get:
       tags:
@@ -2755,6 +2939,8 @@ paths:
       summary: Set power on/off
       description: |
         Turn the heat pump unit on or off. Works in demo mode (logs action but doesn't control real hardware).
+        Check `power_control` in GET /api/heatpump/status first: when it is
+        false the request is refused with 409. A refusal is never a 200.
       operationId: setHeatpumpPower
       security:
       - apiKey: []
@@ -2786,8 +2972,30 @@ paths:
                     type: boolean
                   demo_mode:
                     type: boolean
+        '409':
+          description: >-
+            Power control isn't available on this unit (for example when the
+            controller is the bus master: the power write has not been
+            verified on a real unit; or when it is only listening). The error
+            says what to do instead.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: Power control isn't available on this unit. Use the shut-off switch beside the heat pump, or its circuit breaker.
+        '502':
+          description: The heat pump didn't accept the power command.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: The heat pump didn't accept the power command.
         '503':
-          description: Heat pump not connected
+          description: >-
+            Heat pump not connected. Checked first, so a disconnected unit
+            answers 503 even when power control isn't available (409).
           content:
             application/json:
               schema:
@@ -2829,6 +3037,13 @@ paths:
                     aliases for heating and hot_water_cooling.
                   example: heating
       responses:
+        '502':
+          description: >-
+            The heat pump didn't accept the mode change (NAK or no answer), or it couldn't be sent. Nothing is reported as applied; the next status shows the real mode.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '200':
           description: Mode set
           content:
@@ -2842,6 +3057,16 @@ paths:
                     type: string
                   demo_mode:
                     type: boolean
+        '409':
+          description: >-
+            Not available: the controller is set up to monitor only
+            (not demo mode, not the bus master), so nothing is sent and nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.
         '400':
           description: Invalid mode
           content:
@@ -2893,6 +3118,24 @@ paths:
                   description: Hot water setpoint in °C
                   example: 50
       responses:
+        '502':
+          description: >-
+            The heat pump didn't accept at least one setpoint. The body is the usual result with `success: false` and `error`; other setpoints in the same request may have applied, so read /api/heatpump/status for the real values.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  error:
+                    type: string
+                    example: The heat pump didn't accept the change.
+                  setpoints:
+                    type: object
+                  demo_mode:
+                    type: boolean
         '200':
           description: Setpoints updated
           content:
@@ -2913,6 +3156,16 @@ paths:
                         type: integer
                   demo_mode:
                     type: boolean
+        '409':
+          description: >-
+            Not available: the controller is set up to monitor only
+            (not demo mode, not the bus master), so nothing is sent and nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.
         '400':
           description: No valid setpoints provided
           content:
@@ -3870,6 +4123,13 @@ paths:
                   type: integer
             example: {"flag": true, "magnitude": 1}
       responses:
+        '502':
+          description: >-
+            The heat pump didn't accept the write (NAK or no answer), or it couldn't be sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '200':
           description: Value set successfully
           content:
@@ -3885,6 +4145,16 @@ paths:
                     type: integer
                   demo_mode:
                     type: boolean
+        '409':
+          description: >-
+            Not available: the controller is set up to monitor only
+            (not demo mode, not the bus master), so nothing is sent and nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.
         '400':
           description: Invalid value, out of range, or write refused by guardrail
           content:
@@ -6470,7 +6740,7 @@ components:
             - `ext_sensor_lost`: `(cause << 8) | slot`, slot 0=supply, 1=return; cause 0=other, 1=unreachable, 2=no answer, 3=refused, 4=no reading, 5=replaced
             - `ext_sensor_restored`: `(seconds_down << 8) | slot`
             - `firmware_updated`: `(from << 16) | to`, each version packed as `(major << 12) | (minor << 7) | patch`, 0 if unknown
-            - `param_changed`: `(ap << 24) | (from << 12) | to`, `from` and `to` as signed 12-bit values, -2048 if unknown
+            - `param_changed`: `(ap << 24) | (from << 12) | to`, `from` and `to` as signed 12-bit values, -2048 if unknown. Diagnostic build only: an `ap` byte above 57 marks a diagnostic record, decoded with a `diag` field instead of the parameter fields: `0x80|addr` = `register_written` (`from` = old byte, -2048 if unknown; `to` = written byte `| result << 8`, result 0=ack, 1=write failed, 2=timeout, 3=bad response, 4=unsupported register, 5=nak; decoded as `addr`, `from`, `to`, `result`, `acked`); `0xF0` = `bus_paused` (`to` = seconds requested); `0xF1` = `bus_resumed` (`to` = seconds paused); both decoded as `seconds`.
             - All other events: 0
           example: 0
         from_mode:
@@ -6497,13 +6767,37 @@ components:
             `param_changed`: the old value, in the same space as the advanced
             parameter's `value` (option id for a choice), or null if it could
             not be read.
+            `param_changed` with `diag: register_written`: the register's cached
+            byte before the write, or null if it was unknown.
           example: 50
         to:
           type: integer
           description: |
             `setpoint_changed`: the new setpoint in °C.
             `param_changed`: the new value, same space as `from`.
+            `param_changed` with `diag: register_written`: the byte written.
           example: 45
+        diag:
+          type: string
+          description: |
+            `param_changed` only, and only on records from the admin raw-write /
+            pause-polling diagnostics: `register_written`, `bus_paused` or
+            `bus_resumed`. The parameter fields are then absent.
+          enum: [register_written, bus_paused, bus_resumed]
+        addr:
+          type: integer
+          description: "`diag: register_written` only: the wire address written (@N)."
+          example: 36
+        result:
+          type: string
+          description: "`diag: register_written` only: the write result."
+          enum: [ack, nak, timeout, bad_response, write_failed, unsupported_register]
+        acked:
+          type: boolean
+          description: "`diag: register_written` only: whether the unit ACKed the write."
+        seconds:
+          type: integer
+          description: "`diag: bus_paused`: seconds requested; `bus_resumed`: seconds paused."
         param:
           type: string
           description: |

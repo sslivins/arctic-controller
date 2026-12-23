@@ -20,6 +20,7 @@ library, those files are pure platform glue and carry no wire knowledge.
 """
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,26 @@ FORBIDDEN_RAW_REGISTER_PLUMBING = re.compile(
 FORBIDDEN_REGISTER_IO = re.compile(
     r"\breadRegister\b|\bwriteRegister\b|\bwrite_register\b"
 )
+# The one sanctioned register-addressed write path: the admin, allowlisted
+# PUT /api/heatpump/raw-write (#433, the HP2 lockout runbook). The address is
+# user-supplied and validated against a 4-entry allowlist in raw_write_diag.h;
+# the controller still carries no register map and names no register (#121,
+# #124). Each entry is (file, enclosing function, exact text): the text must
+# appear exactly once in the file, inside that function, so the exemption
+# cannot widen to another call site, another function or another file.
+SANCTIONED_REGISTER_IO = (
+    # The handler's one call into the bus task.
+    ("main/api_server.cpp", "heatpump_raw_write_handler",
+     "macon_master::write_register(addr, value, &p->window_ok_at_write)"),
+    # The bus-task wrapper: its definition and its one call into the library.
+    ("main/tuya/macon_master.cpp", "write_register",
+     "arctic::MaconResult write_register(uint16_t addr, uint8_t value, uint32_t *window_ok_at_write)"),
+    ("main/tuya/macon_master.cpp", "write_register",
+     "s_master->write_register(addr, value)"),
+    # Its declaration.
+    ("main/tuya/macon_master_iface.h", None,
+     "arctic::MaconResult write_register(uint16_t addr, uint8_t value, uint32_t* window_ok_at_write);"),
+)
 
 # The arctic-macon library's public headers.
 MACON_INCLUDE = ROOT / "components" / "arctic-macon" / "include"
@@ -105,6 +126,11 @@ def _controller_sources():
         if path.name in EXCLUDED_FILES:
             continue
         yield path
+
+
+def _line_has(violation, needle):
+    path, line, _ = violation.split(":", 2)
+    return needle in (ROOT / path).read_text(encoding="utf-8").splitlines()[int(line) - 1]
 
 
 def _scan(pattern):
@@ -162,14 +188,103 @@ def test_controller_has_no_advanced_param_wire_metadata():
     )
 
 
+def _function_span(lines, name):
+    """(first, last) 1-based line numbers of the top-level C++ function `name`:
+    its definition line (column 0, `name(` on it, not a declaration) through
+    the closing brace at column 0."""
+    def_re = re.compile(r"^[A-Za-z].*\b" + re.escape(name) + r"\s*\(")
+    starts = [i for i, ln in enumerate(lines)
+              if def_re.match(ln) and not ln.rstrip().endswith(";")]
+    assert len(starts) == 1, f"expected one definition of {name}(), found {len(starts)}"
+    for j in range(starts[0] + 1, len(lines)):
+        if lines[j].startswith("}"):
+            return starts[0] + 1, j + 1
+    raise AssertionError(f"no closing brace for {name}()")
+
+
+def _sanctioned_spans():
+    """{file: [(start, end)]} character spans exempted from the register-IO
+    gate: exactly the sanctioned text, not the rest of its line."""
+    allowed = {}
+    for rel, func, text in SANCTIONED_REGISTER_IO:
+        src = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        count = src.count(text)
+        assert count == 1, (
+            f"sanctioned register write {text!r} must appear exactly once in {rel}, "
+            f"found {count}")
+        start = src.index(text)
+        if func is not None:
+            first, last = _function_span(src.splitlines(), func)
+            line = src.count("\n", 0, start) + 1
+            assert first <= line <= last, (
+                f"sanctioned register write in {rel} moved out of {func}()")
+        allowed.setdefault(rel, []).append((start, start + len(text)))
+    return allowed
+
+
+def _register_io_violations():
+    allowed = _sanctioned_spans()
+    out = []
+    for path in _controller_sources():
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for m in FORBIDDEN_REGISTER_IO.finditer(text):
+            if any(s <= m.start() and m.end() <= e for s, e in allowed.get(rel, [])):
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            out.append(f"{rel}:{line}: {m.group(0)}")
+    return out
+
+
 def test_controller_has_no_register_addressed_io():
-    violations = _scan(FORBIDDEN_REGISTER_IO)
+    violations = _register_io_violations()
     assert not violations, (
         "main/ must not read or write the bus by register address "
         "(readRegister / writeRegister / write_register). Use "
-        "readAdvancedParam / writeAdvancedParam with an AdvWritePlan:\n"
+        "readAdvancedParam / writeAdvancedParam with an AdvWritePlan. The only "
+        "exemption is the admin raw-write path in SANCTIONED_REGISTER_IO:\n"
         + "\n".join(violations)
     )
+
+
+def test_register_io_exemption_cannot_widen(tmp_path, monkeypatch):
+    """A second write_register call, even in an exempt file or function, must
+    still fail the gate; so must the sanctioned call moved to another function."""
+    real_root = ROOT
+    for rel in {r for r, _, _ in SANCTIONED_REGISTER_IO} | {"main/heatpump_controller.cpp"}:
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text((real_root / rel).read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    monkeypatch.setattr(sys.modules[__name__], "MAIN", tmp_path / "main")
+    assert _register_io_violations() == []  # the copied tree is clean
+
+    # 1. A second call inside the exempt handler.
+    api = tmp_path / "main/api_server.cpp"
+    orig = api.read_text(encoding="utf-8")
+    call = "macon_master::write_register(addr, value, &p->window_ok_at_write)"
+    api.write_text(orig.replace(call, call + "; macon_master::write_register(1, 2, nullptr)"),
+                   encoding="utf-8")
+    assert _register_io_violations()
+
+    # 2. A duplicate of the exact sanctioned text elsewhere in the same file.
+    api.write_text(orig + "\nstatic void other() { " + call + "; }\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="exactly once"):
+        _register_io_violations()
+
+    # 3. The sanctioned call moved out of its function.
+    api.write_text(orig.replace("heatpump_raw_write_handler(httpd_req_t* req)\n{",
+                                "heatpump_raw_write_handler(httpd_req_t* req)\n{\n}\n"
+                                "static esp_err_t moved(httpd_req_t* req)\n{", 1),
+                   encoding="utf-8")
+    with pytest.raises(AssertionError, match="moved out of"):
+        _register_io_violations()
+    api.write_text(orig, encoding="utf-8")
+
+    # 4. Any other file.
+    hc = tmp_path / "main/heatpump_controller.cpp"
+    hc.write_text(hc.read_text(encoding="utf-8") + "\n// writeRegister(1, 2);\n", encoding="utf-8")
+    assert _register_io_violations()
 
 
 def test_controller_has_no_raw_register_plumbing():

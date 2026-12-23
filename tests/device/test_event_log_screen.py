@@ -503,3 +503,95 @@ class TestEventLogApiClear:
 
         assert device.wait_for_widget(tag="event_log_empty", timeout=5.0), \
             "Empty-state label not found after API clear"
+
+
+# =========================================================================
+# Diagnostic raw-write / bus-pause records (#433)
+# =========================================================================
+
+def _event_type_id(name: str) -> int:
+    """Numeric id of an event_type_t enumerator, read from main/event_log.h."""
+    import pathlib
+    import re
+    header = (pathlib.Path(__file__).resolve().parents[2] / "main" / "event_log.h").read_text()
+    body = re.search(r"typedef enum\s*\{(.*?)\}\s*event_type_t;", header, re.S).group(1)
+    names = re.findall(r"^\s*(EVENT_[A-Z0-9_]+)\s*(?:=\s*0\s*)?,", body, re.M)
+    return names.index(name)
+
+
+def _diag_payload(ap: int, frm: int, to: int) -> int:
+    return (ap << 24) | ((frm & 0xFFF) << 12) | (to & 0xFFF)
+
+
+class TestDiagEventLabels:
+    """Raw-write and bus-pause records are param_changed with a reserved AP
+    byte. The touch screen must title them "Diagnostic Write" / "Communication
+    Paused" / "Communication Resumed" (result in words on the detail line), not
+    "Parameter Changed" with an AP164 detail."""
+
+    def test_diag_events_have_their_own_titles(self, device: DeviceClient):
+        import struct
+        import time as _time
+        pc = _event_type_id("EVENT_PARAM_CHANGED")
+        now = int(_time.time())
+        records = [
+            (now - 3, 1, pc, _diag_payload(0xF0, 0, 20)),          # bus paused 20 s
+            (now - 2, 1, pc, _diag_payload(0x80 | 36, 129, 1)),    # @36 129 -> 1, ack
+            (now - 1, 1, pc, _diag_payload(0xF1, 0, 20)),          # bus resumed after 20 s
+        ]
+        body = b"".join(struct.pack("<IIII", *r) for r in records)
+        r = device.session.post(f"{device.base_url}/api/test/seed-history?kind=events",
+                                data=body, timeout=10,
+                                headers={"Content-Type": "application/octet-stream"})
+        assert r.status_code == 200, r.text
+
+        api = device.session.get(f"{device.base_url}/api/events?limit=3", timeout=10).json()
+        assert [e.get("diag") for e in api["events"]] == \
+            ["bus_resumed", "register_written", "bus_paused"]
+        written = api["events"][1]
+        assert (written["addr"], written["from"], written["to"], written["result"]) == \
+            (36, 129, 1, "ack")
+
+        _open_event_log(device)
+
+        def texts():
+            return [w.text_en or w.text or "" for w in device.widgets]
+
+        device.wait_until("diag event titles rendered",
+                          lambda: any("Diagnostic Write" in t for t in texts()))
+        shown = texts()
+        assert any("Communication Paused" in t for t in shown), shown
+        assert any("Communication Resumed" in t for t in shown), shown
+        assert any("Register 36: 129 \u2192 1, accepted" in t for t in shown), shown
+        assert any("For 20 s" in t for t in shown), shown
+        assert any("After 20 s" in t for t in shown), shown
+        assert not any("Parameter Changed" in t for t in shown), shown
+        _close_event_log(device)
+
+    def test_long_title_wraps_clear_of_the_time(self, device: DeviceClient):
+        """FR "Communication suspendue" used to run into the timestamp: the
+        title label now ends at least 12 px before the time label."""
+        import re
+        import struct
+        import time as _time
+        pc = _event_type_id("EVENT_PARAM_CHANGED")
+        body = struct.pack("<IIII", int(_time.time()), 1, pc, _diag_payload(0xF0, 0, 20))
+        r = device.session.post(f"{device.base_url}/api/test/seed-history?kind=events",
+                                data=body, timeout=10,
+                                headers={"Content-Type": "application/octet-stream"})
+        assert r.status_code == 200, r.text
+        device.update_preferences(language="fr")
+        try:
+            _open_event_log(device)
+            device.wait_until("FR diag title rendered", lambda: any(
+                "Communication suspendue" in (w.text or "") for w in device.widgets))
+            ws = device.widgets
+            title = next(w for w in ws if "Communication suspendue" in (w.text or ""))
+            times = [w for w in ws if w.type == "label" and w is not title
+                     and abs((w.y + w.h / 2) - (title.y + title.h / 2)) < title.h
+                     and w.x > title.x and re.search(r"\d:\d\d", w.text or "")]
+            assert times, "timestamp label not found next to the title"
+            assert title.x + title.w + 12 <= times[0].x, (title, times[0])
+            _close_event_log(device)
+        finally:
+            device.update_preferences(language="en")

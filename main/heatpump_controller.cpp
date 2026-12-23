@@ -28,6 +28,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include <math.h>
+#include <atomic>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
@@ -832,6 +833,13 @@ uint16_t getRawRegisters(uint16_t* out, uint16_t max_count, uint16_t* base_out) 
     return n;
 }
 
+bool getRawRegister(uint16_t addr, uint16_t* out) {
+    imageLock();
+    const bool ok = s_image.get_register(addr, out);
+    imageUnlock();
+    return ok;
+}
+
 MaconListenerStats getListenerStats() {
     imageLock();
     MaconListenerStats s = s_listener.stats();
@@ -1350,7 +1358,63 @@ bool takeAveragePerformance(uint16_t* heat_w, uint16_t* cop_x100) {
 // Control Functions
 // ============================================================================
 
+#if CONFIG_TEST_ENDPOINTS
+static std::atomic<bool> s_test_power_unsupported{false};
+static std::atomic<bool> s_test_writes_fail{false};
+static std::atomic<bool> s_test_force_passive{false};
+
+void setControlTestOverrides(int power_unsupported, int writes_fail, int force_passive) {
+    if (power_unsupported >= 0) s_test_power_unsupported.store(power_unsupported != 0);
+    if (writes_fail >= 0) s_test_writes_fail.store(writes_fail != 0);
+    if (force_passive >= 0) s_test_force_passive.store(force_passive != 0);
+}
+
+bool controlWritesForcedToFail() { return s_test_writes_fail.load(); }
+
+// Test firmware: make a control write fail the way a NAK or timeout would.
+#define TEST_WRITE_REFUSED(what)                                             \
+    do {                                                                    \
+        if (s_test_writes_fail.load()) {                                    \
+            ESP_LOGW(TAG, "%s write refused by a test override", what);     \
+            return false;                                                   \
+        }                                                                   \
+    } while (0)
+#else
+#define TEST_WRITE_REFUSED(what) do { } while (0)
+#endif
+
+bool controlWritesAvailable() {
+#if CONFIG_TEST_ENDPOINTS
+    if (s_test_force_passive.load()) return false;
+#endif
+    return isDemoMode() || macon_master::is_active();
+}
+
+// Passive (LISTEN) mode transmits nothing: refuse instead of changing only the
+// local image and reporting success (#433).
+#define PASSIVE_REFUSED(what)                                                \
+    do {                                                                    \
+        if (!controlWritesAvailable()) {                                    \
+            ESP_LOGW(TAG, "%s not sent: passive mode (not demo, not bus master)", what); \
+            return false;                                                   \
+        }                                                                   \
+    } while (0)
+
+bool unitPowerSupported() {
+#if CONFIG_TEST_ENDPOINTS
+    if (s_test_power_unsupported.load()) return false;
+#endif
+    // Only demo mode can switch the unit today: the fc06 power write has never
+    // been verified against a real mainboard, and LISTEN mode never transmits.
+    return controlWritesAvailable() && isDemoMode();
+}
+
 bool setUnitPower(bool on) {
+#if CONFIG_TEST_ENDPOINTS
+    if (s_test_power_unsupported.load()) return false;
+#endif
+    TEST_WRITE_REFUSED("Unit power");
+    PASSIVE_REFUSED("Unit power");
     if (macon_master::is_active()) {
         ESP_LOGW(TAG, "Unit power write unsupported in Tuya master mode (no verified fc06 mapping)");
         return false;
@@ -1373,6 +1437,8 @@ bool setWorkingMode(WorkingMode mode) {
     // Translate the controller's WorkingMode to the library's MaconWorkingMode
     // via an explicit mapping; the controller never touches the wire encoding.
     const MaconWorkingMode macon_mode = to_macon_working_mode(mode);
+    TEST_WRITE_REFUSED("Working mode");
+    PASSIVE_REFUSED("Working mode");
     if (macon_master::is_active()) {
         if (!macon_master::set_working_mode(macon_mode)) {
             return false;
@@ -1390,6 +1456,8 @@ bool setWorkingMode(WorkingMode mode) {
 bool setCoolingSetpoint(int16_t temp) {
     // Enforce the library-owned range (the mainboard enforces none of its own).
     temp = static_cast<int16_t>(clamp_setpoint(SetpointKind::Cooling, temp));
+    TEST_WRITE_REFUSED("Cooling setpoint");
+    PASSIVE_REFUSED("Cooling setpoint");
     if (macon_master::is_active()) {
         // Route through the shared-library MaconLink (fc06 write + ACK).
         if (macon_master::set_cooling_setpoint((int)temp)) {
@@ -1410,6 +1478,8 @@ bool setCoolingSetpoint(int16_t temp) {
 
 bool setHeatingSetpoint(int16_t temp) {
     temp = static_cast<int16_t>(clamp_setpoint(SetpointKind::Heating, temp));
+    TEST_WRITE_REFUSED("Heating setpoint");
+    PASSIVE_REFUSED("Heating setpoint");
     if (macon_master::is_active()) {
         if (macon_master::set_heating_setpoint((int)temp)) {
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
@@ -1429,6 +1499,8 @@ bool setHeatingSetpoint(int16_t temp) {
 
 bool setHotWaterSetpoint(int16_t temp) {
     temp = static_cast<int16_t>(clamp_setpoint(SetpointKind::HotWater, temp));
+    TEST_WRITE_REFUSED("HotWater setpoint");
+    PASSIVE_REFUSED("HotWater setpoint");
     if (macon_master::is_active()) {
         if (macon_master::set_hot_water_setpoint((int)temp)) {
             xSemaphoreTake(s_state_mutex, portMAX_DELAY);
@@ -1451,6 +1523,8 @@ bool writeAdvancedParam(const AdvWritePlan& plan) {
         ESP_LOGE(TAG, "Refusing invalid AP write plan");
         return false;
     }
+    TEST_WRITE_REFUSED("Advanced parameter");
+    PASSIVE_REFUSED("Advanced parameter");
     if (macon_master::is_active()) {
         return macon_master::write_advanced(plan);
     }

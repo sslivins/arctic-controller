@@ -29,6 +29,8 @@
 #include "macon_link.h"             // arctic::MaconResult / macon_result_name
 #include "macon_advanced_params.h"  // arctic::AdvWritePlan
 #include "heatpump_controller.h"    // arctic::liveIngestSink / liveIngestBeginCycle / liveIngestEndCycle
+#include "event_log.h"              // EVENT_PARAM_CHANGED (diagnostic pause/resume)
+#include "raw_write_diag.h"         // diagnostic event payloads, pause decision
 
 static const char *TAG = "macon_master";
 
@@ -66,6 +68,15 @@ static std::atomic<bool>        s_active{false};
 static std::atomic<bool>        s_shutdown{false};
 static bool                     s_initialized = false;
 static std::atomic<bool>        s_blocked{false};
+// Diagnostic TX pause deadline (esp_timer us); 0 or past = not paused. RAM only.
+// Written only under the bus mutex, and checked under it before every
+// transaction, so nothing transmits once pause_tx() has returned.
+static std::atomic<int64_t>     s_pause_until_us{0};
+static std::atomic<int64_t>     s_pause_started_us{0};
+// Set (under the bus mutex) when a pause starts; cleared under the bus mutex by
+// the first poll transmitted after the deadline. While set, pause_tx() refuses
+// a new pause once the deadline has passed (NotResumed).
+static std::atomic<bool>        s_pause_resume_pending{false};
 
 // Diagnostics snapshot, published by the poll task / write paths and read by
 // HTTP handlers. Guarded by a spinlock (never held across bus I/O).
@@ -73,7 +84,8 @@ static portMUX_TYPE             s_stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static BusStats                 s_stats;
 
 // Caller holds the bus mutex (the library stats are only touched under it).
-static void publish_poll_stats(bool polled_ok)
+// `window` is the poll window index (0 = @0..49, 1 = @50..57).
+static void publish_poll_stats(bool polled_ok, int window)
 {
     const arctic::MaconPollStats poll = s_master->poll_stats();
     const int64_t now_ms = esp_timer_get_time() / 1000;
@@ -82,8 +94,20 @@ static void publish_poll_stats(bool polled_ok)
     if (polled_ok) {
         s_stats.has_last_ok = true;
         s_stats.last_ok_uptime_ms = now_ms;
+        ++s_stats.window_ok[window];
     }
     taskEXIT_CRITICAL(&s_stats_lock);
+}
+
+int window_for_addr(uint16_t addr)
+{
+    return addr < 50 ? 0 : 1;
+}
+
+// Caller holds the bus mutex.
+static bool paused_locked()
+{
+    return esp_timer_get_time() < s_pause_until_us.load();
 }
 
 static void note_write(bool ok)
@@ -119,23 +143,53 @@ bool is_blocked_by_other_master()
 static void poll_task(void *)
 {
     ESP_LOGI(TAG, "Active-master poll task started");
+    bool paused = false;
     for (;;) {
+        // Diagnostic pause: the deadline is checked under the bus mutex before
+        // each transaction, and the resume (the first poll transmitted after
+        // the deadline) is recorded under the same mutex, so pause_tx() sees
+        // a consistent state. No timer or handler state is involved.
+        bool skipped = false;
+        bool resumed = false;
+        uint32_t resumed_secs = 0;
         if (s_bus_mutex && s_master) {
             // Each poll cycle is bracketed by the controller's image-lock so the
             // library sink can ingest decoded windows internally; the bus mutex
             // is released between polls so a UI/REST write waits at most one
             // in-flight transaction.
-            xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
-            arctic::liveIngestBeginCycle();
-            publish_poll_stats(s_master->poll_holding());
-            arctic::liveIngestEndCycle();
-            xSemaphoreGive(s_bus_mutex);
-
-            xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
-            arctic::liveIngestBeginCycle();
-            publish_poll_stats(s_master->poll_telemetry());
-            arctic::liveIngestEndCycle();
-            xSemaphoreGive(s_bus_mutex);
+            for (int w = 1; w >= 0; --w) {   // @50..57 first, then @0..49 (as before)
+                xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
+                if (paused_locked()) {
+                    xSemaphoreGive(s_bus_mutex);
+                    skipped = true;
+                    break;
+                }
+                arctic::liveIngestBeginCycle();
+                const bool ok = (w == 1) ? s_master->poll_holding() : s_master->poll_telemetry();
+                publish_poll_stats(ok, w);
+                arctic::liveIngestEndCycle();
+                if (s_pause_resume_pending.load()) {
+                    // First transaction since the pause deadline: TX resumed.
+                    s_pause_resume_pending.store(false);
+                    resumed = true;
+                    const int64_t secs_us = s_pause_until_us.load() - s_pause_started_us.load();
+                    resumed_secs = (uint32_t)((secs_us + 500000) / 1000000);
+                }
+                xSemaphoreGive(s_bus_mutex);
+            }
+        }
+        if (resumed) {
+            paused = false;
+            ESP_LOGW(TAG, "Bus TX resumed after %u s (diagnostic pause)", (unsigned)resumed_secs);
+            event_log_record(EVENT_PARAM_CHANGED, raw_write_diag::resume_payload(resumed_secs));
+        }
+        if (skipped) {
+            if (!paused) {
+                paused = true;
+                ESP_LOGW(TAG, "Bus TX paused (diagnostic)");
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
         }
         vTaskDelay(pdMS_TO_TICKS(POLL_INTERVAL_MS));
     }
@@ -215,11 +269,52 @@ static bool acquire_for_write(const char *what)
     }
     if (!s_shutdown.load()) {
         xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
-        if (!s_shutdown.load()) return true;
+        if (!s_shutdown.load() && !paused_locked()) return true;
         xSemaphoreGive(s_bus_mutex);
     }
-    ESP_LOGW(TAG, "%s write rejected: reboot pending", what);
+    ESP_LOGW(TAG, "%s write rejected: reboot pending or bus TX paused", what);
     return false;
+}
+
+PauseResult pause_tx(uint32_t seconds, int64_t *until_out)
+{
+    if (!s_active.load() || s_bus_mutex == nullptr) return PauseResult::NotActive;
+    // Under the bus mutex: any in-flight transaction finishes first, and every
+    // later one re-checks the deadline under the same mutex.
+    xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
+    const int64_t now = esp_timer_get_time();
+    const int64_t current = s_pause_until_us.load();
+    const raw_write_diag::PauseDecision d =
+        raw_write_diag::pause_decide(now, current, s_pause_resume_pending.load(), seconds);
+    PauseResult r = PauseResult::Started;
+    if (d == raw_write_diag::PauseDecision::RejectExtend) {
+        r = PauseResult::WouldExtend;
+        *until_out = current;
+    } else if (d == raw_write_diag::PauseDecision::RejectNotResumed) {
+        r = PauseResult::NotResumed;
+        *until_out = current;
+    } else {
+        const int64_t until = now + (int64_t)seconds * 1000000;
+        if (d == raw_write_diag::PauseDecision::Start) {
+            s_pause_started_us.store(now);
+            s_pause_resume_pending.store(true);
+        } else {
+            r = PauseResult::Shortened;
+        }
+        s_pause_until_us.store(until);
+        *until_out = until;
+    }
+    xSemaphoreGive(s_bus_mutex);
+    ESP_LOGW(TAG, "Bus TX pause %u s: %s", (unsigned)seconds,
+             r == PauseResult::WouldExtend ? "rejected (would extend)" :
+             r == PauseResult::NotResumed ? "rejected (TX not resumed yet)" :
+             r == PauseResult::Shortened ? "shortened" : "started");
+    return r;
+}
+
+bool tx_paused()
+{
+    return esp_timer_get_time() < s_pause_until_us.load();
 }
 
 // Serialise a verified setpoint write through the bus mutex, then log the
@@ -284,6 +379,26 @@ bool write_advanced(const arctic::AdvWritePlan& plan)
     ESP_LOGW(TAG, "AP%u write failed: %s",
              (unsigned)plan.ap(), arctic::macon_result_name(r));
     return false;
+}
+
+arctic::MaconResult write_register(uint16_t addr, uint8_t value, uint32_t *window_ok_at_write)
+{
+    if (!acquire_for_write("register")) return arctic::MaconResult::WriteFailed;
+    const arctic::MaconResult r = s_master->write_register(addr, value);
+    // Still under the bus mutex: any later success of this window is a poll
+    // that started after the write.
+    taskENTER_CRITICAL(&s_stats_lock);
+    *window_ok_at_write = s_stats.window_ok[window_for_addr(addr)];
+    taskEXIT_CRITICAL(&s_stats_lock);
+    xSemaphoreGive(s_bus_mutex);
+    note_write(r == arctic::MaconResult::Ok);
+
+    if (r == arctic::MaconResult::Ok) {
+        ESP_LOGW(TAG, "@%u -> %u (ACKed, diagnostic write)", (unsigned)addr, (unsigned)value);
+    } else {
+        ESP_LOGW(TAG, "@%u write failed: %s", (unsigned)addr, arctic::macon_result_name(r));
+    }
+    return r;
 }
 
 void begin_shutdown()

@@ -75,6 +75,7 @@ static struct {
     lv_obj_t* power_btn = nullptr;
     lv_obj_t* power_btn_label = nullptr;
     lv_obj_t* power_hold_bar = nullptr;
+    lv_obj_t* power_unavailable_note = nullptr;  // shown when power control isn't available
     lv_timer_t* power_update_timer = nullptr;
     lv_timer_t* power_hold_timer = nullptr;
     uint32_t power_hold_start = 0;
@@ -238,11 +239,37 @@ static void set_demo_setpoint(int setpoint_type, int16_t value) {
     s_demo_setpoints[setpoint_type] = value;
 }
 
-// Helper: show error popup for write failures
-static void show_settings_write_error(const char* message) {
-    lv_obj_t* dialog = ui_dialog_create(
-        i18n_get(STR_HP_COMMUNICATION_ERROR), message);
+// Helper: show error popup for write failures. "Communication Error" is for
+// real bus/connection failures; a refusal uses "Change not applied".
+static void show_settings_write_error(const char* message,
+                                      string_id_t title = STR_HP_COMMUNICATION_ERROR) {
+    lv_obj_t* dialog = ui_dialog_create(i18n_get(title), message);
     ui_dialog_add_action(dialog, i18n_get(STR_CLOSE), "hp_error_close",
+                         UI_DIALOG_ACTION_PRIMARY, ui_dialog_dismiss_cb);
+}
+
+// A connected write that did not take effect: the unit refused it, or this
+// controller is passive (LISTEN) and sends nothing.
+static void show_write_rejected() {
+    show_settings_write_error(i18n_get(arctic::controlWritesAvailable() ? STR_HP_WRITE_REJECTED
+                                                                        : STR_HP_CHANGES_UNAVAILABLE),
+                              STR_HP_CHANGE_NOT_APPLIED);
+}
+
+// Power control isn't available on this unit: repeat the note in a dialog.
+static void show_power_unavailable_dialog() {
+    lv_obj_t* dialog = ui_dialog_create(
+        i18n_get(STR_HP_POWER_CTRL_UNAVAIL_TITLE), i18n_get(STR_HP_POWER_CTRL_UNAVAIL_NOTE));
+    ui_dialog_add_action(dialog, i18n_get(STR_CLOSE), "hp_power_unavailable_close",
+                         UI_DIALOG_ACTION_PRIMARY, ui_dialog_dismiss_cb);
+}
+
+// A power write failed: say so, never pretend it worked.
+static void show_power_failed_dialog(bool turning_on) {
+    lv_obj_t* dialog = ui_dialog_create(
+        i18n_get(turning_on ? STR_HP_POWER_ON_FAILED : STR_HP_POWER_OFF_FAILED),
+        i18n_get(STR_HP_POWER_FAILED_BODY));
+    ui_dialog_add_action(dialog, i18n_get(STR_CLOSE), "hp_power_failed_close",
                          UI_DIALOG_ACTION_PRIMARY, ui_dialog_dismiss_cb);
 }
 
@@ -271,8 +298,27 @@ static void update_power_btn_appearance(bool power_on) {
             lv_bar_set_value(state.power_hold_bar, 0, LV_ANIM_OFF);
             lv_obj_add_flag(state.power_hold_bar, LV_OBJ_FLAG_HIDDEN);
         }
+        if (state.power_unavailable_note) lv_obj_add_flag(state.power_unavailable_note, LV_OBJ_FLAG_HIDDEN);
         return;
     }
+
+    // Connected, but this unit can't be switched from here (#433): a view-only
+    // status with the reason under it. The state shown is real, so full text.
+    if (!arctic::unitPowerSupported()) {
+        lv_obj_set_style_bg_color(state.power_btn, COLOR_CARD_BG, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(state.power_btn, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_style_border_width(state.power_btn, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(state.power_btn, COLOR_CARD_BORDER, LV_PART_MAIN);
+        lv_label_set_text(state.power_btn_label, i18n_get(power_on ? STR_HP_POWER_ON : STR_HP_POWER_OFF));
+        lv_obj_set_style_text_color(state.power_btn_label, COLOR_TEXT, LV_PART_MAIN);
+        if (state.power_hold_bar) {
+            lv_bar_set_value(state.power_hold_bar, 0, LV_ANIM_OFF);
+            lv_obj_add_flag(state.power_hold_bar, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (state.power_unavailable_note) lv_obj_remove_flag(state.power_unavailable_note, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    if (state.power_unavailable_note) lv_obj_add_flag(state.power_unavailable_note, LV_OBJ_FLAG_HIDDEN);
 
     // Connected (or demo): restore full-opacity coloured button.
     lv_obj_set_style_bg_opa(state.power_btn, LV_OPA_COVER, LV_PART_MAIN);
@@ -362,8 +408,12 @@ static void power_hold_timer_cb(lv_timer_t* timer) {
             lv_timer_del(state.power_hold_timer);
             state.power_hold_timer = nullptr;
         }
-        arctic::setUnitPower(false);
-        update_power_btn_appearance(false);
+        if (arctic::setUnitPower(false)) {
+            update_power_btn_appearance(false);
+        } else {
+            update_power_btn_appearance(arctic::getState().unit_on);
+            show_power_failed_dialog(false);
+        }
     }
 }
 
@@ -375,6 +425,9 @@ static void power_btn_event_cb(lv_event_t* e) {
         
         if (!hp.connected && !app_prefs_is_demo_mode()) {
             return;  // Will show error on CLICKED
+        }
+        if (!arctic::unitPowerSupported()) {
+            return;  // View-only: the tap explains why on CLICKED, no hold.
         }
         
         if (hp.unit_on) {
@@ -412,10 +465,20 @@ static void power_btn_event_cb(lv_event_t* e) {
         if (!hp.connected && !app_prefs_is_demo_mode()) {
             return;  // Button is shown disabled/neutral while disconnected — no-op.
         }
+        if (!arctic::unitPowerSupported()) {
+            show_power_unavailable_dialog();
+            return;
+        }
         
         if (!hp.unit_on) {
-            arctic::setUnitPower(true);
-            update_power_btn_appearance(true);
+            // Only the real state is shown: on failure the button stays as it
+            // was and a dialog says the command didn't go through.
+            if (arctic::setUnitPower(true)) {
+                update_power_btn_appearance(true);
+            } else {
+                update_power_btn_appearance(arctic::getState().unit_on);
+                show_power_failed_dialog(true);
+            }
         }
     }
 }
@@ -560,7 +623,7 @@ static void mode_btn_event_cb(lv_event_t* e) {
         update_mode_btn_styles(idx);
         ESP_LOGI(TAG, "Mode changed to %s", arctic::workingModeToString(s_mode_values[idx]));
     } else {
-        show_settings_write_error("Failed to set operating mode");
+        show_write_rejected();
     }
 }
 
@@ -1009,7 +1072,10 @@ static void edit_save_cb(lv_event_t* e) {
         } else {
             ESP_LOGE(TAG, "Failed to save AP%u: %s", (unsigned)ap,
                      arctic::adv_write_result_name(r));
-            show_settings_write_error(i18n_get(STR_HP_CANNOT_SAVE));
+            // Connected but refused is not "not connected": say what happened.
+            arctic::HeatPumpState hp_now = arctic::getState();
+            if (hp_now.connected) show_write_rejected();
+            else show_settings_write_error(i18n_get(STR_HP_CANNOT_SAVE));
         }
         hide_edit_dialog();
         return;
@@ -1022,13 +1088,7 @@ static void edit_save_cb(lv_event_t* e) {
         arctic::HeatPumpState hp = arctic::getState();
         bool success = false;
         
-        if (app_prefs_is_demo_mode()) {
-            // Demo mode - store in memory
-            ESP_LOGI(TAG, "[DEMO] Storing setpoint %d = %d°C (from %.0f display units)", 
-                     state.current_setpoint_type, celsius_val, state.edit_value);
-            set_demo_setpoint(state.current_setpoint_type, celsius_val);
-            success = true;
-        } else if (!hp.connected) {
+        if (!hp.connected && !app_prefs_is_demo_mode()) {
             // Disconnected - show error
             show_settings_write_error(i18n_get(STR_HP_CANNOT_SAVE_SETPOINT));
             hide_edit_dialog();
@@ -1038,6 +1098,10 @@ static void edit_save_cb(lv_event_t* e) {
                 case 0: success = arctic::setCoolingSetpoint(celsius_val); break;
                 case 1: success = arctic::setHeatingSetpoint(celsius_val); break;
                 case 2: success = arctic::setHotWaterSetpoint(celsius_val); break;
+            }
+            // Demo mode also keeps the screen's own copy, as before.
+            if (success && app_prefs_is_demo_mode()) {
+                set_demo_setpoint(state.current_setpoint_type, celsius_val);
             }
         }
         
@@ -1058,7 +1122,9 @@ static void edit_save_cb(lv_event_t* e) {
                 lv_label_set_text(*label_ptr, buf);
             }
         } else {
+            // Never silent: the label keeps the real value and a dialog says why.
             ESP_LOGE(TAG, "Failed to save setpoint %d", state.current_setpoint_type);
+            show_write_rejected();
         }
         
         hide_edit_dialog();
@@ -1700,7 +1766,9 @@ static void ap_trigger_run_cb(lv_event_t* e) {
     if (r != arctic::AdvWriteResult::OK || !bus_ok) {
         ESP_LOGE(TAG, "Trigger AP%u failed: %s", (unsigned)ap,
                  arctic::adv_write_result_name(r));
-        show_settings_write_error(i18n_get(STR_HP_CANNOT_SAVE));
+        arctic::HeatPumpState hp_now = arctic::getState();
+        if (hp_now.connected) show_write_rejected();
+        else show_settings_write_error(i18n_get(STR_HP_CANNOT_SAVE));
     } else {
         ESP_LOGI(TAG, "Triggered AP%u (momentary command)", (unsigned)ap);
     }
@@ -1809,6 +1877,20 @@ void heatpump_control_create_in(lv_obj_t* parent) {
     lv_obj_set_style_text_font(state.power_btn_label, UI_FONT_HEADER, LV_PART_MAIN);
     lv_obj_set_style_text_color(state.power_btn_label, COLOR_TEXT, LV_PART_MAIN);
     lv_obj_align(state.power_btn_label, LV_ALIGN_CENTER, 0, -4);
+    lv_obj_set_user_data(state.power_btn, (void*)"power_btn");
+
+    // Shown under the button when this unit can't be switched on/off from here.
+    state.power_unavailable_note = lv_label_create(state.scroll_container);
+    lv_label_set_text(state.power_unavailable_note, i18n_get(STR_HP_POWER_CTRL_UNAVAIL_NOTE));
+    lv_obj_set_width(state.power_unavailable_note, LV_PCT(100));
+    lv_label_set_long_mode(state.power_unavailable_note, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(state.power_unavailable_note, UI_FONT_BODY, LV_PART_MAIN);
+    lv_obj_set_style_text_color(state.power_unavailable_note, COLOR_TEXT_DIM, LV_PART_MAIN);
+    // The container's 10 px row gap sits above it; add 6 px below so the note
+    // is 16 px clear of the next section header and reads with the button.
+    lv_obj_set_style_pad_bottom(state.power_unavailable_note, 6, LV_PART_MAIN);
+    lv_obj_set_user_data(state.power_unavailable_note, (void*)"power_unavailable_note");
+    lv_obj_add_flag(state.power_unavailable_note, LV_OBJ_FLAG_HIDDEN);
     
     // Set initial appearance based on current state
     {
@@ -2049,6 +2131,7 @@ void heatpump_control_hide(void) {
     state.power_btn = nullptr;
     state.power_btn_label = nullptr;
     state.power_hold_bar = nullptr;
+    state.power_unavailable_note = nullptr;
     state.power_holding = false;
     state.power_hold_completed = false;
     memset(state.mode_btns, 0, sizeof(state.mode_btns));

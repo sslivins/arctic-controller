@@ -30,6 +30,10 @@ void set_read_ok(bool ok);
 // Whether writes report success.
 void set_write_ok(bool ok);
 
+// Whether the controller may send control writes at all (false = passive,
+// only listening: not demo, not bus master).
+void set_writes_available(bool available);
+
 // Everything the module put on the wire this scenario, in order. Reads are
 // recorded by AP number.
 const std::vector<Write>& writes();

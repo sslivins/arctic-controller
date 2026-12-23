@@ -174,12 +174,15 @@ static bool header_valid(const event_bank_header_t* header) {
            header->committed == BANK_COMMITTED;
 }
 
+// Structural validity only. The event type is deliberately not checked here:
+// a record written by newer firmware (an event type this build doesn't know)
+// is intact, and treating it as a corrupt tail would drop every later event
+// on a rollback. The loader skips such records instead (#433).
 static bool record_valid(const event_journal_record_t* record) {
     return record->magic == RECORD_MAGIC &&
            record->version == FORMAT_VERSION &&
            record->kind == RECORD_KIND_UPSERT &&
            record->event_id != 0 &&
-           record->entry.type < EVENT_TYPE_COUNT &&
            record->crc32 == record_crc(record);
 }
 
@@ -325,6 +328,14 @@ esp_err_t history_storage_load_events(event_entry_t* entries,
             break;
         }
 
+        // An event type from newer firmware: skip it, but keep reading and keep
+        // its id and sequence reserved so later appends don't reuse them.
+        const bool known_type = record.entry.type < EVENT_TYPE_COUNT;
+        if (!known_type) {
+            ESP_LOGW(TAG, "Skipping event of unknown type %u at slot %lu",
+                     (unsigned)record.entry.type, (unsigned long)slot);
+        }
+
         size_t existing = *count;
         for (size_t i = 0; i < *count; i++) {
             if (event_ids[i] == record.event_id) {
@@ -333,7 +344,9 @@ esp_err_t history_storage_load_events(event_entry_t* entries,
             }
         }
 
-        if (existing < *count) {
+        if (!known_type) {
+            // nothing to hand back
+        } else if (existing < *count) {
             entries[existing] = record.entry;
         } else if (*count < capacity) {
             event_ids[*count] = record.event_id;

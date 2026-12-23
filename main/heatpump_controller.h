@@ -284,6 +284,28 @@ bool takeAveragePerformance(uint16_t* heat_w, uint16_t* cop_x100);
 // Turn unit on/off
 bool setUnitPower(bool on);
 
+// True when this controller can switch the unit on/off in its current setup
+// (demo mode only today). The web UI, touch screen and HA all use this.
+bool unitPowerSupported();
+
+// True when control writes (mode, setpoints, advanced parameters, power) can
+// take effect: demo mode (simulated) or an active bus master. In passive
+// (LISTEN) mode nothing is transmitted, so every write is refused rather than
+// changing only the local image (#433).
+bool controlWritesAvailable();
+
+#if CONFIG_TEST_ENDPOINTS
+// Test firmware only: force power control unavailable, or make every control
+// write (power, mode, setpoints, advanced parameters) fail as a NAK would.
+// -1 leaves a setting unchanged.
+// force_passive: behave as passive (LISTEN) mode for control writes.
+void setControlTestOverrides(int power_unsupported, int writes_fail, int force_passive = -1);
+// True while the writes_fail override is set (demo-mode writers that never
+// reach the controller setters honour it too).
+bool controlWritesForcedToFail();
+#endif
+
+
 // Set working mode
 bool setWorkingMode(WorkingMode mode);
 
@@ -367,6 +389,10 @@ MaconListenerStats getListenerStats();
 // the whole cache (heatpump_controller.cpp asserts it against the library).
 constexpr uint16_t kRawRegisterCapacity = 160;
 uint16_t getRawRegisters(uint16_t* out, uint16_t max_count, uint16_t* base_out);
+
+// One cached register (wire address @N) from the last poll. False when the
+// address is outside the image or has not been seen yet.
+bool getRawRegister(uint16_t addr, uint16_t* out);
 
 // Copy the library-owned observed-window diagnostic catalog into `out` (up to
 // `max_count`). Returns the number of distinct windows recorded.
