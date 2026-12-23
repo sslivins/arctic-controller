@@ -45,6 +45,7 @@
 #include "status_bar.h"        // status_bar_get_notifications() for /api/notifications
 #include "event_log.h"
 #include "event_json.h"
+#include "raw_write_diag.h"
 #include "fault_help_links.h"
 #include "factory_reset.h"
 #include "boot_stats.h"
@@ -286,6 +287,8 @@ static esp_err_t heatpump_catalog_handler(httpd_req_t* req);
 // Shipped in production for field-fault diagnosis; API key or session required.
 static esp_err_t heatpump_raw_handler(httpd_req_t* req);
 static esp_err_t heatpump_windows_handler(httpd_req_t* req);
+// Diagnostic single-register write (allowlisted addresses, MASTER mode only).
+static esp_err_t heatpump_raw_write_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_get_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_single_get_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_put_handler(httpd_req_t* req);
@@ -1514,6 +1517,15 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(heatpump_windows_uri);
+
+    // PUT /api/heatpump/raw-write - diagnostic single-register write
+    httpd_uri_t heatpump_raw_write_uri = {
+        .uri = "/api/heatpump/raw-write",
+        .method = HTTP_PUT,
+        .handler = heatpump_raw_write_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(heatpump_raw_write_uri);
     
     // GET /api/heatpump/advanced - List all advanced (AP) parameters
     httpd_uri_t heatpump_advanced_uri = {
@@ -5923,6 +5935,121 @@ static cJSON* perf_read_json_body(httpd_req_t* req, size_t max)
     free(body);
     if (!root) send_json_error(req, "400 Bad Request", "Invalid JSON");
     return root;
+}
+
+// ---- PUT /api/heatpump/raw-write (diagnostic single-register write) ----
+//
+// The validation, write and event run on the server thread: the event log
+// writes flash synchronously, which needs an internal-RAM stack, and a bus
+// write waits at most one in-flight poll transaction (as setpoint writes do).
+// The ~2 s wait for a fresh poll and the re-read run on the slow_req worker so
+// the server thread never waits for them. One write at a time.
+
+namespace {
+struct RawWritePending {
+    uint16_t addr;
+    uint8_t value;
+    bool before_known;
+    uint16_t before;
+    arctic::MaconResult result;
+    uint32_t polls_at_write;
+    int64_t written_us;
+};
+RawWritePending s_raw_write;
+// esp_timer time the current write started, 0 when idle. A stale claim (the
+// worker refused the job after the write) expires after kRawWriteClaimUs.
+std::atomic<int64_t> s_raw_write_claim{0};
+constexpr int64_t kRawWriteClaimUs = 10 * 1000 * 1000;
+constexpr int64_t kRawWriteMinWaitUs = 2000 * 1000;   // re-read no earlier than this
+constexpr int64_t kRawWriteMaxWaitUs = 3000 * 1000;   // bounded wait on the worker
+}  // namespace
+
+static uint32_t raw_write_poll_count(void)
+{
+    return macon_master::get_bus_stats().poll.ok;
+}
+
+static esp_err_t heatpump_raw_write_finish(httpd_req_t* req)
+{
+    const RawWritePending p = s_raw_write;
+    // Wait for at least 2 s and two fresh successful polls (the master
+    // alternates the two windows, so both have been re-read), at most 3 s.
+    for (;;) {
+        const int64_t waited = esp_timer_get_time() - p.written_us;
+        if (slow_request_aborting() || waited >= kRawWriteMaxWaitUs) break;
+        if (waited >= kRawWriteMinWaitUs && raw_write_poll_count() >= p.polls_at_write + 2) break;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    uint16_t after = 0;
+    const bool after_known = raw_write_poll_count() > p.polls_at_write &&
+                             arctic::getRawRegister(p.addr, &after);
+    s_raw_write_claim.store(0);
+
+    char body[128];
+    char before_s[8], after_s[8];
+    if (p.before_known) snprintf(before_s, sizeof(before_s), "%u", (unsigned)(p.before & 0xFF));
+    else snprintf(before_s, sizeof(before_s), "null");
+    if (after_known) snprintf(after_s, sizeof(after_s), "%u", (unsigned)(after & 0xFF));
+    else snprintf(after_s, sizeof(after_s), "null");
+    snprintf(body, sizeof(body),
+             "{\"addr\":%u,\"before\":%s,\"written\":%u,\"ack\":%s,\"after\":%s}",
+             (unsigned)p.addr, before_s, (unsigned)p.value,
+             p.result == arctic::MaconResult::Ok ? "true" : "false", after_s);
+    set_json_content_type(req);
+    return httpd_resp_sendstr(req, body);
+}
+
+static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
+{
+    if (slow_request_on_worker()) {
+        return heatpump_raw_write_finish(req);
+    }
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    cJSON* root = perf_read_json_body(req, 128);
+    if (!root) return ESP_OK;
+    const cJSON* a = cJSON_GetObjectItem(root, "addr");
+    const cJSON* v = cJSON_GetObjectItem(root, "value");
+    uint16_t addr = 0;
+    uint8_t value = 0;
+    const char* bad = raw_write_diag::validate(cJSON_IsNumber(a), cJSON_IsNumber(a) ? a->valuedouble : 0,
+                                               cJSON_IsNumber(v), cJSON_IsNumber(v) ? v->valuedouble : 0,
+                                               &addr, &value);
+    cJSON_Delete(root);
+    if (bad) {
+        send_json_error(req, "400 Bad Request", bad);
+        return ESP_OK;
+    }
+    if (!macon_master::is_active()) {
+        send_json_error(req, "409 Conflict", "Register writes need the controller to be the bus master");
+        return ESP_OK;
+    }
+    const int64_t now = esp_timer_get_time();
+    int64_t claim = s_raw_write_claim.load();
+    if ((claim != 0 && now - claim < kRawWriteClaimUs) ||
+        !s_raw_write_claim.compare_exchange_strong(claim, now)) {
+        send_json_error(req, "409 Conflict", "Another register write is in progress");
+        return ESP_OK;
+    }
+
+    RawWritePending& p = s_raw_write;
+    p.addr = addr;
+    p.value = value;
+    p.before = 0;
+    p.before_known = macon_master::get_bus_stats().has_last_ok &&
+                     arctic::getRawRegister(addr, &p.before);
+    p.result = macon_master::write_register(addr, value);
+    p.polls_at_write = raw_write_poll_count();
+    p.written_us = esp_timer_get_time();
+    event_log_record(EVENT_REGISTER_WRITTEN,
+                     raw_write_diag::event_payload(addr, p.before_known, (uint8_t)p.before, value,
+                                                   (unsigned)p.result));
+    ESP_LOGW(TAG, "raw-write @%u: before=%d written=%u result=%s", (unsigned)addr,
+             p.before_known ? (int)(p.before & 0xFF) : -1, (unsigned)value,
+             raw_write_diag::result_key((unsigned)p.result));
+    return slow_request_defer(req, heatpump_raw_write_handler);
 }
 
 static cJSON* perf_config_json(void)

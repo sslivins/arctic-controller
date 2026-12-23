@@ -9,6 +9,7 @@
 #include "heatpump_types.h"
 #include "macon_advanced_params.h"
 #include "macon_faults.h"
+#include "raw_write_diag.h"
 
 #include <cstdio>
 
@@ -149,6 +150,17 @@ void add_event_details(cJSON* evt, const event_entry_t& e)
             }
             break;
         }
+        case EVENT_REGISTER_WRITTEN:
+            cJSON_AddNumberToObject(evt, "addr", raw_write_diag::event_addr(p));
+            if (raw_write_diag::event_old_known(p))
+                cJSON_AddNumberToObject(evt, "from", raw_write_diag::event_old(p));
+            else
+                cJSON_AddNullToObject(evt, "from");
+            cJSON_AddNumberToObject(evt, "to", raw_write_diag::event_value(p));
+            cJSON_AddStringToObject(evt, "result", raw_write_diag::result_key(
+                raw_write_diag::event_result(p)));
+            cJSON_AddBoolToObject(evt, "acked", raw_write_diag::event_result(p) == 0);
+            break;
         default:
             break;
     }

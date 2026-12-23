@@ -74,6 +74,12 @@ bool set_working_mode(arctic::MaconWorkingMode mode);
 // (no-op) unless the master is active; true only when ACKed.
 bool write_advanced(const arctic::AdvWritePlan& plan);
 
+// Diagnostic single-register write (PUT /api/heatpump/raw-write): one verified
+// fc06 byte to wire address @addr through the bus mutex. Returns the bus
+// outcome; WriteFailed when the master is not active or a reboot is pending.
+// The caller enforces the allowlist.
+arctic::MaconResult write_register(uint16_t addr, uint8_t value);
+
 // Reject every subsequent setpoint/mode/register write (they return false).
 // Called as soon as a reboot is committed (e.g. a successful OTA) so a
 // last-second UI/REST/HA command cannot race the reset. Polling continues

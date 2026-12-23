@@ -286,6 +286,21 @@ bool write_advanced(const arctic::AdvWritePlan& plan)
     return false;
 }
 
+arctic::MaconResult write_register(uint16_t addr, uint8_t value)
+{
+    if (!acquire_for_write("register")) return arctic::MaconResult::WriteFailed;
+    const arctic::MaconResult r = s_master->write_register(addr, value);
+    xSemaphoreGive(s_bus_mutex);
+    note_write(r == arctic::MaconResult::Ok);
+
+    if (r == arctic::MaconResult::Ok) {
+        ESP_LOGW(TAG, "@%u -> %u (ACKed, diagnostic write)", (unsigned)addr, (unsigned)value);
+    } else {
+        ESP_LOGW(TAG, "@%u write failed: %s", (unsigned)addr, arctic::macon_result_name(r));
+    }
+    return r;
+}
+
 void begin_shutdown()
 {
     if (!s_shutdown.exchange(true)) {

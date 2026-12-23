@@ -368,6 +368,10 @@ MaconListenerStats getListenerStats();
 constexpr uint16_t kRawRegisterCapacity = 160;
 uint16_t getRawRegisters(uint16_t* out, uint16_t max_count, uint16_t* base_out);
 
+// One cached register (wire address @N) from the last poll. False when the
+// address is outside the image or has not been seen yet.
+bool getRawRegister(uint16_t addr, uint16_t* out);
+
 // Copy the library-owned observed-window diagnostic catalog into `out` (up to
 // `max_count`). Returns the number of distinct windows recorded.
 uint16_t getObservedWindows(MaconObservedWindow* out, uint16_t max_count);

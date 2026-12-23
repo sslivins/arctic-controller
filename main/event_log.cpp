@@ -90,6 +90,7 @@ static const char* s_event_names[] = {
     "ext_sensor_lost",
     "ext_sensor_restored",
     "param_changed",
+    "register_written",
 };
 
 static_assert(sizeof(s_event_names) / sizeof(s_event_names[0]) == EVENT_TYPE_COUNT,
@@ -437,6 +438,7 @@ event_category_t event_type_category(event_type_t type) {
         case EVENT_MODE_CHANGED:
         case EVENT_SETPOINT_CHANGED:
         case EVENT_PARAM_CHANGED:
+        case EVENT_REGISTER_WRITTEN:
             return EVENT_CATEGORY_CHANGES;
 
         case EVENT_SYSTEM_START:
