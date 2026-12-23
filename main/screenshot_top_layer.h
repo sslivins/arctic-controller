@@ -1,6 +1,12 @@
-// Shared by /api/screenshot and the test-firmware /api/test/screenshot so
-// both show what the user sees, open dialogs included (#433).
+// Shared by /api/screenshot and /api/test/screenshot on TEST firmware only, so
+// both show open dialogs (#433). Production screenshots don't composite
+// (extra ~3.5 MiB PSRAM and a second render under the LVGL lock).
 #pragma once
+
+#include "sdkconfig.h"
+#ifndef CONFIG_TEST_ENDPOINTS
+#error "screenshot_top_layer.h is test-firmware only (CONFIG_TEST_ENDPOINTS)"
+#endif
 
 #include <stddef.h>
 #include <stdint.h>

@@ -494,5 +494,5 @@ class TestControlWritesRefusedOnScreen:
         _open_control(device)
         _wait_for_text(device, "COOLING")
         device.click(label="COOLING")
-        self._expect_rejected_dialog(device, body="only listening to the heat pump")
+        self._expect_rejected_dialog(device, body="set up to monitor only")
         assert device.get_heatpump_status()["mode"] == "heating"

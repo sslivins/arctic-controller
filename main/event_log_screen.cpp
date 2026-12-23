@@ -712,10 +712,17 @@ static void create_event_row(lv_obj_t* parent, const event_entry_t* evt) {
     lv_obj_set_style_border_width(top_row, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(top_row, 0, LV_PART_MAIN);
     lv_obj_clear_flag(top_row, LV_OBJ_FLAG_SCROLLABLE);
+    // Title takes the width the time leaves (12 px gap) and wraps, so a long
+    // FR/ES title never runs into the timestamp (#433).
+    lv_obj_set_layout(top_row, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(top_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(top_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(top_row, 12, LV_PART_MAIN);
 
     // Color indicator bar on left
     lv_color_t evt_color = event_type_color(evt->type);
     lv_obj_t* indicator = lv_obj_create(top_row);
+    lv_obj_add_flag(indicator, LV_OBJ_FLAG_IGNORE_LAYOUT);
     lv_obj_set_size(indicator, 4, LV_PCT(100));
     lv_obj_align(indicator, LV_ALIGN_LEFT_MID, 0, 0);
     lv_obj_set_style_bg_color(indicator, evt_color, LV_PART_MAIN);
@@ -731,7 +738,10 @@ static void create_event_row(lv_obj_t* parent, const event_entry_t* evt) {
     lv_label_set_text(name_lbl, name_buf);
     lv_obj_set_style_text_font(name_lbl, &montserrat_32_latin, LV_PART_MAIN);
     lv_obj_set_style_text_color(name_lbl, evt_color, LV_PART_MAIN);
-    lv_obj_align(name_lbl, LV_ALIGN_LEFT_MID, 16, 0);
+    lv_label_set_long_mode(name_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(name_lbl, 0);
+    lv_obj_set_flex_grow(name_lbl, 1);
+    lv_obj_set_style_pad_left(name_lbl, 16, LV_PART_MAIN);  // clear of the indicator
 
     // Timestamp on the right
     format_event_time(time_buf, sizeof(time_buf), evt);
@@ -739,7 +749,6 @@ static void create_event_row(lv_obj_t* parent, const event_entry_t* evt) {
     lv_label_set_text(time_lbl, time_buf);
     lv_obj_set_style_text_font(time_lbl, &montserrat_24_latin, LV_PART_MAIN);
     lv_obj_set_style_text_color(time_lbl, COLOR_TEXT_DIM, LV_PART_MAIN);
-    lv_obj_align(time_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
 
     // Detail text (mode change, setpoint, error description)
     format_event_detail(detail_buf, sizeof(detail_buf), evt);

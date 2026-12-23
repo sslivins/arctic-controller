@@ -2707,6 +2707,7 @@ paths:
       - sessionCookie: []
       requestBody:
         required: true
+        description: A JSON object with exactly these keys; any other key gets 400 and nothing is written.
         content:
           application/json:
             schema:
@@ -2757,7 +2758,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '413':
-          description: Request body too large (the body is drained, then the connection is closed)
+          description: >-
+            Request body too large. A body of up to 4096 bytes that arrives within 3 s is read
+            and discarded, and the connection stays open; a larger, slower or partial body
+            gets the 413 and the connection is closed unread.
           content:
             application/json:
               schema:
@@ -2795,6 +2799,7 @@ paths:
       - sessionCookie: []
       requestBody:
         required: true
+        description: A JSON object with only `seconds`; any other key gets 400 and nothing is paused.
         content:
           application/json:
             schema:
@@ -2839,7 +2844,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '413':
-          description: Request body too large (the body is drained, then the connection is closed)
+          description: >-
+            Request body too large. A body of up to 4096 bytes that arrives within 3 s is read
+            and discarded, and the connection stays open; a larger, slower or partial body
+            gets the 413 and the connection is closed unread.
           content:
             application/json:
               schema:
@@ -3051,14 +3059,14 @@ paths:
                     type: boolean
         '409':
           description: >-
-            Changes aren't available in this mode: the controller is only listening
+            Not available: the controller is set up to monitor only
             (not demo mode, not the bus master), so nothing is sent and nothing changes.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               example:
-                error: Changes aren't available in this mode. The controller is only listening to the heat pump.
+                error: This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.
         '400':
           description: Invalid mode
           content:
@@ -3150,14 +3158,14 @@ paths:
                     type: boolean
         '409':
           description: >-
-            Changes aren't available in this mode: the controller is only listening
+            Not available: the controller is set up to monitor only
             (not demo mode, not the bus master), so nothing is sent and nothing changes.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               example:
-                error: Changes aren't available in this mode. The controller is only listening to the heat pump.
+                error: This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.
         '400':
           description: No valid setpoints provided
           content:
@@ -4139,14 +4147,14 @@ paths:
                     type: boolean
         '409':
           description: >-
-            Changes aren't available in this mode: the controller is only listening
+            Not available: the controller is set up to monitor only
             (not demo mode, not the bus master), so nothing is sent and nothing changes.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               example:
-                error: Changes aren't available in this mode. The controller is only listening to the heat pump.
+                error: This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.
         '400':
           description: Invalid value, out of range, or write refused by guardrail
           content:

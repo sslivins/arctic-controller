@@ -13,8 +13,10 @@ Prerequisites:
   - Demo mode enabled on the device
 """
 
+import http.client
 import os
 import time
+import urllib.parse
 
 import pytest
 import requests
@@ -796,8 +798,8 @@ class TestControlWritesRefused:
         assert _get(f"/api/heatpump/advanced/{key}").json()["value"] == before
 
 
-WRITE_UNAVAILABLE = ("Changes aren't available in this mode. "
-                     "The controller is only listening to the heat pump.")
+WRITE_UNAVAILABLE = ("This controller is set up to monitor only, so it can't change the "
+                     "heat pump's settings. Use the heat pump's own controller instead.")
 
 
 def _set_passive(on: bool):
@@ -884,6 +886,41 @@ class TestHeatpumpRawWrite:
         assert r.status_code == 413, r.text
         r = _put_once(path, data=body, api_key="not-the-key")
         assert r.status_code == 401, r.text
+
+    @pytest.mark.parametrize("path,body", [
+        ("/api/heatpump/raw-write", {"addr": 36, "value": 1, "extra": 1}),
+        ("/api/heatpump/raw-write", [36, 1]),
+        ("/api/heatpump/diag/pause-polling", {"seconds": 20, "extra": 1}),
+        ("/api/heatpump/diag/pause-polling", [20]),
+    ])
+    def test_unknown_key_or_non_object_is_400(self, path, body):
+        # Closed schema (additionalProperties: false): refused before the
+        # master check, so the bench gets 400 rather than 409.
+        r = _put_once(path, json=body)
+        assert r.status_code == 400, r.text
+        assert r.json()["error"] in ("Unknown field in request body",
+                                     "Request body must be a JSON object")
+
+    @pytest.mark.parametrize("path", ["/api/heatpump/raw-write",
+                                      "/api/heatpump/diag/pause-polling"])
+    def test_413_after_drain_keeps_connection_open(self, path):
+        # A body up to 4096 bytes is drained, so the same keep-alive
+        # connection serves the next request (openapi 413 description).
+        u = urllib.parse.urlsplit(BASE_URL)
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=15)
+        try:
+            body = ('{"pad": "' + "x" * 1000 + '"}').encode()
+            hdrs = {"Content-Type": "application/json", "X-API-Key": API_KEY or ""}
+            conn.request("PUT", path, body=body, headers=hdrs)
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 413
+            conn.request("GET", "/api/heatpump/status", headers=hdrs)
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 200
+        finally:
+            conn.close()
 
     @pytest.mark.parametrize("addr", [0, 34, 38, 50, 56, 58, 107, 300])
     def test_address_outside_allowlist_is_400(self, addr):

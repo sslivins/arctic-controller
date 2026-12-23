@@ -567,3 +567,31 @@ class TestDiagEventLabels:
         assert any("After 20 s" in t for t in shown), shown
         assert not any("Parameter Changed" in t for t in shown), shown
         _close_event_log(device)
+
+    def test_long_title_wraps_clear_of_the_time(self, device: DeviceClient):
+        """FR "Communication suspendue" used to run into the timestamp: the
+        title label now ends at least 12 px before the time label."""
+        import re
+        import struct
+        import time as _time
+        pc = _event_type_id("EVENT_PARAM_CHANGED")
+        body = struct.pack("<IIII", int(_time.time()), 1, pc, _diag_payload(0xF0, 0, 20))
+        r = device.session.post(f"{device.base_url}/api/test/seed-history?kind=events",
+                                data=body, timeout=10,
+                                headers={"Content-Type": "application/octet-stream"})
+        assert r.status_code == 200, r.text
+        device.update_preferences(language="fr")
+        try:
+            _open_event_log(device)
+            device.wait_until("FR diag title rendered", lambda: any(
+                "Communication suspendue" in (w.text or "") for w in device.widgets))
+            ws = device.widgets
+            title = next(w for w in ws if "Communication suspendue" in (w.text or ""))
+            times = [w for w in ws if w.type == "label" and w is not title
+                     and abs((w.y + w.h / 2) - (title.y + title.h / 2)) < title.h
+                     and w.x > title.x and re.search(r"\d:\d\d", w.text or "")]
+            assert times, "timestamp label not found next to the title"
+            assert title.x + title.w + 12 <= times[0].x, (title, times[0])
+            _close_event_log(device)
+        finally:
+            device.update_preferences(language="en")

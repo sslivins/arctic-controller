@@ -750,7 +750,7 @@ static const char* const strings_en[STR_COUNT] = {
     [STR_EVENT_DIAG_FOR_FMT] = "For %u s",
     [STR_EVENT_DIAG_AFTER_FMT] = "After %u s",
     [STR_HP_CHANGE_NOT_APPLIED] = "Change not applied",
-    [STR_HP_CHANGES_UNAVAILABLE] = "Changes aren't available in this mode. The controller is only listening to the heat pump.",
+    [STR_HP_CHANGES_UNAVAILABLE] = "This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.",
 };
 
 // French strings
@@ -1482,7 +1482,7 @@ static const char* const strings_fr[STR_COUNT] = {
     [STR_EVENT_DIAG_FOR_FMT] = "Pendant %u s",
     [STR_EVENT_DIAG_AFTER_FMT] = "Après %u s",
     [STR_HP_CHANGE_NOT_APPLIED] = "Modification non appliquée",
-    [STR_HP_CHANGES_UNAVAILABLE] = "Les modifications ne sont pas disponibles dans ce mode. Le contrôleur ne fait qu'écouter la pompe à chaleur.",
+    [STR_HP_CHANGES_UNAVAILABLE] = "Ce contrôleur est configuré pour la surveillance seulement : il ne peut pas modifier les réglages de la pompe à chaleur. Utilisez plutôt le contrôleur de la pompe à chaleur.",
 };
 
 // Spanish strings
@@ -2214,7 +2214,7 @@ static const char* const strings_es[STR_COUNT] = {
     [STR_EVENT_DIAG_FOR_FMT] = "Durante %u s",
     [STR_EVENT_DIAG_AFTER_FMT] = "Después de %u s",
     [STR_HP_CHANGE_NOT_APPLIED] = "Cambio no aplicado",
-    [STR_HP_CHANGES_UNAVAILABLE] = "Los cambios no están disponibles en este modo. El controlador solo escucha a la bomba de calor.",
+    [STR_HP_CHANGES_UNAVAILABLE] = "Este controlador está configurado solo para supervisar, así que no puede cambiar los ajustes de la bomba de calor. Use el controlador propio de la bomba de calor.",
 };
 
 // Language names in their own language (native names)

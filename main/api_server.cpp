@@ -63,7 +63,11 @@
 #include "tls_manager.h"
 #include "png_uncompressed.h"
 #include "jpeg_screenshot.h"
+#ifdef CONFIG_TEST_ENDPOINTS
+// Top-layer (dialog) compositing is test-firmware only; production
+// screenshots stay as in 3.16.0 (#433). The header refuses other builds.
 #include "screenshot_top_layer.h"
+#endif
 #include "slow_request.h"
 #include "httpd_watch.h"
 #include <esp_http_server.h>
@@ -259,7 +263,7 @@ static constexpr const char* WRITE_REJECTED_MESSAGE =
 // Passive (LISTEN) mode: the controller only listens, so nothing is sent.
 // Answered with 409 before any write.
 static constexpr const char* WRITE_UNAVAILABLE_MESSAGE =
-    "Changes aren't available in this mode. The controller is only listening to the heat pump.";
+    "This controller is set up to monitor only, so it can't change the heat pump's settings. Use the heat pump's own controller instead.";
 
 // API handlers
 static esp_err_t health_get_handler(httpd_req_t* req);
@@ -6064,6 +6068,27 @@ static esp_err_t diag_read_json_body(httpd_req_t* req, size_t max, cJSON** out)
     return ESP_OK;
 }
 
+// The diag bodies are closed objects (openapi additionalProperties: false):
+// a non-object body or any key outside `allowed` gets a 400 before anything
+// is checked or written. Returns true after sending that 400.
+static bool diag_reject_unknown_keys(httpd_req_t* req, const cJSON* root,
+                                     const char* const* allowed, size_t n)
+{
+    if (!cJSON_IsObject(root)) {
+        send_json_error(req, "400 Bad Request", "Request body must be a JSON object");
+        return true;
+    }
+    for (const cJSON* it = root->child; it != nullptr; it = it->next) {
+        bool ok = false;
+        for (size_t i = 0; i < n && !ok; ++i) ok = it->string && strcmp(it->string, allowed[i]) == 0;
+        if (!ok) {
+            send_json_error(req, "400 Bad Request", "Unknown field in request body");
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---- PUT /api/heatpump/raw-write (diagnostic single-register write) ----
 //
 // Validation, the worker-slot reservation, the bus write and the event run on
@@ -6159,6 +6184,11 @@ static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
     cJSON* root = nullptr;
     if (diag_read_json_body(req, 128, &root) != ESP_OK) return ESP_FAIL;
     if (!root) return ESP_OK;
+    static const char* const kRawWriteKeys[] = {"addr", "value"};
+    if (diag_reject_unknown_keys(req, root, kRawWriteKeys, 2)) {
+        cJSON_Delete(root);
+        return ESP_OK;
+    }
     const cJSON* a = cJSON_GetObjectItem(root, "addr");
     const cJSON* v = cJSON_GetObjectItem(root, "value");
     uint16_t addr = 0;
@@ -6235,6 +6265,11 @@ static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req)
     cJSON* root = nullptr;
     if (diag_read_json_body(req, 64, &root) != ESP_OK) return ESP_FAIL;
     if (!root) return ESP_OK;
+    static const char* const kPauseKeys[] = {"seconds"};
+    if (diag_reject_unknown_keys(req, root, kPauseKeys, 1)) {
+        cJSON_Delete(root);
+        return ESP_OK;
+    }
     const cJSON* s = cJSON_GetObjectItem(root, "seconds");
     uint32_t seconds = 0;
     const char* bad = raw_write_diag::validate_pause(cJSON_IsNumber(s),
@@ -8928,10 +8963,14 @@ static esp_err_t screenshot_send_jpeg(httpd_req_t* req, int32_t w, int32_t h,
     }
     lv_obj_t* screen = lv_screen_active();
     lv_result_t snap_res = lv_snapshot_take_to_draw_buf(screen, LV_COLOR_FORMAT_RGB888, &snapshot);
+#ifdef CONFIG_TEST_ENDPOINTS
     uint32_t top_stride = 0;
     uint8_t* top = snap_res == LV_RESULT_OK ? screenshot_take_top_layer(w, h, &top_stride) : nullptr;
     bsp_display_unlock();
     if (top) screenshot_blend_top_layer((uint8_t*)ctx.in_buf, stride, top, top_stride, w, h);
+#else
+    bsp_display_unlock();
+#endif
 
     if (snap_res != LV_RESULT_OK) {
         ESP_LOGE(TAG, "Snapshot capture failed");
@@ -9058,10 +9097,14 @@ static esp_err_t screenshot_get_handler(httpd_req_t* req)
     }
     screen = lv_screen_active();
     lv_result_t snap_res = lv_snapshot_take_to_draw_buf(screen, LV_COLOR_FORMAT_RGB888, &snapshot);
+#ifdef CONFIG_TEST_ENDPOINTS
     uint32_t top_stride = 0;
     uint8_t* top = snap_res == LV_RESULT_OK ? screenshot_take_top_layer(w, h, &top_stride) : nullptr;
     bsp_display_unlock();
     if (top) screenshot_blend_top_layer((uint8_t*)pixel_buf, stride, top, top_stride, w, h);
+#else
+    bsp_display_unlock();
+#endif
 
     if (snap_res != LV_RESULT_OK) {
         ESP_LOGE(TAG, "Snapshot capture failed");
