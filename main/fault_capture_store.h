@@ -248,6 +248,12 @@ public:
     Step dl_next(Walk* w, uint8_t* buf, uint16_t* len, uint8_t* flags);
 
     // --- test hooks ---------------------------------------------------------
+    // Device tests only (POST /api/test/fault-capture-config "settle"): ends
+    // the current episode so the next test starts clean. An open file's post
+    // window is cut to `now_mono` (it then closes through the normal
+    // post-window path once the frames reach it) and every code's rate-limit
+    // starts and latch are cleared. Returns whether a file was open.
+    bool test_settle(uint64_t now_mono);
     const FileInfo* file_by_id(uint32_t id) const;
     uint64_t open_post_end() const { return o_ && o_->active ? o_->post_end : 0; }
     bool open_active() const { return o_ && o_->active; }

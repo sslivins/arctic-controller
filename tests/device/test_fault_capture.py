@@ -76,6 +76,19 @@ def _wait_new_closed(device: DeviceClient, before: set, timeout: float) -> list:
     return found
 
 
+def _settle(device: DeviceClient, **knobs) -> None:
+    """End whatever episode earlier tests left behind (an open capture with
+    the production post window would absorb this test's trip as a marker, and
+    a latched or rate-limited code would suppress it), then wait until no
+    capture is open."""
+    _config(device, settle=True, close_grace_ms=0, **knobs)
+
+    def none_open():
+        return not any(c["open"] for c in _list(device)["captures"])
+
+    device.wait_until("no capture open", none_open, timeout=30.0, poll=0.5)
+
+
 @pytest.fixture
 def capture_on(device: DeviceClient):
     info = _info(device)
@@ -83,8 +96,10 @@ def capture_on(device: DeviceClient):
         pytest.skip("fault capture needs the new partition table (legacy table)")
     assert info["fault_capture"]["available"], info["fault_capture"]
     device.clear_all_faults()
+    _settle(device)
     yield
     device.clear_all_faults()
+    _settle(device)
     _config(device, reset=True)
 
 
@@ -194,6 +209,31 @@ def test_repeat_trip_within_post_window_extends(device: DeviceClient, capture_on
     body = device.session.get(f"{device.base_url}{BASE}/{new[0]['id']}", timeout=120).json()
     codes = [f["marker"]["code"] for f in body["frames"] if "marker" in f]
     assert "P06" in codes and "P02" in codes, codes
+
+
+def test_capture_left_open_by_an_earlier_test_is_settled(device: DeviceClient, capture_on):
+    """Regression (PR #445 CI): an earlier device test injected a fault with
+    the production windows, so a capture with a 5-minute post window was still
+    open when this module ran and every trip here was absorbed into it as a
+    marker. The fixture's settle must close such a capture so the next trip
+    starts its own file. Run in the middle of the module so the tests after it
+    also prove the clean state."""
+    _config(device, reset=True)   # production windows, as other tests leave them
+    before = {c["id"] for c in _list(device)["captures"]}
+    device.inject_fault("P02", True)
+    device.wait_until("production-window capture open", lambda: any(
+        c["open"] for c in _list(device)["captures"] if c["id"] not in before), timeout=15.0, poll=0.5)
+    device.clear_all_faults()
+    leftover = [c["id"] for c in _list(device)["captures"] if c["id"] not in before]
+
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, max_full_starts=100, quiet_s=1)
+    caps = {c["id"]: c for c in _list(device)["captures"]}
+    assert len(leftover) == 1 and caps[leftover[0]]["code"] == "P02", leftover
+    assert caps[leftover[0]]["open"] is False
+    mid = set(caps)
+    device.inject_fault("P06", True)
+    cap = _wait_new_closed(device, mid, 45.0)
+    assert len(cap) == 1 and cap[0]["code"] == "P06", cap
 
 
 @pytest.mark.skipif(not os.environ.get("ARCTIC_FIRMWARE_BIN"),

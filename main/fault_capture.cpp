@@ -585,6 +585,15 @@ bool test_set_config(const fc::Config& cfg) {
 
 fc::Config test_default_config() { return default_config(); }
 
+bool test_settle() {
+    if (!s_store) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_store->test_settle(now_ms());
+    xSemaphoreGive(s_lock);
+    if (s_writer) xTaskNotifyGive(s_writer);
+    return true;
+}
+
 fc::Config test_get_config() {
     if (!s_store) return default_config();
     xSemaphoreTake(s_lock, portMAX_DELAY);

@@ -1463,6 +1463,15 @@ void Store::pump(uint64_t now_mono) {
     }
 }
 
+bool Store::test_settle(uint64_t now_mono) {
+    for (uint8_t c = 0; c < kCodeBuckets; ++c) codes_[c] = CodeState{};
+    if (!o_ || !o_->active) return false;
+    OpenFile& o = *o_;
+    const uint64_t end = now_mono > o.trip_mono ? now_mono : o.trip_mono;
+    if (end < o.post_end) o.post_end = end;
+    return true;
+}
+
 void Store::housekeeping(uint64_t now_mono) {
     for (uint8_t c = 0; c < kCodeBuckets; ++c) {
         CodeState& cs = codes_[c];

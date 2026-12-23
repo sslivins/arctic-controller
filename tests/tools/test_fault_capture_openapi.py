@@ -209,7 +209,9 @@ def test_capture_config_route_documented():
     import re
     knobs = re.findall(r'\{"([a-z_]+)", &cfg\.', body)
     assert knobs, "knob table not found"
-    assert set(knobs) | {"reset"} == set(props), "openapi-test.yaml fault-capture-config fields drifted"
+    assert set(knobs) | {"reset", "settle"} == set(props), "openapi-test.yaml fault-capture-config fields drifted"
+    handler = firmware[start:firmware.index("static esp_err_t", start)]
+    assert '"settle"' in handler and "fault_capture::test_settle()" in handler, "settle flag not handled"
     for k in knobs:
         lo, hi = re.search(r'\{"%s", &cfg\.\w+, (\d+), ([\d* ]+)\}' % k, body).groups()
         assert props[k]["minimum"] == int(lo)

@@ -3041,6 +3041,10 @@ static esp_err_t ota_hold_commit_post_handler(httpd_req_t* req)
 // "extend_cap_s","rate_window_s","max_full_starts","quiet_s","expiry_s",
 // "summary_pre_s","summary_post_s","gap_ms","close_grace_ms"} or
 // {"reset":true}. Shrinks the windows so device tests fit the sleep budget.
+// {"settle":true} (with or without knobs) also ends the current episode: an
+// open capture's post window is cut to now and the rate limit and latch are
+// cleared, so a capture left open by an earlier test can't absorb the next
+// test's trip.
 // Not persisted: a reboot restores the Kconfig defaults. Answers the config
 // in effect.
 // ============================================================================
@@ -3057,6 +3061,7 @@ static esp_err_t fault_capture_config_post_handler(httpd_req_t* req)
     if (body && cJSON_IsTrue(cJSON_GetObjectItem(body, "reset"))) {
         cfg = fault_capture::test_default_config();
     }
+    const bool settle = body && cJSON_IsTrue(cJSON_GetObjectItem(body, "settle"));
     struct { const char* key; uint32_t* field; uint32_t lo; uint32_t hi; } knobs[] = {
         {"pre_s", &cfg.pre_s, 1, 600},
         {"post_s", &cfg.post_s, 1, 1800},
@@ -3093,6 +3098,8 @@ static esp_err_t fault_capture_config_post_handler(httpd_req_t* req)
         send_json_error(req, "503 Service Unavailable", "Fault capture unavailable");
         return ESP_OK;
     }
+    // After the new config, so a cut post window closes with the new grace.
+    if (settle) fault_capture::test_settle();
     cfg = fault_capture::test_get_config();
     cJSON* resp = cJSON_CreateObject();
     for (auto& k : knobs) cJSON_AddNumberToObject(resp, k.key, *k.field);

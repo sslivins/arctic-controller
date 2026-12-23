@@ -849,6 +849,55 @@ void test_quiet_latch_clears_and_window_expires() {
     if (files.size() == 4) CHECK(files[3].kind == kFileFull);
 }
 
+// The device tests' "settle" hook: a capture left open with a long post
+// window (an earlier test's trip with the production windows) absorbs every
+// later trip as a marker, and a rate-limited code opens nothing. Settling cuts
+// the post window to now, the file closes through the normal post-window path
+// (complete), and the limiter starts empty, so the next trip opens its own
+// full file.
+void test_settle_closes_open_file_and_clears_limiter() {
+    NorFlash flash(256);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.post_s = 300;
+    cfg.max_full_starts = 1;
+    cfg.quiet_s = 3600;
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(110 * 1000, {{100 * 1000, 2}});
+    CHECK(rig.st->open_active());
+    const uint32_t first = rig.st->open_file_id();
+    // Without settling the next trip is only a marker in the open file.
+    rig.run(130 * 1000, {{120 * 1000, 6}});
+    CHECK(rig.st->open_active() && rig.st->open_file_id() == first);
+    CHECK(rig.files().size() == 1);
+    CHECK(rig.st->code_starts(2) == 1);
+
+    CHECK(rig.st->test_settle(rig.now));
+    CHECK(rig.st->open_post_end() <= rig.now);
+    CHECK(rig.st->code_starts(2) == 0 && !rig.st->code_latched(2));
+    rig.run(rig.now + 5 * 1000);
+    CHECK(!rig.st->open_active());
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.size() == 1) {
+        CHECK(files[0].id == first && !files[0].open && files[0].complete && !files[0].damaged);
+        CHECK(download(*rig.st, first).mismatches == 0);
+    }
+    // Code 2 had used its one full start; after settling it gets a full file.
+    const uint64_t t = rig.now + 10 * 1000;
+    rig.run(t + 5 * 1000, {{t, 2}});
+    CHECK(rig.st->open_active() && rig.st->open_file_id() != first);
+    files = rig.files();
+    CHECK(files.size() == 2);
+    if (files.size() == 2) CHECK(files[1].kind == kFileFull);
+    CHECK(env.suppressed_calls == 0);
+    // Nothing open: settling only clears the limiter.
+    rig.run(rig.now + 400 * 1000);
+    CHECK(!rig.st->open_active());
+    CHECK(!rig.st->test_settle(rig.now));
+}
+
 // Fills a small region with episodes and checks what eviction keeps.
 void test_eviction_keeps_episode_ends_and_newest() {
     NorFlash flash(24);
@@ -1599,6 +1648,7 @@ int main() {
         {"extension is capped", test_extension_is_capped},
         {"rate limit: summary, suppress, rebuild", test_rate_limit_summary_then_suppress_then_quiet},
         {"quiet clears the latch", test_quiet_latch_clears_and_window_expires},
+        {"settle closes the open file and clears the limiter", test_settle_closes_open_file_and_clears_limiter},
         {"eviction keeps episode ends and newest", test_eviction_keeps_episode_ends_and_newest},
         {"expiry needs a clock", test_expiry_needs_a_clock_and_uses_first_synced},
         {"an unpublished capture is discarded", test_unpublished_capture_is_discarded_at_boot},

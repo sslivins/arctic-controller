@@ -108,6 +108,10 @@ const char* code_name(uint16_t site);
 bool test_set_config(const fc::Config& cfg);
 fc::Config test_get_config();
 fc::Config test_default_config();
+// Ends the current episode: cuts an open capture's post window to now (it
+// closes through the normal path) and clears the per-code rate limit and
+// latch. Lets each device test start from a clean episode state.
+bool test_settle();
 #endif
 
 }  // namespace fault_capture
