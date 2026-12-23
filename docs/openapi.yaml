@@ -4929,7 +4929,8 @@ paths:
         never from flash. Captured on the bus-master path only: a controller
         built for passive LISTEN mode (a sniffing aid, not a field mode)
         records the trips but no register frames, so its captures hold only
-        trip records and gaps.
+        trip records and gaps. A client too slow to take the whole page
+        within 3 s has its connection closed mid-response.
       operationId: listFaultCaptures
       x-internal: true
       security:
@@ -5033,9 +5034,13 @@ paths:
         is damaged, was evicted mid-download or the download timed out,
         `end.truncated` is true with a `reason`. An open capture (still
         recording) returns what is on flash so far. Streamed as a chunked
-        response from the background worker. A client that stops reading
-        for 30 s, or holds a send while another queued request has waited
-        (after the download has had 5 s), has its connection closed
+        response from the background worker, which it shares with
+        screenshots: once the download has had 5 s of the worker (counted
+        from when the worker picked it up, including waits for flash reads)
+        and another request is queued, it stops. A stop between frames ends
+        the body with `end.truncated` and reason `preempted` (or `aborted`
+        when the web server is stopping); a stop in the middle of a frame,
+        or a client that stops reading for 30 s, closes the connection
         mid-response: the body then has no `end` and is not valid JSON.
       operationId: getFaultCapture
       x-internal: true

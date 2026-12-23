@@ -216,12 +216,60 @@ static void test_threaded_stress() {
     std::printf("stress: %d completed, %d abandoned, %d mismatched\n", ok, abandoned, mismatched);
 }
 
+// Review blocker 9: the requester's wait is sliced and checks the caller's
+// stop before every slice, so a stop raised mid-wait ends it within one slice
+// (not after the 10 s timeout), and the slot is abandoned for the writer to
+// free. Simulated clock: take(ms) just advances it.
+static void test_stop_ends_wait_within_one_slice() {
+    RequestSlot slot;
+    const uint32_t gen = slot.submit();
+    uint32_t now = 0;
+    uint32_t longest_take = 0;
+    int takes = 0;
+    const uint32_t stop_at = 1234;
+    const bool done = fc::await_request(
+        slot, gen, 10000, 50,
+        [&](uint32_t ms) {
+            if (ms > longest_take) longest_take = ms;
+            ++takes;
+            now += ms;
+        },
+        [&] { return now; }, [&] { return now >= stop_at; });
+    CHECK(!done);
+    CHECK(longest_take <= 50);
+    CHECK(now >= stop_at && now < stop_at + 50);
+    // Abandoned: the writer's completion is refused and it frees the slot.
+    uint32_t g = 0;
+    CHECK(slot.poll(&g) == RequestSlot::kAbandoned && g == gen);
+    CHECK(slot.complete(gen) == RequestSlot::Outcome::Abandoned);
+    slot.release(gen);
+    CHECK(slot.idle());
+
+    // A stop already raised: no wait at all.
+    const uint32_t gen2 = slot.submit();
+    takes = 0;
+    CHECK(!fc::await_request(
+        slot, gen2, 10000, 50, [&](uint32_t ms) { ++takes; now += ms; }, [&] { return now; },
+        [] { return true; }));
+    CHECK(takes == 0);
+    slot.release(gen2);
+
+    // A completion already in place wins over a stop.
+    const uint32_t gen3 = slot.submit();
+    CHECK(slot.complete(gen3) == RequestSlot::Outcome::Done);
+    CHECK(fc::await_request(
+        slot, gen3, 10000, 50, [&](uint32_t ms) { now += ms; }, [&] { return now; }, [] { return true; }));
+    slot.finish(gen3);
+    CHECK(slot.idle());
+}
+
 int main() {
     test_round_trip();
     test_late_completion_does_not_satisfy_next_request();
     test_timeout_at_completion_boundary();
     test_cancel_before_writer_and_retry();
     test_abandon_while_writer_serves();
+    test_stop_ends_wait_within_one_slice();
     test_threaded_stress();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

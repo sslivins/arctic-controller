@@ -7,7 +7,7 @@
 // screenshot may be waiting for, so each piece goes through send_all()
 // instead: one transport call at a time on a socket with a short send
 // timeout, checking the caller's stop conditions and a per-piece deadline
-// after every call that leaves bytes unsent.
+// before every call.
 //
 // Pure (no IDF), so the policy is covered by native tests.
 #pragma once
@@ -33,18 +33,18 @@ template <class Send, class Now, class Stop>
 const char* send_all(const char* buf, size_t len, Send&& send, Now&& now, Stop&& stop, int64_t deadline_us)
 {
     while (len > 0) {
+        // Before every transport call, the first included: stop if the
+        // caller must (a waiting request, shutdown) or the piece has run too
+        // long. One call then costs at most the socket's send timeout.
+        if (const char* why = stop()) return why;
+        if (now() > deadline_us) return "timeout";
         const int r = send(buf, len);
         if (r < 0) return "send_error";
         if (r > 0) {
             const size_t took = (size_t)r > len ? len : (size_t)r;
             buf += took;
             len -= took;
-            if (len == 0) break;
         }
-        // A short or timed-out write: the client is slow. Stop if the caller
-        // must (a waiting request, shutdown) or the piece has run too long.
-        if (const char* why = stop()) return why;
-        if (now() > deadline_us) return "timeout";
     }
     return nullptr;
 }

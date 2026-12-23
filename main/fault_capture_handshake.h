@@ -16,6 +16,10 @@
 
 namespace fc {
 
+// The requester re-checks its stop predicate at least this often while it
+// waits on the writer task.
+constexpr uint32_t kWaitSliceMs = 50;
+
 class RequestSlot {
 public:
     enum State : uint32_t { kIdle = 0, kPending = 1, kDone = 2, kAbandoned = 3 };
@@ -80,21 +84,32 @@ private:
     std::atomic<uint32_t> word_{0};
 };
 
-// Requester side: wait up to `timeout_ms` for request `gen`. `take(ms)` blocks
-// on the wake-up (any result; the word is re-checked), `now_ms()` is a
-// monotonic clock. True: completed, results valid. False: abandoned; the
-// writer frees the slot and the requester must not touch it again.
-template <class Take, class Now>
-bool await_request(RequestSlot& slot, uint32_t gen, uint32_t timeout_ms, Take take, Now now_ms) {
+// Requester side: wait up to `timeout_ms` for request `gen`, in slices of at
+// most `slice_ms`. `take(ms)` blocks on the wake-up (any result; the word is
+// re-checked), `now_ms()` is a monotonic clock, and `stop()` is checked
+// before every slice: true gives up at once (another request is owed the
+// worker, or it is shutting down), so a stop is noticed within one slice.
+// True: completed, results valid. False: abandoned; the writer frees the
+// slot and the requester must not touch it again.
+template <class Take, class Now, class Stop>
+bool await_request(RequestSlot& slot, uint32_t gen, uint32_t timeout_ms, uint32_t slice_ms,
+                   Take take, Now now_ms, Stop stop) {
     const uint32_t start = now_ms();
     for (;;) {
         if (slot.done(gen)) return true;
         const uint32_t spent = now_ms() - start;
-        if (spent >= timeout_ms) break;
-        take(timeout_ms - spent);
+        if (spent >= timeout_ms || stop()) break;
+        uint32_t ms = timeout_ms - spent;
+        if (slice_ms && ms > slice_ms) ms = slice_ms;
+        take(ms);
     }
     if (slot.abandon(gen)) return false;
     return slot.done(gen);   // completed just as the wait ran out
+}
+
+template <class Take, class Now>
+bool await_request(RequestSlot& slot, uint32_t gen, uint32_t timeout_ms, Take take, Now now_ms) {
+    return await_request(slot, gen, timeout_ms, 0, take, now_ms, [] { return false; });
 }
 
 }  // namespace fc

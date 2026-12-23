@@ -161,7 +161,7 @@ void test_abort_and_hard_error()
     auto abort_now = [](Client&) -> const char* { return "aborted"; };
     const char* why = run(c, data.data(), data.size(), abort_now, 30'000'000);
     CHECK(why && std::strcmp(why, "aborted") == 0);
-    CHECK(c.calls == 1);
+    CHECK(c.calls == 0);   // checked before the first call
 
     Client e;
     e.fail_at = 0;
@@ -169,16 +169,46 @@ void test_abort_and_hard_error()
     CHECK(why && std::strcmp(why, "send_error") == 0);
 }
 
-// A piece that completes on its last call is never cut, even past the
-// deadline or with a stop pending.
+// A piece that completes on its last call is never cut, even when the
+// deadline passes or a stop arrives during that call.
 void test_complete_piece_not_cut()
 {
     Client c;
     c.call_us = 40'000'000;
     const std::string data(16, 'x');
-    auto stop = [](Client&) -> const char* { return "preempted"; };
+    auto stop = [](Client& cl) -> const char* { return cl.calls > 0 ? "preempted" : nullptr; };
     CHECK(run(c, data.data(), data.size(), stop, 30'000'000) == nullptr);
     CHECK(c.got == data);
+}
+
+// Review blocker 9: the stop is checked before every transport call, the
+// first included, so a piece never starts once the thread is owed back, and
+// a fast client (whole writes, no short write to trigger the old check) is
+// stopped between calls too.
+void test_stop_checked_before_every_call()
+{
+    Client c;
+    const std::string data(64, 'x');
+    auto stop_now = [](Client&) -> const char* { return "preempted"; };
+    const char* why = run(c, data.data(), data.size(), stop_now, 30'000'000);
+    CHECK(why && std::strcmp(why, "preempted") == 0);
+    CHECK(c.calls == 0 && c.got.empty());
+
+    // Progress on every call (8 B each), stop raised after the 3rd call:
+    // exactly 3 calls go out.
+    Client p;
+    p.per_call = 8;
+    auto stop_after3 = [](Client& cl) -> const char* { return cl.calls >= 3 ? "preempted" : nullptr; };
+    why = run(p, data.data(), data.size(), stop_after3, 30'000'000);
+    CHECK(why && std::strcmp(why, "preempted") == 0);
+    CHECK(p.calls == 3 && p.got.size() == 24);
+
+    // An expired deadline is also checked before the first call.
+    Client d;
+    d.now = 31'000'000;
+    why = run(d, data.data(), data.size(), never, 30'000'000);
+    CHECK(why && std::strcmp(why, "timeout") == 0);
+    CHECK(d.calls == 0);
 }
 
 void test_chunk_header()
@@ -208,6 +238,7 @@ int main()
     test_waiting_request_preempts_trickle();
     test_abort_and_hard_error();
     test_complete_piece_not_cut();
+    test_stop_checked_before_every_call();
     test_chunk_header();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

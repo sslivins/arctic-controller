@@ -80,10 +80,15 @@ bool header(uint32_t id, fc::FileSummary* out);
 // Downloads. One at a time (the slow_req worker is a single task).
 struct Download;
 enum class BeginResult { Ok, NotFound, Busy, Unavailable };
+// The caller's stop predicate: true when the download must give its thread
+// back now (a request is queued for the worker past its share, or the
+// worker is shutting down). Every wait on the writer task checks it before
+// each slice of fc::kWaitSliceMs, so a stop is noticed within one slice.
+using StopFn = bool (*)(void* ctx);
 // Returns nullptr and the reason when the download can't start: NotFound,
-// or Busy (another download holds the slot, or the writer did not answer in
-// time: retry later). The buffers live in PSRAM.
-Download* dl_begin(uint32_t id, BeginResult* why);
+// or Busy (another download holds the slot, the writer did not answer in
+// time, or `stop` fired: retry later). The buffers live in PSRAM.
+Download* dl_begin(uint32_t id, BeginResult* why, StopFn stop = nullptr, void* stop_ctx = nullptr);
 // Next verified chunk; `data`/`len`/`flags` point into the download's buffer.
 // Blocks until the writer task has read it (bounded).
 // The writer's firmware version from the file's descriptor (JSON-safe).

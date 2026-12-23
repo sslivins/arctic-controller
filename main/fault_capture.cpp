@@ -135,6 +135,8 @@ struct Download {
     bool begin_ok;
     bool desc_ok;
     bool abandoned;            // the last request timed out: the writer releases the slot
+    fault_capture::StopFn stop;   // the caller's stop predicate (may be null)
+    void* stop_ctx;
     fc::Descriptor desc;
 };
 
@@ -483,9 +485,10 @@ bool header(uint32_t id, fc::FileSummary* out) {
     return found;
 }
 
-// Hands the request in d->op to the writer task and waits (bounded). On a
-// timeout the request is abandoned: the writer frees the slot when it gets
-// to it, and the caller must stop using `d` (dl_end only).
+// Hands the request in d->op to the writer task and waits (bounded, in
+// slices, giving up at once when the caller's stop predicate fires). On a
+// timeout or stop the request is abandoned: the writer frees the slot when
+// it gets to it, and the caller must stop using `d` (dl_end only).
 static bool proxy(Download* d, uint8_t op) {
     if (!d || !s_writer || d->abandoned) return false;
     d->op = op;
@@ -494,9 +497,10 @@ static bool proxy(Download* d, uint8_t op) {
     // A late wake-up from an earlier request may still be pending; the wait
     // re-checks the slot for this request's generation after every wake-up.
     const bool done = fc::await_request(
-        s_req, gen, kDownloadWaitMs,
+        s_req, gen, kDownloadWaitMs, fc::kWaitSliceMs,
         [](uint32_t ms) { xSemaphoreTake(s_dl_done, pdMS_TO_TICKS(ms ? ms : 1)); },
-        [] { return (uint32_t)(esp_timer_get_time() / 1000); });
+        [] { return (uint32_t)(esp_timer_get_time() / 1000); },
+        [d] { return d->stop && d->stop(d->stop_ctx); });
     if (!done) {
         d->abandoned = true;
         return false;
@@ -505,7 +509,7 @@ static bool proxy(Download* d, uint8_t op) {
     return true;
 }
 
-Download* dl_begin(uint32_t id, BeginResult* why) {
+Download* dl_begin(uint32_t id, BeginResult* why, StopFn stop, void* stop_ctx) {
     *why = BeginResult::NotFound;
     if (!s_store) {
         *why = BeginResult::Unavailable;
@@ -520,6 +524,8 @@ Download* dl_begin(uint32_t id, BeginResult* why) {
     s_dl->abandoned = false;
     s_dl->begin_ok = false;
     s_dl->desc_ok = false;
+    s_dl->stop = stop;
+    s_dl->stop_ctx = stop_ctx;
     if (!proxy(s_dl, kOpBegin)) {
         *why = BeginResult::Busy;
         dl_end(s_dl);

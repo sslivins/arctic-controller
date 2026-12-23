@@ -304,3 +304,9 @@ add_test(NAME fc_handshake COMMAND test_fc_handshake)
 add_executable(test_bounded_send test_bounded_send.cpp)
 target_include_directories(test_bounded_send PRIVATE ${MAIN_DIR})
 add_test(NAME bounded_send COMMAND test_bounded_send)
+
+# Fault-capture response transport: bounded headers/body, budgets, close
+# grace, queued-request latency bound (simulated clock and socket).
+add_executable(test_fc_transport test_fc_transport.cpp)
+target_include_directories(test_fc_transport PRIVATE ${MAIN_DIR})
+add_test(NAME fc_transport COMMAND test_fc_transport)

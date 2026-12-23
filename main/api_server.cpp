@@ -75,6 +75,7 @@
 #include "slow_request.h"
 #include "httpd_watch.h"
 #include "bounded_send.h"
+#include "fc_transport.h"
 #include <esp_http_server.h>
 #include <esp_https_server.h>
 #include <esp_tls.h>
@@ -5465,6 +5466,83 @@ static void fc_send_busy(httpd_req_t* req, const char* msg)
     send_json_error(req, "503 Service Unavailable", msg);
 }
 
+// Transport for both fault-capture endpoints (see fc_transport.h): every byte,
+// headers included, goes out in bounded calls. A call first waits (at most
+// kWritableWaitUs) for lwIP to report the socket writable, which it does only
+// with more than TCP_SNDLOWAT free, then passes at most kCallBytes: over TLS
+// that is one record, which the send buffer then takes whole, so the call
+// returns without waiting on the peer. The SO_SNDTIMEO backstop (FcSendTimeout)
+// must be in place first or the handler refuses to stream.
+namespace {
+static_assert(CONFIG_LWIP_TCP_SND_BUF_DEFAULT / 2 >= (int)fct::kCallBytes + 64,
+              "a writable socket (TCP_SNDLOWAT free) must take one whole call");
+
+struct FcIo {
+    httpd_req_t* req;
+    int fd;
+    bool on_worker;
+    fct::Budget budget;
+
+    int send(const char* b, size_t n)
+    {
+        fd_set w;
+        FD_ZERO(&w);
+        FD_SET(fd, &w);
+        struct timeval tv = {0, fct::kWritableWaitUs};
+        const int s = select(fd + 1, nullptr, &w, nullptr, &tv);
+        if (s == 0) return 0;
+        if (s < 0) return -1;
+        const int r = httpd_send(req, b, n > fct::kCallBytes ? fct::kCallBytes : n);
+        // Plain sockets report the SO_SNDTIMEO expiry as HTTPD_SOCK_ERR_TIMEOUT,
+        // TLS as WANT_WRITE (the record stays buffered in mbedtls; the retry
+        // passes the same bytes again, as mbedtls requires).
+        if (r == HTTPD_SOCK_ERR_TIMEOUT || r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) return 0;
+        return r < 0 ? -1 : r;
+    }
+    int64_t now() const { return esp_timer_get_time(); }
+    const char* stop() const
+    {
+        return budget.stop(now(), on_worker && slow_request_waiting(), on_worker && slow_request_aborting());
+    }
+};
+using FcWriter = fct::Writer<FcIo>;
+
+// For fault_capture::dl_begin: abandon a wait on the writer task as soon as the
+// worker is owed back.
+bool fc_dl_stop(void* ctx)
+{
+    return static_cast<const FcIo*>(ctx)->stop() != nullptr;
+}
+
+// Sets the socket's short send timeout and restores it after (the session
+// may serve further requests). ok() false: the timeout could not be set, and
+// the caller must not stream (fail closed).
+class FcSendTimeout {
+public:
+    explicit FcSendTimeout(int fd) : fd_(fd)
+    {
+        socklen_t len = sizeof(old_);
+        saved_ = fd_ >= 0 && getsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &old_, &len) == 0;
+        if (saved_) {
+            struct timeval tv = {0, fct::kSendTimeoutUs};
+            set_ = setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+        }
+    }
+    ~FcSendTimeout()
+    {
+        if (set_) setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &old_, sizeof(old_));
+    }
+    bool ok() const { return set_; }
+
+private:
+    int fd_;
+    bool saved_ = false;
+    bool set_ = false;
+    struct timeval old_ = {};
+};
+
+constexpr const char* kFcCors = "Access-Control-Allow-Origin: *\r\n";
+}  // namespace
 static esp_err_t fault_captures_list_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
@@ -5497,8 +5575,18 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
     const size_t first = offset < n ? offset : n;
     const size_t last = n - first > limit ? first + limit : n;
 
-    set_json_content_type(req);
-    DiagJsonStream out(req);
+    // Server thread: the whole response is bounded by kListBudgetUs (headers
+    // included), whatever the client does; past it the connection is cut.
+    const int64_t t0 = esp_timer_get_time();
+    FcIo io = {req, httpd_req_to_sockfd(req), false, {t0, false, t0 + fct::kListBudgetUs}};
+    FcSendTimeout send_timeout(io.fd);
+    if (!send_timeout.ok()) {
+        ESP_LOGW(TAG, "fault capture list refused: no send timeout on fd %d", io.fd);
+        return ESP_FAIL;   // closes the connection
+    }
+    FcWriter wr(io);
+    DiagJsonStream out(req, FcWriter::sink, &wr);
+    if (!wr.begin("200 OK", "application/json", kFcCors)) return ESP_FAIL;
     if (st.reason) {
         out.add("{\"available\":%s,\"reason\":\"%s\",", st.available ? "true" : "false", st.reason);
     } else {
@@ -5540,7 +5628,9 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
                 (unsigned long)f.post_s, f.expiry_unknown ? "true" : "false");
     }
     out.add("]}");
-    return out.finish();
+    if (out.finish() == ESP_OK) return ESP_OK;
+    ESP_LOGW(TAG, "fault capture list cut: %s", wr.reason() ? wr.reason() : "send_error");
+    return ESP_FAIL;
 }
 
 static esp_err_t fault_capture_download_handler(httpd_req_t* req);
@@ -5576,87 +5666,6 @@ static esp_err_t fault_capture_get_handler(httpd_req_t* req)
     return slow_request_defer(req, fault_capture_get_handler);
 }
 
-// Download transport (see bounded_send.h): the worker never blocks on a slow
-// client for longer than one short socket timeout before it re-checks whether
-// it must stop. The first piece goes through httpd_resp_send_chunk so IDF
-// sends the status line and headers (the fresh socket's empty buffer takes
-// it at once); later pieces are framed here and sent one transport call at a
-// time.
-namespace {
-constexpr int64_t kFcPieceDeadlineUs = 30LL * 1000 * 1000;  // one piece, slow client
-constexpr int64_t kFcPreemptAfterUs = 5LL * 1000 * 1000;    // worker share before a queued request wins
-constexpr long kFcSendTimeoutUs = 250 * 1000;               // per transport call
-
-struct FcSender {
-    httpd_req_t* req;
-    int64_t t0;
-    bool headers_sent;
-    const char* reason;  // why sending stopped (null while ok)
-};
-
-const char* fc_send_stop(const FcSender& s)
-{
-    if (slow_request_aborting()) return "aborted";
-    if (esp_timer_get_time() - s.t0 > kFcPreemptAfterUs && slow_request_waiting()) return "preempted";
-    return nullptr;
-}
-
-bool fc_send_piece(FcSender& s, const char* buf, size_t len)
-{
-    auto send = [&s](const char* b, size_t n) -> int {
-        const int r = httpd_send(s.req, b, n);
-        // Plain sockets report the SO_SNDTIMEO expiry as HTTPD_SOCK_ERR_TIMEOUT,
-        // TLS as WANT_WRITE (the record stays buffered in mbedtls; the retry
-        // passes the same bytes again, as mbedtls requires).
-        if (r == HTTPD_SOCK_ERR_TIMEOUT || r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) return 0;
-        return r < 0 ? -1 : r;
-    };
-    auto now = [] { return (int64_t)esp_timer_get_time(); };
-    auto stop = [&s] { return fc_send_stop(s); };
-    s.reason = bsend::send_all(buf, len, send, now, stop, esp_timer_get_time() + kFcPieceDeadlineUs);
-    return s.reason == nullptr;
-}
-
-bool fc_send(void* ctx, const char* buf, size_t len)
-{
-    FcSender& s = *static_cast<FcSender*>(ctx);
-    if (!s.headers_sent) {
-        s.headers_sent = true;
-        if (httpd_resp_send_chunk(s.req, buf, buf ? (ssize_t)len : 0) == ESP_OK) return true;
-        s.reason = "send_error";
-        return false;
-    }
-    if (!buf) return fc_send_piece(s, "0\r\n\r\n", 5);
-    char hdr[20];
-    const size_t h = bsend::chunk_header(len, hdr, sizeof(hdr));
-    return h && fc_send_piece(s, hdr, h) && fc_send_piece(s, buf, len) && fc_send_piece(s, "\r\n", 2);
-}
-
-// Shortens the socket's send timeout for the download and restores it after
-// (the session may serve further requests).
-class FcSendTimeout {
-public:
-    explicit FcSendTimeout(httpd_req_t* req) : fd_(httpd_req_to_sockfd(req))
-    {
-        socklen_t len = sizeof(old_);
-        saved_ = fd_ >= 0 && getsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &old_, &len) == 0;
-        if (saved_) {
-            struct timeval tv = {0, kFcSendTimeoutUs};
-            setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        }
-    }
-    ~FcSendTimeout()
-    {
-        if (saved_) setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &old_, sizeof(old_));
-    }
-
-private:
-    int fd_;
-    bool saved_ = false;
-    struct timeval old_ = {};
-};
-}  // namespace
-
 // Worker: decode every verified chunk into /raw-shaped frames.
 static esp_err_t fault_capture_download_handler(httpd_req_t* req)
 {
@@ -5666,27 +5675,45 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
     };
     // One download at a time (single worker); PSRAM, the stack stays small.
     EXT_RAM_BSS_ATTR static Ctx ctx;
+    // The worker's budget starts here, before any wait on the writer task.
+    const int64_t t0 = esp_timer_get_time();
+    FcIo io = {req, httpd_req_to_sockfd(req), true, {t0, true, INT64_MAX}};
+    FcSendTimeout send_timeout(io.fd);
+    if (!send_timeout.ok()) {
+        // No bounded transport: refuse rather than risk an unbounded send.
+        ESP_LOGW(TAG, "fault capture download refused: no send timeout on fd %d", io.fd);
+        return ESP_FAIL;   // the worker closes the connection
+    }
+    FcWriter wr(io);
     const uint32_t id = fc_parse_id(req);
     // The summary is the RAM snapshot; the descriptor (fw) is read by the writer.
     if (!fault_capture::header(id, &ctx.sum)) {
-        send_json_error(req, "404 Not Found", "not found");
-        return ESP_OK;
+        return wr.reply("404 Not Found", kFcCors, "{\"error\":\"not found\"}") ? ESP_OK : ESP_FAIL;
     }
     fault_capture::BeginResult why = fault_capture::BeginResult::NotFound;
-    fault_capture::Download* dl = fault_capture::dl_begin(id, &why);
+    fault_capture::Download* dl = fault_capture::dl_begin(id, &why, fc_dl_stop, &io);
     if (!dl) {
-        if (why == fault_capture::BeginResult::NotFound) send_json_error(req, "404 Not Found", "not found");
-        else fc_send_busy(req, "another fault capture download is running");
-        return ESP_OK;
+        bool sent;
+        if (why == fault_capture::BeginResult::NotFound) {
+            sent = wr.reply("404 Not Found", kFcCors, "{\"error\":\"not found\"}");
+        } else {
+            // A stopped wait is answered after the stop: the client may retry.
+            wr.closing();
+            sent = wr.reply("503 Service Unavailable", "Access-Control-Allow-Origin: *\r\nRetry-After: 5\r\n",
+                            "{\"error\":\"fault capture downloads are busy\"}");
+        }
+        return sent ? ESP_OK : ESP_FAIL;
     }
     const fc::FileSummary& s = ctx.sum;
     char fw[sizeof(fc::Descriptor::fw) + 1] = {};
     fault_capture::dl_fw(dl, fw, sizeof(fw));
 
-    set_json_content_type(req);
-    FcSendTimeout send_timeout(req);
-    FcSender sender = {req, esp_timer_get_time(), false, nullptr};
-    DiagJsonStream out(req, fc_send, &sender);
+    DiagJsonStream out(req, FcWriter::sink, &wr);
+    if (!wr.begin("200 OK", "application/json", kFcCors)) {
+        fault_capture::dl_end(dl);
+        ESP_LOGW(TAG, "fault capture %lu download cut: %s", (unsigned long)s.id, wr.reason());
+        return ESP_FAIL;
+    }
     out.add("{\"id\":%lu,\"header\":{\"code\":\"%s\",\"site\":%u,\"trip_unix\":%lu,\"synced\":%s,\"kind\":\"%s\",",
             (unsigned long)s.id, fault_capture::code_name(s.site), (unsigned)s.site, (unsigned long)s.trip_unix,
             s.trip_unix ? "true" : "false", fc_kind_name(s.kind));
@@ -5694,26 +5721,24 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
             "\"open\":%s},\"frames\":[",
             fw, (unsigned long)s.pre_s, (unsigned long)s.post_s, (unsigned long)s.episode,
             s.complete ? "true" : "false", s.damaged ? "true" : "false", s.open ? "true" : "false");
-
     ctx.dec.reset(s.base_mono);
     const int64_t trip = (int64_t)s.trip_mono;
-    // Clean stops between chunks, so the response still ends with
-    // end.truncated: 30 s per chunk for the writer's answer, and a queued
-    // request preempts the download once it has had 5 s of the worker.
-    // Inside a send, fc_send applies the same preemption and a 30 s
-    // per-piece bound, and cuts the connection.
+    // Clean stops between chunks (and inside a wait on the writer), so the
+    // response still ends with end.truncated, sent within kCloseGraceUs: 30 s
+    // per chunk for the writer's answer, and a queued request preempts the
+    // download once it has had 5 s of the worker (io.stop()). Inside a send,
+    // the writer applies the same stop and a 30 s per-piece bound, and cuts
+    // the connection.
     constexpr int64_t kChunkDeadlineUs = 30LL * 1000 * 1000;
-    const int64_t t0 = sender.t0;
     int64_t last_chunk = t0;
     bool first = true;
     bool trigger_sent = false;
     uint32_t frames = 0;
     const char* reason = nullptr;
     for (;;) {
-        if (slow_request_aborting()) { reason = "aborted"; break; }
+        if ((reason = io.stop()) != nullptr) break;
         const int64_t now = esp_timer_get_time();
         if (now - last_chunk > kChunkDeadlineUs) { reason = "timeout"; break; }
-        if (now - t0 > kFcPreemptAfterUs && slow_request_waiting()) { reason = "preempted"; break; }
         last_chunk = now;
         const uint8_t* data = nullptr;
         uint16_t len = 0;
@@ -5722,7 +5747,9 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
         if (step == fc::Store::Step::End) break;
         if (step == fc::Store::Step::Gone) { reason = "evicted"; break; }
         if (step == fc::Store::Step::ReadError) {
-            reason = fault_capture::dl_abandoned(dl) ? "timeout" : "read_error";
+            // Abandoned: the wait was stopped (io.stop()) or ran out.
+            if (!fault_capture::dl_abandoned(dl)) reason = "read_error";
+            else if ((reason = io.stop()) == nullptr) reason = "timeout";
             break;
         }
         if (step != fc::Store::Step::Chunk) { reason = "damaged"; break; }
@@ -5767,15 +5794,18 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
     }
     fault_capture::dl_end(dl);
     if (!trigger_sent && !reason) fc_add_marker(out, &first, 0, fc::kTripTrigger, s.site);
+    // A clean stop: the trailer may still go out, ignoring the stop, for a
+    // short grace.
+    if (reason) wr.closing();
     if (reason) {
         out.add("],\"end\":{\"frames\":%lu,\"truncated\":true,\"reason\":\"%s\"}}", (unsigned long)frames, reason);
     } else {
         out.add("],\"end\":{\"frames\":%lu,\"truncated\":false,\"reason\":null}}", (unsigned long)frames);
     }
     const esp_err_t ret = out.finish();
-    if (sender.reason) {
+    if (!wr.ok()) {
         // Cut mid-response; the worker closes the connection.
-        ESP_LOGW(TAG, "fault capture %lu download cut: %s", (unsigned long)s.id, sender.reason);
+        ESP_LOGW(TAG, "fault capture %lu download cut: %s", (unsigned long)s.id, wr.reason());
     }
     return ret;
 }
