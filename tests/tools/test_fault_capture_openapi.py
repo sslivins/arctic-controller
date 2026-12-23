@@ -158,21 +158,44 @@ def test_download_errors_documented():
     assert "Retry-After" in responses["503"]["headers"]
 
 
-def test_download_id_range_matches_firmware_parser():
-    """Every id the spec allows must reach the lookup (unknown -> 404), not a
-    400 from the parser: schemathesis sends large in-range ids as positive data."""
+def _firmware_fn(source: str, signature: str) -> str:
+    start = source.index(signature)
+    return source[start:source.index("\n}\n", start)]
+
+
+def test_parameter_ranges_match_firmware_parser():
+    """Every id/offset/limit the spec allows must get past the parser (an
+    unknown id -> 404), and the parser must refuse what the spec excludes
+    (400): schemathesis sends in-range edge values as positive data."""
     import re
 
-    params = {p["name"]: p for p in SPEC["paths"][ONE]["get"]["parameters"]}
-    schema = params["id"]["schema"]
-    assert schema["minimum"] == 1
-    assert schema["maximum"] == 2**32 - 1
-    firmware = (ROOT / "main" / "api_server.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
-    start = firmware.index("static uint32_t fc_parse_id(httpd_req_t* req)")
-    body = firmware[start:firmware.index("\n}\n", start)]
-    digits = int(re.search(r"end - p > (\d+)", body).group(1))
-    assert digits >= len(str(schema["maximum"])), "parser rejects in-range ids by length"
-    assert "UINT32_MAX" in body, "parser must bound the id at the documented maximum"
+    src = (ROOT / "main" / "api_server.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
+    store = (ROOT / "main" / "fault_capture_store.h").read_text(encoding="utf-8")
+    parser = _firmware_fn(src, "static bool fc_parse_u32(const char* p, const char* end, uint32_t lo, uint32_t hi, uint32_t* out)\n{")
+    digits = int(re.search(r"end - p > (\d+)", parser).group(1))
+    assert "uint64_t v" in parser and "v < lo || v > hi" in parser, "parser must bound in 64 bits"
+
+    one = {p["name"]: p["schema"] for p in SPEC["paths"][ONE]["get"]["parameters"]}
+    assert (one["id"]["minimum"], one["id"]["maximum"]) == (1, 2**32 - 1)
+    id_fn = _firmware_fn(src, "static uint32_t fc_parse_id(httpd_req_t* req)\n{")
+    assert "fc_parse_u32(slash + 1, uri + ulen, 1, UINT32_MAX" in id_fn
+    assert digits >= len(str(one["id"]["maximum"])), "parser rejects in-range ids by length"
+
+    lst = {p["name"]: p["schema"] for p in SPEC["paths"][LIST]["get"]["parameters"]}
+    handler = _firmware_fn(src, "static esp_err_t fault_captures_list_handler(httpd_req_t* req)\n{")
+    consts = {k: int(v) for k, v in re.findall(r"constexpr uint32_t (k\w+) = (\d+);", handler)}
+    max_files = int(re.search(r"constexpr size_t kMaxFiles = (\d+);", store).group(1))
+    assert "kMaxOffset = (uint32_t)fc::kMaxFiles" in handler
+    consts["kMaxOffset"] = max_files
+    table = dict((k, (int(lo), consts[hi])) for k, lo, hi in
+                 re.findall(r'\{"(\w+)", (\d+), (k\w+), &\w+\}', handler))
+    assert set(table) == {"offset", "limit"}, "query parameter table not found"
+    for name, (lo, hi) in table.items():
+        assert (lst[name]["minimum"], lst[name]["maximum"]) == (lo, hi), name
+        assert lo <= lst[name]["default"] <= hi
+        assert digits >= len(str(hi))
+    assert lst["limit"]["default"] == consts["kDefaultLimit"]
+    assert "atoi" not in handler, "list parameters must use the bounded parser"
 
 
 def test_capture_config_route_documented():

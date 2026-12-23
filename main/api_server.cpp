@@ -5429,6 +5429,22 @@ static void fc_add_marker(DiagJsonStream& out, bool* first, int64_t t_rel, uint8
     *first = false;
 }
 
+// Bounded unsigned decimal for the fault-capture routes: [p, end) must be 1-10
+// digits whose value lies in [lo, hi] (the range docs/openapi.yaml declares).
+// No sign, no whitespace, no overflow: anything else is rejected (a 400).
+static bool fc_parse_u32(const char* p, const char* end, uint32_t lo, uint32_t hi, uint32_t* out)
+{
+    if (p >= end || end - p > 10) return false;
+    uint64_t v = 0;
+    for (; p < end; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10 + (uint64_t)(*p - '0');
+    }
+    if (v < lo || v > hi) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
 // Parses the {id} after the last '/'; 0 on malformed input.
 static uint32_t fc_parse_id(httpd_req_t* req)
 {
@@ -5440,17 +5456,10 @@ static uint32_t fc_parse_id(httpd_req_t* req)
         if (uri[i] == '/') slash = uri + i;
     }
     if (!slash) return 0;
-    const char* p = slash + 1;
-    const char* end = uri + ulen;
     // Any id in the documented range 1..UINT32_MAX parses (an unknown one is
     // then a 404); 0, non-digits and anything larger are a 400.
-    if (p == end || end - p > 10) return 0;
-    uint64_t v = 0;
-    for (; p < end; ++p) {
-        if (*p < '0' || *p > '9') return 0;
-        v = v * 10 + (uint64_t)(*p - '0');
-    }
-    return v > UINT32_MAX ? 0 : (uint32_t)v;
+    uint32_t v = 0;
+    return fc_parse_u32(slash + 1, uri + ulen, 1, UINT32_MAX, &v) ? v : 0;
 }
 
 static void fc_send_unavailable(httpd_req_t* req, const fault_capture::Status& st)
@@ -5564,21 +5573,34 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
         return ESP_OK;
     }
     // Paged, so one request on the server thread sends a bounded amount
-    // (the region can hold up to fc::kMaxFiles captures).
-    constexpr size_t kDefaultLimit = 32;
-    constexpr size_t kMaxLimit = 64;
-    size_t offset = 0;
-    size_t limit = kDefaultLimit;
+    // (the region can hold up to fc::kMaxFiles captures). The documented
+    // ranges: offset 0..kMaxFiles (== total gives an empty page), limit
+    // 1..kMaxLimit. Out of range, non-numeric, too long or an over-long
+    // query string is a 400, like the capture id.
+    constexpr uint32_t kDefaultLimit = 32;
+    constexpr uint32_t kMaxLimit = 64;
+    constexpr uint32_t kMaxOffset = (uint32_t)fc::kMaxFiles;
+    uint32_t offset = 0;
+    uint32_t limit = kDefaultLimit;
     char query[64];
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    const esp_err_t qerr = httpd_req_get_url_query_str(req, query, sizeof(query));
+    if (qerr == ESP_ERR_HTTPD_RESULT_TRUNC) {
+        send_json_error(req, "400 Bad Request", "query too long");
+        return ESP_OK;
+    }
+    if (qerr == ESP_OK) {
         char param[12];
-        if (httpd_query_key_value(query, "offset", param, sizeof(param)) == ESP_OK) {
-            const int v = atoi(param);
-            offset = v > 0 ? (size_t)v : 0;
-        }
-        if (httpd_query_key_value(query, "limit", param, sizeof(param)) == ESP_OK) {
-            const int v = atoi(param);
-            limit = v < 1 ? 1 : ((size_t)v > kMaxLimit ? kMaxLimit : (size_t)v);
+        struct Q { const char* key; uint32_t lo, hi; uint32_t* out; };
+        const Q qs[] = {{"offset", 0, kMaxOffset, &offset}, {"limit", 1, kMaxLimit, &limit}};
+        for (const Q& q : qs) {
+            const esp_err_t e = httpd_query_key_value(query, q.key, param, sizeof(param));
+            if (e == ESP_ERR_NOT_FOUND) continue;
+            if (e != ESP_OK || !fc_parse_u32(param, param + strlen(param), q.lo, q.hi, q.out)) {
+                char msg[48];
+                snprintf(msg, sizeof(msg), "invalid %s", q.key);
+                send_json_error(req, "400 Bad Request", msg);
+                return ESP_OK;
+            }
         }
     }
     // Web server thread only (one full-size server at a time), like /raw.
