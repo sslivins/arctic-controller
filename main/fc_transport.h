@@ -38,7 +38,14 @@ constexpr int64_t kListBudgetUs = 3LL * 1000 * 1000;     // whole list response,
 // with more than TCP_SNDLOWAT (here 4,320 B of 8,640) free, so the call's
 // bytes (and, over TLS, its one record) fit the send buffer and the call
 // returns without waiting on the peer. SO_SNDTIMEO (kSendTimeoutUs) is the
-// backstop; the handlers refuse to stream without it.
+// backstop; the handlers refuse to stream without it. Over HTTPS this holds
+// only because the web servers post no esp_event (otherwise every TLS send
+// waited up to 2 s on the event queue): api_server.cpp fails the build if
+// CONFIG_HTTPD_ENABLE_EVENTS or CONFIG_ESP_HTTPS_SERVER_EVENTS is set.
+// Queued-request wait: 5 s - (age at enqueue) + one flash-read slice
+// (fc::kWaitSliceMs) + one call (kWritableWaitUs + CPU) + kCloseGraceUs,
+// plus kSendTimeoutUs per partial lwIP send only if the writable report
+// were wrong.
 constexpr long kWritableWaitUs = 100L * 1000;
 constexpr size_t kCallBytes = 2048;
 constexpr long kSendTimeoutUs = 250L * 1000;

@@ -5473,6 +5473,18 @@ static void fc_send_busy(httpd_req_t* req, const char* msg)
 // that is one record, which the send buffer then takes whole, so the call
 // returns without waiting on the peer. The SO_SNDTIMEO backstop (FcSendTimeout)
 // must be in place first or the handler refuses to stream.
+//
+// Per-call bound, HTTP and HTTPS alike: <= kWritableWaitUs in select, then
+// CPU time (TLS record encryption) and one lwIP send that finds room. The
+// web servers post no esp_event (sdkconfig.defaults; checked below): with
+// events on, httpd_ssl_send waited up to 2 s per call for a full default
+// event queue, outside both this bound and the socket timeout. The SO_SNDTIMEO
+// backstop (kSendTimeoutUs per lwIP send) only applies if lwIP's writable
+// report were wrong; mbedtls re-sends a partly sent record, so that case
+// adds kSendTimeoutUs per partial send, at most a few for one record.
+#if CONFIG_HTTPD_ENABLE_EVENTS || CONFIG_ESP_HTTPS_SERVER_EVENTS
+#error "Web server events post with a 2 s wait inside every send: keep CONFIG_HTTPD_ENABLE_EVENTS and CONFIG_ESP_HTTPS_SERVER_EVENTS off (#429)"
+#endif
 namespace {
 static_assert(CONFIG_LWIP_TCP_SND_BUF_DEFAULT / 2 >= (int)fct::kCallBytes + 64,
               "a writable socket (TCP_SNDLOWAT free) must take one whole call");

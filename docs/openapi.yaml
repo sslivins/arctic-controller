@@ -5042,6 +5042,13 @@ paths:
         when the web server is stopping); a stop in the middle of a frame,
         or a client that stops reading for 30 s, closes the connection
         mid-response: the body then has no `end` and is not valid JSON.
+        Each send waits at most 100 ms for the socket to be writable and
+        passes at most 2 KiB, over HTTP and HTTPS alike (the web servers post
+        no events, so no send waits on the event queue). A queued request
+        therefore waits for the download to yield about 5 s plus one send,
+        the in-flight flash-read wait (50 ms slices) and a 300 ms close
+        grace; a 250 ms socket send timeout per network-stack send is the
+        backstop if the socket's writable report is wrong.
       operationId: getFaultCapture
       x-internal: true
       security:
