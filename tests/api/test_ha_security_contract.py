@@ -287,7 +287,24 @@ def test_device_tests_cover_http_then_https() -> None:
     assert "continue-on-error:" not in workflow[workflow.index("- name: HTTP to HTTPS"):step]
     revert_step = workflow[workflow.index("- name: HTTPS to HTTP"):revert]
     assert "continue-on-error:" not in revert_step
-    assert "if: always() && steps.tls_transition.outcome == 'success'" in revert_step
+    # The revert always runs once the transition succeeded. The only extra
+    # conditions allowed are the bench gates (lease held, no unrecovered USB
+    # migration): a plain conjunction, nothing that could skip it otherwise.
+    ifs = [line.strip() for line in revert_step.splitlines() if line.strip().startswith("if:")]
+    assert len(ifs) == 1, ifs
+    expr = ifs[0][len("if:"):].strip()
+    assert "||" not in expr and "!" not in expr.replace("!=", "") and "(" not in expr.replace("always()", ""), expr
+    terms = [t.strip() for t in expr.split("&&")]
+    assert terms[0] == "always()", expr
+    assert "steps.tls_transition.outcome == 'success'" in terms, expr
+    allowed = {
+        "always()",
+        "steps.tls_transition.outcome == 'success'",
+        "steps.lease.outcome == 'success'",
+        "steps.bench_ok.outcome == 'success'",
+    }
+    assert set(terms) <= allowed, f"unexpected condition on the TLS revert: {set(terms) - allowed}"
+    assert len(terms) == len(set(terms)), expr
 
     # A throwaway certificate, so no real private key travels over HTTP.
     assert "generate_cert(" in transition
