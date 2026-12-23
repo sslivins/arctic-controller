@@ -815,6 +815,9 @@ static void applyMaconMapping(const MaconCoverage* cov, uint32_t now) {
     // Telemetry sample boundary first: the cut must see only readings from
     // before the deadline (#429 rev 3 item 8).
     cutIfDueLocked(now);
+    // A cut taken while this mapping was in flight (its timestamp predates
+    // the lock) moves the reading to that deadline (#429 review, item 8).
+    now = s_telemetry_feed.accepted_ms(now);
     if (cov != nullptr) {
         if (cov->status_updated) s_holding_window_ms = now;
         if (cov->telemetry_updated) s_telemetry_window_ms = now;

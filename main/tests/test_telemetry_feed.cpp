@@ -242,7 +242,34 @@ static void test_time_weighted_average() {
     CHECK_EQ_L(s.compressor_deci_hz, 700);
 }
 
+// #429 review item 8: applyMaconMapping() stamps its reading before it decodes
+// and takes the state lock, so the recorder can cut at B while a mapping
+// stamped B-500 is in flight. The late reading must start at B: the 500 ms
+// before B must not be counted again in the next interval, and the closed
+// sample keeps the value it had.
+static void test_late_mapping_after_cut() {
+    Rig r;
+    r.run(kBoth, 1000, 30000);                 // 62 Hz up to the deadline
+    history_telemetry_sample_t s;
+    r.cut(30000, &s);
+    CHECK_EQ_L(s.compressor_deci_hz, 620);
+    r.src.set_value(MaconField::CompressorFreq, 80);
+    r.deliver(kBoth, 29500);                    // in flight across the cut
+    CHECK_EQ_L(r.feed.accepted_ms(29500), 30000);
+    CHECK_EQ_L(r.feed.accepted_ms(30001), 30001);
+    // Freshness is stamped at the accepted time too (30 s + 90 s).
+    CHECK(r.feed.fresh(MaconField::CompressorFreq, 29500 + TelemetryFeed::kFreshnessMs + 300));
+    r.run(kBoth, 30500, 45000);                 // 80 Hz over [30, 45) s
+    r.src.set_value(MaconField::CompressorFreq, 40);
+    r.run(kBoth, 45000, 60000);                 // 40 Hz over [45, 60) s
+    r.cut(60000, &s);
+    // Exactly 15 s at each value. Integrating the late reading from 29.5 s
+    // would weight 80 Hz by 15.5 s and give 603.
+    CHECK_EQ_L(s.compressor_deci_hz, 600);
+}
+
 int main() {
+    test_late_mapping_after_cut();
     test_window_layout();
     test_both_windows();
     test_holding_window_missing();

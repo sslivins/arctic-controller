@@ -46,6 +46,14 @@ public:
     void ingest(const MaconCoverage* cov, bool demo, const MaconState& ms,
                 bool perf_valid, uint32_t heat_w, uint32_t now_ms);
 
+    // The time an ingest stamped `now_ms` is accepted at. The controller takes
+    // its timestamp before decoding and before the state lock, so a cut at
+    // deadline B can land while a mapping stamped just before B is in flight.
+    // Such a late reading is accepted at B: integration never moves behind the
+    // last emitted cut (no overlap is counted twice), and the closed sample
+    // keeps what it had (#429 review, item 8).
+    uint32_t accepted_ms(uint32_t now_ms) const;
+
     // True while the last window that carried `f` is younger than
     // kFreshnessMs.
     bool fresh(MaconField f, uint32_t now_ms) const;
@@ -62,6 +70,7 @@ public:
 
 private:
     uint32_t field_ms_[MACON_FIELD_COUNT] = {};
+    uint32_t last_cut_ms_ = 0;   // deadline of the last take(); 0 = none yet
     energy::PowerAverager power_{kFreshnessMs};
     energy::PerfAverager perf_{kFreshnessMs};
     energy::PowerAverager hz_{kFreshnessMs};    // compressor Hz x10

@@ -27,6 +27,7 @@ TelemetryFeed::Readings TelemetryFeed::readings_from(const MaconState& ms) {
 
 void TelemetryFeed::ingest(const MaconCoverage* cov, bool demo, const MaconState& ms,
                            bool perf_valid, uint32_t heat_w, uint32_t now) {
+    now = accepted_ms(now);
     if (cov != nullptr) {
         for (uint8_t i = 0; i < MACON_FIELD_COUNT; ++i) {
             if (cov->covers(static_cast<MaconField>(i))) field_ms_[i] = now ? now : 1;
@@ -44,6 +45,11 @@ void TelemetryFeed::ingest(const MaconCoverage* cov, bool demo, const MaconState
     if (arrived(MaconField::AcCurrent)) {
         amps_.add(now, ms.ac_current_valid, (uint32_t)ms.ac_current * 10u);
     }
+}
+
+uint32_t TelemetryFeed::accepted_ms(uint32_t now) const {
+    if (last_cut_ms_ != 0 && (int32_t)(now - last_cut_ms_) < 0) return last_cut_ms_;
+    return now;
 }
 
 bool TelemetryFeed::fresh(MaconField f, uint32_t now) const {
@@ -70,6 +76,8 @@ void TelemetryFeed::fill_snapshot(const Readings& r, uint32_t now, TelemetrySnap
 }
 
 void TelemetryFeed::take(uint32_t b, TelemetryCut* c) {
+    // Deadlines only move forward; a late take() never rewinds.
+    if (last_cut_ms_ == 0 || (int32_t)(b - last_cut_ms_) > 0) last_cut_ms_ = b;
     c->power_valid = power_.take(b, &c->power_w) && c->snap.connected;
     c->perf_valid = perf_.take(b, &c->heat_w, &c->cop_x100) && c->snap.connected;
     c->hz_valid = hz_.take(b, &c->compressor_deci_hz);
