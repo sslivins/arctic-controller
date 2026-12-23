@@ -9,7 +9,15 @@ The device's answer is faked with page.route, so this runs on any bench.
 import json
 import time
 
+import pytest
 from playwright.sync_api import Page, expect
+
+
+@pytest.fixture(autouse=True)
+def _drop_routes_on_teardown(page: Page):
+    """Unroute before the page closes so no handler outlives the test."""
+    yield
+    page.unroute_all(behavior="ignoreErrors")
 
 
 def _event(ts, **fields):
