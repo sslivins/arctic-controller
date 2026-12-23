@@ -80,6 +80,17 @@ bool write_advanced(const arctic::AdvWritePlan& plan);
 // The caller enforces the allowlist.
 arctic::MaconResult write_register(uint16_t addr, uint8_t value);
 
+// Diagnostic bus pause (PUT /api/heatpump/diag/pause-polling): stop ALL master
+// TX (polls and writes) for `seconds` from now. The deadline is RAM-only and is
+// checked by the poll task itself, which resumes on its own when it passes (and
+// logs EVENT_BUS_RESUMED). A new call replaces the deadline, so it can shorten
+// it or extend it to at most `seconds` from now. Returns the deadline
+// (esp_timer us). The caller enforces 1..300 s and master mode.
+int64_t pause_tx(uint32_t seconds);
+
+// True while a pause deadline is in the future.
+bool tx_paused();
+
 // Reject every subsequent setpoint/mode/register write (they return false).
 // Called as soon as a reboot is committed (e.g. a successful OTA) so a
 // last-second UI/REST/HA command cannot race the reset. Polling continues

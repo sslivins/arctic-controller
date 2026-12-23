@@ -68,6 +68,20 @@ inline const char* result_key(unsigned r)
     return "unknown";
 }
 
+// PUT /api/heatpump/diag/pause-polling: whole seconds, 1..kMaxPauseS.
+constexpr uint32_t kMaxPauseS = 300;
+
+inline const char* validate_pause(bool has_seconds, double seconds, uint32_t* seconds_out)
+{
+    if (!has_seconds) return "Body must be {\"seconds\":N} with a number";
+    if (!std::isfinite(seconds) || seconds < 1 || seconds > kMaxPauseS ||
+        seconds != std::floor(seconds)) {
+        return "seconds must be a whole number 1-300";
+    }
+    *seconds_out = (uint32_t)seconds;
+    return nullptr;
+}
+
 inline uint16_t event_addr(uint32_t p) { return (uint16_t)(p >> 24); }
 inline bool event_old_known(uint32_t p) { return (p & 0x80u) == 0; }
 inline uint8_t event_old(uint32_t p) { return (uint8_t)(p >> 16); }

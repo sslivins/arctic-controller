@@ -161,6 +161,10 @@ void add_event_details(cJSON* evt, const event_entry_t& e)
                 raw_write_diag::event_result(p)));
             cJSON_AddBoolToObject(evt, "acked", raw_write_diag::event_result(p) == 0);
             break;
+        case EVENT_BUS_PAUSED:
+        case EVENT_BUS_RESUMED:
+            cJSON_AddNumberToObject(evt, "seconds", p);
+            break;
         default:
             break;
     }
