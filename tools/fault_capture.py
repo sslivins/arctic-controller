@@ -176,7 +176,15 @@ def main() -> int:
     base = a.url.rstrip("/")
     s = session(a.key)
 
-    listing = get_json(s, base + BASE)
+    # The list is paged (newest last); merge every page.
+    listing = get_json(s, f"{base}{BASE}?offset=0&limit=64")
+    caps = list(listing.get("captures", []))
+    while listing.get("captures") and len(caps) < listing.get("total", 0):
+        page = get_json(s, f"{base}{BASE}?offset={len(caps)}&limit=64")
+        if not page.get("captures"):
+            break
+        caps += page["captures"]
+    listing["captures"] = caps
     if a.cmd == "list":
         caps = listing.get("captures", [])
         print(f"available={listing.get('available')} reason={listing.get('reason')} "

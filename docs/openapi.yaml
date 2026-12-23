@@ -4923,12 +4923,28 @@ paths:
         unit whose partition table predates 3.17 (`history` smaller than
         0x6F0000) capture is unavailable: `available` is false with a
         `reason`, and `captures` is empty. Diagnostic data in the unit's wire
-        format; not a stable integration API. Streamed as a chunked response.
+        format; not a stable integration API. Streamed as a chunked response,
+        paged with `offset` and `limit` (`total` is the number of captures;
+        the module state is the same on every page). Read from a RAM snapshot,
+        never from flash. Captured on the bus-master path only: a controller
+        built for passive LISTEN mode (a sniffing aid, not a field mode)
+        records the trips but no register frames, so its captures hold only
+        trip records and gaps.
       operationId: listFaultCaptures
       x-internal: true
       security:
       - apiKey: []
       - sessionCookie: []
+      parameters:
+      - name: offset
+        in: query
+        required: false
+        schema: {type: integer, minimum: 0, default: 0}
+      - name: limit
+        in: query
+        required: false
+        description: Captures per page (clamped to 1-64).
+        schema: {type: integer, minimum: 1, maximum: 64, default: 32}
       responses:
         '200':
           description: Capture list
@@ -4985,6 +5001,12 @@ paths:
                       post_s: {type: integer, minimum: 0}
                       frame_ms: {type: integer, minimum: 0}
                       keyframe_s: {type: integer, minimum: 0}
+                  total:
+                    type: integer
+                    minimum: 0
+                    description: Captures on flash (all pages).
+                  offset: {type: integer, minimum: 0}
+                  limit: {type: integer, minimum: 1}
                   captures:
                     type: array
                     items:
@@ -5011,7 +5033,10 @@ paths:
         is damaged, was evicted mid-download or the download timed out,
         `end.truncated` is true with a `reason`. An open capture (still
         recording) returns what is on flash so far. Streamed as a chunked
-        response.
+        response from the background worker. A client that stops reading
+        for 30 s, or holds a send while another queued request has waited
+        (after the download has had 5 s), has its connection closed
+        mid-response: the body then has no `end` and is not valid JSON.
       operationId: getFaultCapture
       x-internal: true
       security:

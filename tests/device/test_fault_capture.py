@@ -38,9 +38,20 @@ def _info(device: DeviceClient) -> dict:
 
 
 def _list(device: DeviceClient) -> dict:
-    r = device.session.get(f"{device.base_url}{BASE}", timeout=30)
-    r.raise_for_status()
-    return r.json()
+    """The capture list with every page's captures merged."""
+    doc: dict = {}
+    captures: list = []
+    while True:
+        r = device.session.get(f"{device.base_url}{BASE}",
+                               params={"offset": len(captures), "limit": 64}, timeout=30)
+        r.raise_for_status()
+        page = r.json()
+        doc = page
+        captures += page["captures"]
+        if not page["captures"] or len(captures) >= page["total"]:
+            break
+    doc["captures"] = captures
+    return doc
 
 
 def _config(device: DeviceClient, **knobs) -> dict:

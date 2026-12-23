@@ -61,6 +61,8 @@ set(MAIN_HOST_SRCS
   ${MAIN_DIR}/fault_capture_format.cpp
   ${MAIN_DIR}/fault_capture_store.cpp
   ${MAIN_DIR}/ota_gate.cpp
+  ${MAIN_DIR}/telemetry_feed.cpp
+  ${MAIN_DIR}/telemetry_sample.cpp
 )
 
 # The macon parameter table and its guardrail are linked REAL rather than
@@ -72,6 +74,11 @@ set(MACON_HOST_SRCS
   ${MACON_DIR}/src/macon_advanced_params.cpp
   ${MACON_DIR}/src/macon_faults.cpp
   ${MACON_DIR}/src/macon_fluid.cpp
+  ${MACON_DIR}/src/macon_fields.cpp
+  ${MACON_DIR}/src/macon_image.cpp
+  ${MACON_DIR}/src/macon_registers.cpp
+  ${MACON_DIR}/src/macon_state.cpp
+  ${MACON_DIR}/src/tuya_codec.cpp
 )
 
 add_library(arctic_main_host STATIC
@@ -281,3 +288,19 @@ add_test(NAME raw_write_diag COMMAND test_raw_write_diag)
 add_executable(test_fault_capture test_fault_capture.cpp)
 target_link_libraries(test_fault_capture PRIVATE arctic_main_host Threads::Threads)
 add_test(NAME fault_capture COMMAND test_fault_capture)
+
+# Telemetry v3 ingest-to-API fixture: real MaconImage windows through the
+# per-field freshness, the 30 s averages, the stored sample and its JSON.
+add_executable(test_telemetry_feed test_telemetry_feed.cpp)
+target_link_libraries(test_telemetry_feed PRIVATE arctic_main_host)
+add_test(NAME telemetry_feed COMMAND test_telemetry_feed)
+
+# Download request handshake (generation-tagged; host threads).
+add_executable(test_fc_handshake test_fc_handshake.cpp)
+target_link_libraries(test_fc_handshake PRIVATE arctic_main_host Threads::Threads)
+add_test(NAME fc_handshake COMMAND test_fc_handshake)
+
+# Bounded download sends (pure policy; fake transport and clock).
+add_executable(test_bounded_send test_bounded_send.cpp)
+target_include_directories(test_bounded_send PRIVATE ${MAIN_DIR})
+add_test(NAME bounded_send COMMAND test_bounded_send)

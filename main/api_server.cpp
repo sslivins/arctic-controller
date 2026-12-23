@@ -40,6 +40,7 @@
 #include "ext_temp_sensors.h"  // heat output & COP settings, external sensors
 #include "heatpump_errors.h"
 #include "history_storage.h"
+#include "telemetry_sample.h"
 #include "esp_partition.h"
 #include "fault_capture.h"
 #include "fault_capture_format.h"
@@ -73,6 +74,7 @@
 #endif
 #include "slow_request.h"
 #include "httpd_watch.h"
+#include "bounded_send.h"
 #include <esp_http_server.h>
 #include <esp_https_server.h>
 #include <esp_tls.h>
@@ -5284,7 +5286,12 @@ static esp_err_t heatpump_catalog_handler(httpd_req_t* req)
 // later call is a no-op and ok() reports false.
 class DiagJsonStream {
 public:
-    explicit DiagJsonStream(httpd_req_t* req) : req_(req) {}
+    // Optional transport: sends one chunk (buf, len), or ends the response
+    // when buf is null. Returns false once the stream must stop.
+    using SendFn = bool (*)(void* ctx, const char* buf, size_t len);
+
+    explicit DiagJsonStream(httpd_req_t* req, SendFn send = nullptr, void* send_ctx = nullptr)
+        : req_(req), send_(send), send_ctx_(send_ctx) {}
 
     void add(const char* fmt, ...) __attribute__((format(printf, 2, 3)))
     {
@@ -5313,17 +5320,23 @@ public:
     {
         flush();
         if (!ok_) return ESP_FAIL;
+        if (send_) return send_(send_ctx_, nullptr, 0) ? ESP_OK : ESP_FAIL;
         return httpd_resp_send_chunk(req_, NULL, 0);
     }
 
 private:
     void flush()
     {
-        if (ok_ && len_ > 0 && httpd_resp_send_chunk(req_, buf_, len_) != ESP_OK) ok_ = false;
+        if (ok_ && len_ > 0) {
+            const bool sent = send_ ? send_(send_ctx_, buf_, len_) : httpd_resp_send_chunk(req_, buf_, len_) == ESP_OK;
+            if (!sent) ok_ = false;
+        }
         len_ = 0;
     }
 
     httpd_req_t* req_;
+    SendFn send_;
+    void* send_ctx_;
     char buf_[512];
     size_t len_ = 0;
     bool ok_ = true;
@@ -5458,10 +5471,31 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
         send_json_error(req, "401 Unauthorized", "API key required");
         return ESP_OK;
     }
+    // Paged, so one request on the server thread sends a bounded amount
+    // (the region can hold up to fc::kMaxFiles captures).
+    constexpr size_t kDefaultLimit = 32;
+    constexpr size_t kMaxLimit = 64;
+    size_t offset = 0;
+    size_t limit = kDefaultLimit;
+    char query[64];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char param[12];
+        if (httpd_query_key_value(query, "offset", param, sizeof(param)) == ESP_OK) {
+            const int v = atoi(param);
+            offset = v > 0 ? (size_t)v : 0;
+        }
+        if (httpd_query_key_value(query, "limit", param, sizeof(param)) == ESP_OK) {
+            const int v = atoi(param);
+            limit = v < 1 ? 1 : ((size_t)v > kMaxLimit ? kMaxLimit : (size_t)v);
+        }
+    }
     // Web server thread only (one full-size server at a time), like /raw.
+    // A copy of the writer's RAM snapshot: no flash access here.
     EXT_RAM_BSS_ATTR static fc::FileSummary files[fc::kMaxFiles];
     fault_capture::Status st;
     const size_t n = fault_capture::list(files, fc::kMaxFiles, &st);
+    const size_t first = offset < n ? offset : n;
+    const size_t last = n - first > limit ? first + limit : n;
 
     set_json_content_type(req);
     DiagJsonStream out(req);
@@ -5485,12 +5519,14 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
     out.add("\"read_errors\":%lu,\"region_ops\":%lu,\"writer_stack_free\":%lu,",
             (unsigned long)st.counters.read_errors, (unsigned long)st.counters.region_ops,
             (unsigned long)st.writer_stack_free);
-    out.add("\"config\":{\"pre_s\":%lu,\"post_s\":%lu,\"frame_ms\":%lu,\"keyframe_s\":%lu},\"captures\":[",
+    out.add("\"config\":{\"pre_s\":%lu,\"post_s\":%lu,\"frame_ms\":%lu,\"keyframe_s\":%lu},",
             (unsigned long)st.pre_s, (unsigned long)st.post_s, (unsigned long)st.frame_ms,
             (unsigned long)st.keyframe_s);
-    for (size_t i = 0; i < n; ++i) {
+    out.add("\"total\":%u,\"offset\":%u,\"limit\":%u,\"captures\":[", (unsigned)n, (unsigned)first,
+            (unsigned)limit);
+    for (size_t i = first; i < last; ++i) {
         const fc::FileSummary& f = files[i];
-        out.add("%s{\"id\":%lu,\"code\":\"%s\",\"site\":%u,\"trip_unix\":%lu,\"synced\":%s,", i ? "," : "",
+        out.add("%s{\"id\":%lu,\"code\":\"%s\",\"site\":%u,\"trip_unix\":%lu,\"synced\":%s,", i > first ? "," : "",
                 (unsigned long)f.id, fault_capture::code_name(f.site), (unsigned)f.site,
                 (unsigned long)f.trip_unix, f.trip_unix ? "true" : "false");
         out.add("\"episode\":%lu,\"newest\":%s,\"kind\":\"%s\",\"frames\":%lu,\"bytes\":%lu,",
@@ -5540,6 +5576,87 @@ static esp_err_t fault_capture_get_handler(httpd_req_t* req)
     return slow_request_defer(req, fault_capture_get_handler);
 }
 
+// Download transport (see bounded_send.h): the worker never blocks on a slow
+// client for longer than one short socket timeout before it re-checks whether
+// it must stop. The first piece goes through httpd_resp_send_chunk so IDF
+// sends the status line and headers (the fresh socket's empty buffer takes
+// it at once); later pieces are framed here and sent one transport call at a
+// time.
+namespace {
+constexpr int64_t kFcPieceDeadlineUs = 30LL * 1000 * 1000;  // one piece, slow client
+constexpr int64_t kFcPreemptAfterUs = 5LL * 1000 * 1000;    // worker share before a queued request wins
+constexpr long kFcSendTimeoutUs = 250 * 1000;               // per transport call
+
+struct FcSender {
+    httpd_req_t* req;
+    int64_t t0;
+    bool headers_sent;
+    const char* reason;  // why sending stopped (null while ok)
+};
+
+const char* fc_send_stop(const FcSender& s)
+{
+    if (slow_request_aborting()) return "aborted";
+    if (esp_timer_get_time() - s.t0 > kFcPreemptAfterUs && slow_request_waiting()) return "preempted";
+    return nullptr;
+}
+
+bool fc_send_piece(FcSender& s, const char* buf, size_t len)
+{
+    auto send = [&s](const char* b, size_t n) -> int {
+        const int r = httpd_send(s.req, b, n);
+        // Plain sockets report the SO_SNDTIMEO expiry as HTTPD_SOCK_ERR_TIMEOUT,
+        // TLS as WANT_WRITE (the record stays buffered in mbedtls; the retry
+        // passes the same bytes again, as mbedtls requires).
+        if (r == HTTPD_SOCK_ERR_TIMEOUT || r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) return 0;
+        return r < 0 ? -1 : r;
+    };
+    auto now = [] { return (int64_t)esp_timer_get_time(); };
+    auto stop = [&s] { return fc_send_stop(s); };
+    s.reason = bsend::send_all(buf, len, send, now, stop, esp_timer_get_time() + kFcPieceDeadlineUs);
+    return s.reason == nullptr;
+}
+
+bool fc_send(void* ctx, const char* buf, size_t len)
+{
+    FcSender& s = *static_cast<FcSender*>(ctx);
+    if (!s.headers_sent) {
+        s.headers_sent = true;
+        if (httpd_resp_send_chunk(s.req, buf, buf ? (ssize_t)len : 0) == ESP_OK) return true;
+        s.reason = "send_error";
+        return false;
+    }
+    if (!buf) return fc_send_piece(s, "0\r\n\r\n", 5);
+    char hdr[20];
+    const size_t h = bsend::chunk_header(len, hdr, sizeof(hdr));
+    return h && fc_send_piece(s, hdr, h) && fc_send_piece(s, buf, len) && fc_send_piece(s, "\r\n", 2);
+}
+
+// Shortens the socket's send timeout for the download and restores it after
+// (the session may serve further requests).
+class FcSendTimeout {
+public:
+    explicit FcSendTimeout(httpd_req_t* req) : fd_(httpd_req_to_sockfd(req))
+    {
+        socklen_t len = sizeof(old_);
+        saved_ = fd_ >= 0 && getsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &old_, &len) == 0;
+        if (saved_) {
+            struct timeval tv = {0, kFcSendTimeoutUs};
+            setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        }
+    }
+    ~FcSendTimeout()
+    {
+        if (saved_) setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &old_, sizeof(old_));
+    }
+
+private:
+    int fd_;
+    bool saved_ = false;
+    struct timeval old_ = {};
+};
+}  // namespace
+
 // Worker: decode every verified chunk into /raw-shaped frames.
 static esp_err_t fault_capture_download_handler(httpd_req_t* req)
 {
@@ -5567,7 +5684,9 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
     fault_capture::dl_fw(dl, fw, sizeof(fw));
 
     set_json_content_type(req);
-    DiagJsonStream out(req);
+    FcSendTimeout send_timeout(req);
+    FcSender sender = {req, esp_timer_get_time(), false, nullptr};
+    DiagJsonStream out(req, fc_send, &sender);
     out.add("{\"id\":%lu,\"header\":{\"code\":\"%s\",\"site\":%u,\"trip_unix\":%lu,\"synced\":%s,\"kind\":\"%s\",",
             (unsigned long)s.id, fault_capture::code_name(s.site), (unsigned)s.site, (unsigned long)s.trip_unix,
             s.trip_unix ? "true" : "false", fc_kind_name(s.kind));
@@ -5578,11 +5697,13 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
 
     ctx.dec.reset(s.base_mono);
     const int64_t trip = (int64_t)s.trip_mono;
-    // Bounds: 30 s per chunk (writer answer + client send); a queued
-    // screenshot preempts the download after it has had 5 s of the worker.
+    // Clean stops between chunks, so the response still ends with
+    // end.truncated: 30 s per chunk for the writer's answer, and a queued
+    // request preempts the download once it has had 5 s of the worker.
+    // Inside a send, fc_send applies the same preemption and a 30 s
+    // per-piece bound, and cuts the connection.
     constexpr int64_t kChunkDeadlineUs = 30LL * 1000 * 1000;
-    constexpr int64_t kPreemptAfterUs = 5LL * 1000 * 1000;
-    const int64_t t0 = esp_timer_get_time();
+    const int64_t t0 = sender.t0;
     int64_t last_chunk = t0;
     bool first = true;
     bool trigger_sent = false;
@@ -5592,7 +5713,7 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
         if (slow_request_aborting()) { reason = "aborted"; break; }
         const int64_t now = esp_timer_get_time();
         if (now - last_chunk > kChunkDeadlineUs) { reason = "timeout"; break; }
-        if (now - t0 > kPreemptAfterUs && slow_request_waiting()) { reason = "preempted"; break; }
+        if (now - t0 > kFcPreemptAfterUs && slow_request_waiting()) { reason = "preempted"; break; }
         last_chunk = now;
         const uint8_t* data = nullptr;
         uint16_t len = 0;
@@ -5651,7 +5772,12 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
     } else {
         out.add("],\"end\":{\"frames\":%lu,\"truncated\":false,\"reason\":null}}", (unsigned long)frames);
     }
-    return out.finish();
+    const esp_err_t ret = out.finish();
+    if (sender.reason) {
+        // Cut mid-response; the worker closes the connection.
+        ESP_LOGW(TAG, "fault capture %lu download cut: %s", (unsigned long)s.id, sender.reason);
+    }
+    return ret;
 }
 // ============================================================================
 // Heat Pump Parameters API
@@ -7998,81 +8124,7 @@ static esp_err_t heatpump_temperature_history_get_handler(httpd_req_t* req)
     emit(line, (size_t)n);
 
     for (size_t i = 0; i < count; i++) {
-        const history_telemetry_sample_t& s = samples[i];
-        char in_buf[12], out_buf[12], set_buf[12], tank_buf[12];
-        if (s.flags & HISTORY_TELEMETRY_INLET_VALID)
-            snprintf(in_buf, sizeof(in_buf), "%d", (int)s.inlet_deci_c);
-        else
-            strcpy(in_buf, "null");
-        if (s.flags & HISTORY_TELEMETRY_OUTLET_VALID)
-            snprintf(out_buf, sizeof(out_buf), "%d", (int)s.outlet_deci_c);
-        else
-            strcpy(out_buf, "null");
-        if (s.flags & HISTORY_TELEMETRY_SETPOINT_VALID)
-            snprintf(set_buf, sizeof(set_buf), "%d", (int)s.setpoint_deci_c);
-        else
-            strcpy(set_buf, "null");
-        if (s.flags & HISTORY_TELEMETRY_TANK_VALID)
-            snprintf(tank_buf, sizeof(tank_buf), "%d", (int)s.tank_deci_c);
-        else
-            strcpy(tank_buf, "null");
-        bool running = (s.flags & HISTORY_TELEMETRY_COMPRESSOR_VALID) &&
-                       (s.flags & HISTORY_TELEMETRY_COMPRESSOR_RUNNING);
-        bool conn = (s.flags & HISTORY_TELEMETRY_CONNECTED) != 0;
-        char p_buf[8];
-        if (s.flags & HISTORY_TELEMETRY_POWER_VALID)
-            snprintf(p_buf, sizeof(p_buf), "%u", (unsigned)s.average_power_w);
-        else
-            strcpy(p_buf, "null");
-        char q_buf[8], cop_buf[12], coil_buf[12], air_buf[12];
-        if (s.flags2 & HISTORY_TELEMETRY_HEAT_VALID)
-            snprintf(q_buf, sizeof(q_buf), "%u", (unsigned)s.average_heat_w);
-        else
-            strcpy(q_buf, "null");
-        if (s.flags2 & HISTORY_TELEMETRY_COP_VALID)
-            snprintf(cop_buf, sizeof(cop_buf), "%u.%02u",
-                     (unsigned)(s.average_cop_x100 / 100),
-                     (unsigned)(s.average_cop_x100 % 100));
-        else
-            strcpy(cop_buf, "null");
-        if (s.flags2 & HISTORY_TELEMETRY_OUTDOOR_COIL_VALID)
-            snprintf(coil_buf, sizeof(coil_buf), "%d", (int)s.outdoor_coil_deci_c);
-        else
-            strcpy(coil_buf, "null");
-        if (s.flags2 & HISTORY_TELEMETRY_OUTDOOR_AIR_VALID)
-            snprintf(air_buf, sizeof(air_buf), "%d", (int)s.outdoor_air_deci_c);
-        else
-            strcpy(air_buf, "null");
-        // Format 3 fields, raw stored units (deci-°C, deci-Hz, rpm, steps,
-        // deci-A, deci-V); null when the sample has no valid value.
-        char v3[9][8];
-        const struct { uint16_t bit; int value; } f3[9] = {
-            {HISTORY_TELEMETRY_SUCTION_VALID, s.suction_deci_c},
-            {HISTORY_TELEMETRY_DISCHARGE_VALID, s.discharge_deci_c},
-            {HISTORY_TELEMETRY_IPM_VALID, s.ipm_deci_c},
-            {HISTORY_TELEMETRY_COMPRESSOR_HZ_VALID, s.compressor_deci_hz},
-            {HISTORY_TELEMETRY_FAN_VALID, s.fan_rpm},
-            {HISTORY_TELEMETRY_EEV_VALID, s.eev_steps},
-            {HISTORY_TELEMETRY_EEV_AUX_VALID, s.eev_aux_steps},
-            {HISTORY_TELEMETRY_AC_CURRENT_VALID, s.ac_deci_a},
-            {HISTORY_TELEMETRY_DC_BUS_VALID, s.dc_bus_deci_v},
-        };
-        for (int k = 0; k < 9; k++) {
-            if (s.flags3 & f3[k].bit)
-                snprintf(v3[k], sizeof(v3[k]), "%d", f3[k].value);
-            else
-                strcpy(v3[k], "null");
-        }
-        n = snprintf(line, sizeof(line),
-                 "%s{\"t\":%u,\"in\":%s,\"out\":%s,\"set\":%s,\"tank\":%s,"
-                 "\"mode\":%u,\"run\":%s,\"conn\":%s,\"p\":%s,\"q\":%s,"
-                 "\"cop\":%s,\"coil\":%s,\"air\":%s,\"suc\":%s,\"dis\":%s,"
-                 "\"ipm\":%s,\"hz\":%s,\"fan\":%s,\"eev\":%s,\"eev2\":%s,"
-                 "\"amps\":%s,\"vdc\":%s}",
-                 i == 0 ? "" : ",", (unsigned)s.timestamp, in_buf, out_buf,
-                 set_buf, tank_buf, (unsigned)s.mode, running ? "true" : "false",
-                 conn ? "true" : "false", p_buf, q_buf, cop_buf, coil_buf, air_buf,
-                 v3[0], v3[1], v3[2], v3[3], v3[4], v3[5], v3[6], v3[7], v3[8]);
+        n = telemetry_sample_json(samples[i], i == 0, line, sizeof(line));
         if (n < 0) n = 0;
         if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
         emit(line, (size_t)n);

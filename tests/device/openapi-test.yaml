@@ -1090,8 +1090,10 @@ paths:
         (`tools/copy_history.py`). The body is little-endian records, oldest
         first, in the firmware's own layout:
 
-        - `telemetry`: `history_telemetry_sample_t`, 32 bytes (sequence ignored),
-          strictly increasing timestamps, at most 14 days.
+        - `telemetry`: `history_telemetry_sample_t` (sequence ignored),
+          strictly increasing timestamps, at most the telemetry ring's
+          retention. `format=3` (default 2): the 52-byte 3.17 sample with
+          the wider fields; format 2 is its first 32 bytes.
         - `events`: `{u32 timestamp, u32 boot_id, u32 type, u32 payload}`, at most
           1000; `type` is the `event_type_t` value.
         - `days`: `energy::DayRecord`, 112 bytes, closed days in date order.
@@ -1108,6 +1110,14 @@ paths:
           schema:
             type: string
             enum: [telemetry, events, days, today, runs]
+        - in: query
+          name: format
+          required: false
+          description: Telemetry record format (`telemetry` only).
+          schema:
+            type: string
+            enum: ["2", "3"]
+            default: "2"
         - in: header
           name: X-Session-Id
           schema:
@@ -1139,6 +1149,57 @@ paths:
           description: Unknown kind, a partial or oversized body, or records out of order
         "423":
           $ref: "#/components/responses/Locked"
+
+  /api/test/fault-capture-config:
+    post:
+      tags: [Mocking]
+      summary: Shrink the fault-capture windows for tests
+      description: |
+        Sets the fault-capture timing so device tests fit the sleep budget.
+        Every field is optional; `{"reset":true}` restores the Kconfig
+        defaults first. Not persisted: a reboot restores the defaults.
+        Answers the config in effect.
+      parameters:
+        - in: header
+          name: X-Session-Id
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reset: {type: boolean}
+                pre_s: {type: integer, minimum: 1, maximum: 600}
+                post_s: {type: integer, minimum: 1, maximum: 1800}
+                keyframe_s: {type: integer, minimum: 1, maximum: 600}
+                min_frame_ms: {type: integer, minimum: 0, maximum: 10000}
+                extend_cap_s: {type: integer, minimum: 1, maximum: 1800}
+                rate_window_s: {type: integer, minimum: 1, maximum: 86400}
+                max_full_starts: {type: integer, minimum: 1, maximum: 100}
+                quiet_s: {type: integer, minimum: 1, maximum: 86400}
+                expiry_s: {type: integer, minimum: 1, maximum: 2592000}
+                summary_pre_s: {type: integer, minimum: 1, maximum: 600}
+                summary_post_s: {type: integer, minimum: 1, maximum: 600}
+                gap_ms: {type: integer, minimum: 1000, maximum: 60000}
+                close_grace_ms: {type: integer, minimum: 0, maximum: 60000}
+      responses:
+        "200":
+          description: The config in effect
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {type: integer}
+        "400":
+          description: Invalid JSON, or a field out of range (`error` names it)
+        "423":
+          description: Session lock held by another session
+        "503":
+          description: Fault capture unavailable (legacy partition table)
 
   /api/test/lock:
     get:

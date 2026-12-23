@@ -1,4 +1,5 @@
 #include "fault_capture.h"
+#include "fault_capture_handshake.h"
 
 #include "event_log.h"
 #include "history_storage.h"
@@ -146,8 +147,6 @@ struct Snapshot {
 
 namespace {
 enum : uint8_t { kOpBegin = 0, kOpNext = 1, kOpDesc = 2 };
-// Download request handshake between the slow_req worker and the writer.
-enum : uint8_t { kReqIdle = 0, kReqPending, kReqDone, kReqAbandoned };
 constexpr uint32_t kPublishBusyMs = 250;   // snapshot refresh while work is queued
 constexpr uint32_t kRescanMs = 60000;      // retry an incomplete scan (read-only meanwhile)
 constexpr int kMaxRescans = 3;
@@ -177,7 +176,9 @@ static Snapshot* s_front = nullptr;         // under s_snap_lock
 static uint64_t s_snap_at = 0;
 static uint32_t s_stack_free = 0;
 static std::atomic_bool s_dl_busy{false};
-static std::atomic<uint8_t> s_req{kReqIdle};
+// Download request handshake between the slow_req worker and the writer
+// (generation-tagged; see fault_capture_handshake.h).
+static fc::RequestSlot s_req;
 static void* s_allocs[kMaxAllocs];
 static size_t s_nallocs = 0;
 
@@ -396,9 +397,10 @@ uint32_t service() {
 }
 
 void serve_requests() {
-    if (!s_store || s_req.load(std::memory_order_acquire) == kReqIdle) return;
-    uint8_t st = s_req.load(std::memory_order_acquire);
-    if (st == kReqPending) {
+    if (!s_store) return;
+    uint32_t gen = 0;
+    const fc::RequestSlot::State st = s_req.poll(&gen);
+    if (st == fc::RequestSlot::kPending) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         switch (s_dl->op) {
             case kOpBegin:
@@ -414,19 +416,17 @@ void serve_requests() {
                 break;
         }
         xSemaphoreGive(s_lock);
-        uint8_t expect = kReqPending;
-        if (s_req.compare_exchange_strong(expect, kReqDone, std::memory_order_acq_rel)) {
-            xSemaphoreGive(s_dl_done);
+        if (s_req.complete(gen) == fc::RequestSlot::Outcome::Done) {
+            xSemaphoreGive(s_dl_done);   // a wake-up only; the requester checks `gen`
             return;
         }
-        st = expect;
+    } else if (st != fc::RequestSlot::kAbandoned) {
+        return;
     }
-    if (st == kReqAbandoned) {
-        // The requester gave up waiting and will not touch the slot again:
-        // free it here, after the last write into it.
-        s_req.store(kReqIdle, std::memory_order_release);
-        s_dl_busy.store(false, std::memory_order_release);
-    }
+    // The requester gave up waiting and will not touch the slot again: free
+    // it here, after the last write into it.
+    s_req.release(gen);
+    s_dl_busy.store(false, std::memory_order_release);
 }
 
 void shutdown() {
@@ -489,21 +489,19 @@ bool header(uint32_t id, fc::FileSummary* out) {
 static bool proxy(Download* d, uint8_t op) {
     if (!d || !s_writer || d->abandoned) return false;
     d->op = op;
-    xSemaphoreTake(s_dl_done, 0);   // clear a stale completion
-    s_req.store(kReqPending, std::memory_order_release);
+    const uint32_t gen = s_req.submit();
     xTaskNotifyGive(s_writer);
-    if (xSemaphoreTake(s_dl_done, pdMS_TO_TICKS(kDownloadWaitMs)) == pdTRUE) {
-        s_req.store(kReqIdle, std::memory_order_release);
-        return true;
-    }
-    uint8_t expect = kReqPending;
-    if (s_req.compare_exchange_strong(expect, kReqAbandoned, std::memory_order_acq_rel)) {
+    // A late wake-up from an earlier request may still be pending; the wait
+    // re-checks the slot for this request's generation after every wake-up.
+    const bool done = fc::await_request(
+        s_req, gen, kDownloadWaitMs,
+        [](uint32_t ms) { xSemaphoreTake(s_dl_done, pdMS_TO_TICKS(ms ? ms : 1)); },
+        [] { return (uint32_t)(esp_timer_get_time() / 1000); });
+    if (!done) {
         d->abandoned = true;
         return false;
     }
-    // Completed just as the wait ran out.
-    xSemaphoreTake(s_dl_done, 0);
-    s_req.store(kReqIdle, std::memory_order_release);
+    s_req.finish(gen);
     return true;
 }
 
