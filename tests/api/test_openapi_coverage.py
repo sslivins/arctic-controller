@@ -15,6 +15,7 @@ OPENAPI_SPEC = ROOT / "docs" / "openapi.yaml"
 HTTP_METHODS = {"get", "post", "put", "patch", "delete"}
 ROUTE_ALIASES = {
     "/api/heatpump/advanced/*": "/api/heatpump/advanced/{id}",
+    "/api/heatpump/fault-captures/*": "/api/heatpump/fault-captures/{id}",
 }
 
 
