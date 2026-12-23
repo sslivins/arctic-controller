@@ -1,0 +1,186 @@
+name: USB Migration Rehearsal
+
+# Rehearses the #429 USB partition-table migration on the bench controller the
+# way a field unit meets it: the latest release installed over USB, this
+# branch's firmware OTA'd on top (so the unit runs ota_1 on the old table),
+# then tools/usb_migrate.py migrate -> checks -> restore -> checks.
+#
+# Manual only. It shares the `ota-device-hardware` group with the other
+# destructive bench workflows, and ghr-mi (the only [self-hosted, vm-mi]
+# runner) runs one job at a time, so it never overlaps device-tests. The
+# backup holds credentials: it stays in a 0700 directory on the runner and is
+# deleted at the end. Only hashes and API snapshots without secrets are
+# uploaded.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ota-device-hardware
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: 'recursive'
+      - name: Fetch dependencies
+        run: git submodule update --init --recursive
+      - name: Enable test endpoints
+        run: |
+          sed -i 's/^# CONFIG_TEST_ENDPOINTS is not set$/CONFIG_TEST_ENDPOINTS=y/' sdkconfig
+          grep -q '^CONFIG_TEST_ENDPOINTS=y$' sdkconfig
+      - name: ESP-IDF build (test firmware)
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v6.1
+          target: esp32p4
+      - name: Partition table must be the approved one
+        run: |
+          python3 tools/partition_gate.py build \
+            --table build/partition_table/partition-table.bin \
+            --sdkconfig-h build/config/sdkconfig.h
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rehearsal-firmware
+          path: |
+            build/arctic_controller.bin
+            build/partition_table/partition-table.bin
+            build/ota_data_initial.bin
+          retention-days: 3
+
+  rehearse:
+    needs: build
+    runs-on: [self-hosted, vm-mi]
+    timeout-minutes: 90
+    env:
+      ARCTIC_URL: http://arctic-controller-ghr.mi
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: rehearsal-firmware
+          path: build/
+      - name: Set up Python
+        run: |
+          python3 -m venv $HOME/test-venv
+          . $HOME/test-venv/bin/activate
+          echo "$HOME/test-venv/bin" >> $GITHUB_PATH
+          pip install -r tests/requirements.txt
+      - name: Find the controller port
+        env:
+          CONTROLLER_USB_SERIAL: ${{ secrets.CONTROLLER_USB_SERIAL }}
+        run: |
+          for PORT in /dev/ttyACM*; do
+            S=$(udevadm info -q property --name="$PORT" | grep -oP '^ID_SERIAL_SHORT=\K.*' || true)
+            [ "$S" = "$CONTROLLER_USB_SERIAL" ] && echo "CONTROLLER_PORT=$PORT" >> "$GITHUB_ENV"
+          done
+          grep -q CONTROLLER_PORT "$GITHUB_ENV"
+
+      - name: Install the latest release (old table) over USB
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WIFI_SSID: ${{ secrets.MI_WIFI_SSID }}
+          WIFI_PASSWORD: ${{ secrets.MI_WIFI_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ARCTIC_API_KEY=$(openssl rand -hex 16); echo "::add-mask::$ARCTIC_API_KEY"; export ARCTIC_API_KEY
+          echo "ARCTIC_API_KEY=$ARCTIC_API_KEY" >> "$GITHUB_ENV"
+          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          rm -rf /tmp/baseline && mkdir -p /tmp/baseline
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.bin' --dir /tmp/baseline
+          python3 tools/partition_gate.py mode --latest /tmp/baseline/partition-table.bin | tee /tmp/mode.txt
+          grep -q '^mode=migrate$' /tmp/mode.txt || { echo "::error::the latest release is not on a transition's from table; nothing to rehearse"; exit 1; }
+          bash .github/scripts/gen_bench_nvs.sh /tmp/baseline/nvs.bin
+          # Reuse the device-tests eFuse refusal before erasing.
+          python3 - <<'PY'
+          import sys; sys.path.insert(0, "tools")
+          import os, usb_migrate as m
+          t = m.Tool(os.environ["CONTROLLER_PORT"], 460800, None, None)
+          m.efuses_off(t)
+          PY
+          esptool.py --port "$CONTROLLER_PORT" --baud 921600 --chip esp32p4 \
+            --before default_reset --after no_reset erase_flash
+          esptool.py --port "$CONTROLLER_PORT" --baud 921600 --chip esp32p4 \
+            --before default_reset --after hard_reset \
+            write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m \
+            0x2000 /tmp/baseline/bootloader.bin 0x8000 /tmp/baseline/partition-table.bin \
+            0x9000 /tmp/baseline/nvs.bin 0x49000 /tmp/baseline/ota_data_initial.bin \
+            0x50000 /tmp/baseline/arctic_controller.bin
+          python3 tests/upgrade/upgrade_check.py seed --defaults /tmp/defaults.json
+
+      - name: OTA this build (runs ota_1 on the old table)
+        run: |
+          set -euo pipefail
+          curl -s -m 300 -X POST -H "X-API-Key: $ARCTIC_API_KEY" -H "Content-Type: application/octet-stream" \
+            --data-binary @build/arctic_controller.bin "$ARCTIC_URL/api/ota/upload"
+          deadline=$((SECONDS + 300))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            INFO=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/info" 2>/dev/null) || INFO=""
+            if python3 tools/partition_gate.py ota-proof --mode migrate \
+                 --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 5
+          done
+          python3 tools/partition_gate.py ota-proof --mode migrate \
+            --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO"
+          echo "$INFO" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["ota"]["running_partition"]=="ota_1", d["ota"]'
+          mkdir -p rehearsal
+          python3 tests/upgrade/upgrade_check.py snapshot --out rehearsal/before.json
+
+      - name: Migrate forward
+        run: |
+          set -euo pipefail
+          MAC=$(esptool.py --port "$CONTROLLER_PORT" --chip esp32p4 --after no_reset read_mac \
+                | grep -oiE 'MAC: *([0-9a-f]{2}:){5}[0-9a-f]{2}' | head -1 | awk '{print $2}')
+          install -d -m 0700 "$RUNNER_TEMP/mig"
+          python3 tools/usb_migrate.py migrate --port "$CONTROLLER_PORT" --expect-mac "$MAC" \
+            --source artifact --dir build --expect-app-sha "$(sha256sum build/arctic_controller.bin | cut -d' ' -f1)" \
+            --backup-dir "$RUNNER_TEMP/mig/backup" --result rehearsal/forward.json
+          for i in $(seq 1 60); do
+            INFO=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/info" 2>/dev/null) && \
+              python3 tools/partition_gate.py migrated --table build/partition_table/partition-table.bin --info-json "$INFO" && break
+            sleep 3
+          done
+          python3 tools/partition_gate.py migrated --table build/partition_table/partition-table.bin --info-json "$INFO"
+          python3 tests/upgrade/upgrade_check.py snapshot --out rehearsal/after_forward.json
+          python3 - <<'PY'
+          import json
+          a = json.load(open("rehearsal/before.json"))["settings"]
+          b = json.load(open("rehearsal/after_forward.json"))["settings"]
+          assert a == b, "settings changed across the migration"
+          print("continuity: settings identical, same API key authenticates")
+          PY
+
+      - name: Restore (reverse)
+        run: |
+          set -euo pipefail
+          python3 tools/usb_migrate.py restore --port "$CONTROLLER_PORT" --backup-dir "$RUNNER_TEMP/mig/backup" \
+            | tee rehearsal/restore.json
+          for i in $(seq 1 60); do
+            INFO=$(curl -s -m 5 -H "X-API-Key: $ARCTIC_API_KEY" "$ARCTIC_URL/api/info" 2>/dev/null) && \
+              python3 tools/partition_gate.py ota-proof --mode migrate \
+                --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" && break
+            sleep 3
+          done
+          python3 tools/partition_gate.py ota-proof --mode migrate \
+            --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO"
+          python3 tests/upgrade/upgrade_check.py compare rehearsal/before.json --out rehearsal/after_restore.json
+
+      - name: Delete the backup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/mig"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: usb-migration-rehearsal
+          path: rehearsal/
+          retention-days: 30

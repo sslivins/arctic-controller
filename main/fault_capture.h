@@ -78,7 +78,8 @@ bool dl_fw(Download* d, char* out, size_t n);
 fc::Store::Step dl_next(Download* d, const uint8_t** data, uint16_t* len, uint8_t* flags);
 void dl_end(Download* d);
 
-// Code label for a capture ("P06"), "unknown" when not a known site.
+// Code label for a capture (as the OEM display shows it), "unknown" when
+// not a known site.
 const char* code_name(uint16_t site);
 
 #ifdef CONFIG_TEST_ENDPOINTS

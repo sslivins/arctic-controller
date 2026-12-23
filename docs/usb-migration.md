@@ -1,0 +1,154 @@
+# USB partition-table migration
+
+An OTA replaces only the app. A unit keeps the partition table it was flashed
+with until it is migrated over USB. 3.17.0 introduces a new table (#429):
+
+| Partition | 3.16 and earlier | 3.17 |
+|---|---|---|
+| nvs, otadata, phy_init, ota_0, ota_1, coredump, dbglog | unchanged | unchanged |
+| history | `0x910000`, 2 MiB | `0x910000`, `0x6F0000` (~7 MB) |
+| reserved | `0xB10000`, `0x4F0000` | removed (folded into history) |
+
+A unit that only takes the OTA keeps working on the old table: telemetry,
+events and the energy ledger stay where they are, `/api/info` reports
+`history.geometry: "legacy_2m"`, and fault capture is unavailable
+(`fault_capture.available: false`, `reason: "partition_table"`). Migrating
+gives it the 7 MB history: telemetry v3 for longer, plus the 4 MiB fault
+capture region.
+
+## What the migration keeps and loses
+
+- **Kept:** NVS (`0x9000`-`0x49000`): Wi-Fi, web credentials, API key, HA
+  pairing, settings, perf sensors, the energy ledger's persisted totals. The
+  bootloader is **not written**; the script proves it unchanged.
+- **Lost:** the history partition is erased: telemetry history, the flash
+  event journal and fault captures. Copy anything wanted first
+  (`tools/copy_history.py`, `/api/events`).
+- After the migration the unit boots `ota_0` with blank otadata (the image is
+  not "pending verify", so nothing can roll it back).
+
+## Approval
+
+The table may only move along a transition in
+`tests/partition_table/manifest.json`:
+
+```json
+{"expected": "<sha256 of the 3.17 table>",
+ "transitions": [{"id": "usb-history-0x6F0000", "from": "<3.16 table>", "to": "<expected>"}]}
+```
+
+CI builds only the `expected` table (`tools/partition_gate.py build`), proves
+the OTA onto the old table and runs this migration on the bench in every
+device-tests run while the latest release is still on the `from` table. The
+entry stays after the release, so a unit still on 3.16 can be migrated later.
+
+## Procedure (recommended: the script)
+
+Requirements: Python 3.10+, `esptool` v5 (`pip install esptool`) or v4, the
+`gh` CLI for `--source release`, a USB-C cable to the Tab5. The unit's MAC is
+on the label and in `/api/info` (`mac`).
+
+```bash
+python tools/usb_migrate.py migrate --port /dev/ttyACM0 \
+  --expect-mac aa:bb:cc:dd:ee:ff --source release --tag v3.17.0 \
+  --backup-dir ~/arctic-backup-HP2
+```
+
+The script stops before the first write unless every check passes:
+
+1. Release artifacts: `partition-table.bin` digest equals `expected`,
+   `ota_data_initial.bin` is 8192 bytes of `0xFF`, the app matches the
+   release's `arctic_controller.bin.sha256`, the new table has
+   `ota_0` at `0x50000` and history at `0x910000` + `0x6F0000`.
+2. Chip ESP32-P4, MAC equals `--expect-mac`, flash 16MB.
+3. `espefuse summary --format json`: `SPI_BOOT_CRYPT_CNT == 0` and
+   `SECURE_BOOT_EN == false` (two separate checks).
+4. The table at `0x8000` is the transition's `from` (already `expected`:
+   nothing is written).
+5. A full 16 MiB `read-flash` backup, confirmed with `verify-flash` against
+   the chip, plus sha256 of the NVS and bootloader slices in `backup.json`.
+
+Then it writes, verifies and resets:
+
+6. `erase-region 0x910000 0x6F0000`.
+7. `write-flash` with `keep` flash mode/frequency/size: table at `0x8000`,
+   `ota_data_initial.bin` at `0x49000`, app at `0x50000`.
+8. `verify-flash` of those three images, the NVS slice at `0x9000` and the
+   bootloader slice at `0x2000`.
+9. Hard reset. Check `/api/info`: `history.geometry: "current"`,
+   `fault_capture.available: true`, `fault_capture.gate: "usb_initial"`.
+
+The backup directory is created mode 0700 and holds a full flash image,
+including credentials. Keep it until the unit has run for a day, then delete
+it. Never upload it.
+
+## Manual commands
+
+Only if the script cannot be used. Same order, same checks. `$P` is the port.
+
+esptool **v5**:
+
+```bash
+esptool --chip esp32p4 -p $P read-mac
+esptool --chip esp32p4 -p $P flash-id                       # 16MB
+espefuse --chip esp32p4 -p $P summary --format json          # SPI_BOOT_CRYPT_CNT 0, SECURE_BOOT_EN false
+esptool --chip esp32p4 -p $P -b 460800 read-flash 0x8000 0xC00 cur_table.bin   # sha256 = transition "from"
+esptool --chip esp32p4 -p $P -b 460800 read-flash 0 0x1000000 full.bin
+esptool --chip esp32p4 -p $P -b 460800 verify-flash 0x0 full.bin
+esptool --chip esp32p4 -p $P -b 460800 erase-region 0x910000 0x6F0000
+esptool --chip esp32p4 -p $P -b 460800 write-flash --flash-mode keep --flash-freq keep --flash-size keep \
+  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
+esptool --chip esp32p4 -p $P -b 460800 verify-flash \
+  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
+dd if=full.bin of=nvs.bin bs=4096 skip=9 count=64
+dd if=full.bin of=boot.bin bs=4096 skip=2 count=6
+esptool --chip esp32p4 -p $P verify-flash 0x9000 nvs.bin 0x2000 boot.bin
+esptool --chip esp32p4 -p $P --after hard-reset read-mac
+```
+
+esptool **v4** (same arguments, underscores):
+
+```bash
+esptool.py --chip esp32p4 -p $P read_mac
+esptool.py --chip esp32p4 -p $P flash_id
+espefuse.py --chip esp32p4 -p $P summary --format json
+esptool.py --chip esp32p4 -p $P -b 460800 read_flash 0x8000 0xC00 cur_table.bin
+esptool.py --chip esp32p4 -p $P -b 460800 read_flash 0 0x1000000 full.bin
+esptool.py --chip esp32p4 -p $P -b 460800 verify_flash 0x0 full.bin
+esptool.py --chip esp32p4 -p $P -b 460800 erase_region 0x910000 0x6F0000
+esptool.py --chip esp32p4 -p $P -b 460800 write_flash --flash_mode keep --flash_freq keep --flash_size keep \
+  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
+esptool.py --chip esp32p4 -p $P -b 460800 verify_flash \
+  0x8000 partition-table.bin 0x49000 ota_data_initial.bin 0x50000 arctic_controller.bin
+esptool.py --chip esp32p4 -p $P verify_flash 0x9000 nvs.bin 0x2000 boot.bin
+esptool.py --chip esp32p4 -p $P --after hard_reset read_mac
+```
+
+No bootloader is written in either form.
+
+## Recovery
+
+Any failure after the first write leaves the unit in download mode; the
+script prints the restore command:
+
+```bash
+python tools/usb_migrate.py restore --port /dev/ttyACM0 --backup-dir ~/arctic-backup-HP2
+```
+
+It checks the backup against `backup.json`, the MAC and flash ID, writes the
+whole image back with `keep` header flags, verifies it and resets. Manually:
+`esptool ... write-flash --flash-mode keep --flash-freq keep --flash-size keep 0x0 full.bin`,
+then `verify-flash 0x0 full.bin`.
+
+To go back to 3.16 after a successful migration, restore the backup (that
+brings back the old table, otadata and both app slots exactly). Writing a
+3.16 app onto the new table is not supported.
+
+## CI
+
+- `device-tests.yml` "Partition-table OTA proof" and "USB partition-table
+  migration" run this script with `--source artifact` against the bench, in
+  `migrate` mode only. The attestation's `partition_table` block records the
+  mode, digests and outcomes; `create-release.yml` re-checks it.
+- `usb-migration-rehearsal.yml` (manual) rehearses migrate -> restore on the
+  bench from `ota_1`, uploading hashes only.

@@ -29,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
+      pt_mode: ${{ steps.attest.outputs.pt_mode }}
+      pt_target: ${{ steps.attest.outputs.pt_target }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -76,6 +78,7 @@ jobs:
           echo "✅ Found validated run $RUN_ID for $TARGET_SHA"
 
       - name: Download and verify the validation attestation
+        id: attest
         env:
           TARGET_SHA: ${{ steps.resolve.outputs.sha }}
           RUN_ID: ${{ steps.run.outputs.run_id }}
@@ -96,6 +99,11 @@ jobs:
             || { echo "::error::Attestation tree_sha does not match $TREE_SHA"; exit 1; }
           jq -e '.suites.ui == "success" and .suites.api == "success" and .suites.web == "success" and .suites.rs485 == "success" and .suites.upgrade == "success"' "$FILE" > /dev/null \
             || { echo "::error::Attestation records a non-passing suite"; exit 1; }
+          # Partition-table block (#429): checked against the manifest of the
+          # validated commit (this checkout is main == TARGET_SHA).
+          python3 tools/partition_gate.py check-attestation --attestation "$FILE"
+          echo "pt_mode=$(jq -r .partition_table.mode "$FILE")" >> "$GITHUB_OUTPUT"
+          echo "pt_target=$(jq -r .partition_table.target_digest "$FILE")" >> "$GITHUB_OUTPUT"
           echo "✅ Attestation verified for $TARGET_SHA (run $RUN_ID)"
 
   build-and-release:
@@ -196,6 +204,27 @@ jobs:
           fi
           echo "OK: effective build config has neither test endpoints nor poison fault injection, and is in active-master bus mode"
 
+      - name: Partition table must be the approved one and attested
+        # The production table must be the manifest's `expected` (same rules as
+        # device-tests), and the validation run's partition_table block must
+        # show the bench proved it: OTA onto the field's table and, in migrate
+        # mode, the USB migration onto this one.
+        id: ptable
+        env:
+          PT_TARGET: ${{ needs.verify-validation.outputs.pt_target }}
+          PT_MODE: ${{ needs.verify-validation.outputs.pt_mode }}
+        run: |
+          set -euo pipefail
+          python3 tools/partition_gate.py build \
+            --table build/partition_table/partition-table.bin \
+            --sdkconfig-h build/config/sdkconfig.h
+          BUILT=$(sha256sum build/partition_table/partition-table.bin | cut -d' ' -f1)
+          if [ "$BUILT" != "$PT_TARGET" ]; then
+            echo "::error::The production table ($BUILT) is not the table the bench validated ($PT_TARGET)."
+            exit 1
+          fi
+          echo "mode=$PT_MODE" >> "$GITHUB_OUTPUT"
+
       - name: Record production firmware provenance
         env:
           TARGET_SHA: ${{ needs.verify-validation.outputs.sha }}
@@ -203,6 +232,8 @@ jobs:
           set -euo pipefail
           PROD_DIGEST=$(sha256sum build/arctic_controller.bin | awk '{print $1}')
           echo "PROD_FW_SHA256=$PROD_DIGEST" >> "$GITHUB_ENV"
+          mkdir -p dist
+          echo "$PROD_DIGEST  arctic_controller.bin" > dist/arctic_controller.bin.sha256
           {
             echo "### Production firmware provenance"
             echo ""
@@ -275,6 +306,8 @@ jobs:
 
       - name: Generate changelog from conventional commits
         if: ${{ !inputs.dry_run }}
+        env:
+          PT_MODE: ${{ steps.ptable.outputs.mode }}
         run: |
           TAG="${{ steps.version.outputs.tag }}"
           VERSION="${{ steps.version.outputs.version }}"
@@ -348,7 +381,7 @@ jobs:
             echo '```'
             echo ""
             echo "**For OTA update:**"
-            echo "The partition table never changes between releases, so any device can update over the air."
+            echo "The partition table changes only through an approved migration (docs/usb-migration.md). Devices that only receive OTA keep their table and run with fault capture unavailable."
             echo "Use \`arctic_controller.bin\` with the device's OTA API:"
             echo '```bash'
             echo "curl -X POST http://arctic.local/api/ota/update \\"
@@ -357,6 +390,21 @@ jobs:
             echo "  -d '{\"url\":\"https://github.com/${REPO}/releases/download/${TAG}/arctic_controller.bin\"}'"
             echo '```'
             echo "Use \`https://\` instead if an administrator TLS certificate is installed."
+            if [ "$PT_MODE" = "migrate" ]; then
+              echo ""
+              echo "### Partition table migration (USB, optional)"
+              echo ""
+              echo "This release has a new partition table (history 7 MB, fault capture). Over the air a unit"
+              echo "keeps its old table: everything works except fault capture, which /api/info reports as"
+              echo "unavailable (reason \`partition_table\`). To move a unit to the new table, follow"
+              echo "[docs/usb-migration.md](https://github.com/${REPO}/blob/${TAG}/docs/usb-migration.md):"
+              echo '```bash'
+              echo "python tools/usb_migrate.py migrate --port <PORT> --expect-mac <MAC> \\"
+              echo "  --source release --tag ${TAG} --backup-dir <DIR>"
+              echo '```'
+              echo "It keeps NVS (Wi-Fi, credentials, settings, energy), does not write the bootloader,"
+              echo "erases the history partition and keeps a verified full-flash backup for \`restore\`."
+            fi
           } > /tmp/release_body.md
 
           echo "📋 Generated release body:"
@@ -376,6 +424,7 @@ jobs:
             build/partition_table/partition-table.bin
             build/ota_data_initial.bin
             dist/arctic_controller.elf.gz
+            dist/arctic_controller.bin.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.ARCTIC_RELEASE_TOKEN }}
 

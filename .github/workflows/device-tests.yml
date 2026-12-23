@@ -212,37 +212,20 @@ jobs:
           fi
           echo "OK: CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y in compiled firmware"
 
-      - name: Partition table must match the field (latest release)
-        # An OTA only replaces the app. The partition table a device shipped
-        # with is the one it keeps for life, so a build that needs a different
-        # table can never reach the fleet, and one that assumes it has it would
-        # misbehave on every fielded unit. That makes any change here an
-        # immediate, unconditional failure, not a reason to fall back to USB.
-        #
-        # Compares the built binary rather than diffing partitions.csv, so a
-        # change made through sdkconfig (flash size, custom table filename) is
-        # caught too. The table's flash offset is not part of the binary, so it
-        # is pinned separately. Future space is already reserved in the
-        # "reserved" partition precisely so this never needs to change.
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Partition table must be the approved one
+        # An OTA only replaces the app; a unit keeps its partition table until
+        # it is migrated over USB. So the table is pinned: the built binary
+        # must be tests/partition_table/manifest.json `expected`, at 0x8000 on
+        # 16MB flash. A change through partitions.csv or sdkconfig (custom
+        # table, flash size) fails here. Changing the table means a new
+        # `expected` plus an approved {from,to} transition (docs/usb-migration.md),
+        # and the device job then proves both paths: OTA onto the old table
+        # (degraded) and the USB migration onto the new one.
         run: |
           set -euo pipefail
-          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
-          rm -rf /tmp/field && mkdir -p /tmp/field
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern partition-table.bin --dir /tmp/field
-          if ! grep -q '^#define CONFIG_PARTITION_TABLE_OFFSET 0x8000$' build/config/sdkconfig.h; then
-            echo "::error::CONFIG_PARTITION_TABLE_OFFSET is no longer 0x8000. Fielded devices have their table at 0x8000 and can never move it."
-            exit 1
-          fi
-          if ! cmp -s build/partition_table/partition-table.bin /tmp/field/partition-table.bin; then
-            echo "::error::The partition table differs from the one in $TAG. Fielded devices can never receive a new partition table over the air, so this build cannot ship."
-            git fetch -q --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null \
-              && git --no-pager diff "$TAG" HEAD -- partitions.csv || true
-            exit 1
-          fi
-          echo "OK: partition table is byte-identical to $TAG"
+          python3 tools/partition_gate.py build \
+            --table build/partition_table/partition-table.bin \
+            --sdkconfig-h build/config/sdkconfig.h
 
       - name: Stage build fingerprint for device job
         # build/ is created by the ESP-IDF Docker container as root, so a plain
@@ -349,6 +332,25 @@ jobs:
         env:
           CONTROLLER_USB_SERIAL: ${{ secrets.CONTROLLER_USB_SERIAL }}
 
+      - name: Resolve the field baseline and the partition-table mode
+        # The latest release is what the field runs. Its table decides the
+        # mode: "same" (it is this tree's table) or "migrate" (it is an
+        # approved transition's `from`: the run proves the OTA onto the old
+        # table, then the USB migration). Any other table fails the run.
+        id: field_baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          rm -rf /tmp/field && mkdir -p /tmp/field
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern partition-table.bin --dir /tmp/field
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          python3 tools/partition_gate.py mode --latest /tmp/field/partition-table.bin
+          echo "target_digest=$(sha256sum build/partition_table/partition-table.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "app_sha=$(sha256sum build/arctic_controller.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
       - name: Install the latest release on a wiped device (USB)
         # Field devices update FROM the current release, so that is where every
         # OTA below has to start, and the device has to look like one in the
@@ -397,10 +399,14 @@ jobs:
             exit 1
           fi
 
-          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          TAG="${{ steps.field_baseline.outputs.tag }}"
           VERSION="${TAG#v}"
           rm -rf /tmp/baseline && mkdir -p /tmp/baseline
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.bin' --dir /tmp/baseline
+          if [ "$(sha256sum /tmp/baseline/partition-table.bin | cut -d' ' -f1)" != "${{ steps.field_baseline.outputs.digest }}" ]; then
+            echo "::error::$TAG's partition table changed between steps."
+            exit 1
+          fi
           bash .github/scripts/gen_bench_nvs.sh /tmp/baseline/nvs.bin
           ls -l /tmp/baseline
 
@@ -1132,6 +1138,77 @@ jobs:
           print(f"OK: commit_status={cs}, commissioned=True "
                 f"({'OTA' if ota_ok else 'USB fallback'} path)")
           PY
+
+      - name: Partition-table OTA proof
+        # The OTA'd build must run on the table the field has. In "migrate"
+        # mode that is the old table: the build reports it (partitions match
+        # the release's table, history geometry legacy_2m) and keeps fault
+        # capture off with reason partition_table. In "same" mode it is the
+        # approved table (the partitions the firmware reports must equal the
+        # built table entry for entry). Only an OTA run counts; the USB
+        # fallback writes the new table itself and proves nothing about the
+        # field.
+        id: pt_ota_proof
+        if: steps.ota_flash.outcome == 'success'
+        env:
+          PT_MODE: ${{ steps.field_baseline.outputs.mode }}
+        run: |
+          set -euo pipefail
+          INFO=$(curl -s --connect-timeout 5 --max-time 15 -H "X-API-Key: ${ARCTIC_API_KEY}" "$ARCTIC_URL/api/info")
+          python3 tools/partition_gate.py ota-proof --mode "$PT_MODE" \
+            --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO"
+
+      - name: USB partition-table migration
+        # "migrate" mode only: after the OTA proof, move the bench to the
+        # approved table the way a field unit is moved (tools/usb_migrate.py,
+        # docs/usb-migration.md): verified full backup, history erased, new
+        # table + otadata + this build's app written, NVS and the bootloader
+        # proven unchanged. The backup holds credentials, stays on the runner
+        # in a 0700 directory and is deleted below; only hashes are uploaded.
+        id: pt_migration
+        if: steps.field_baseline.outputs.mode == 'migrate' && steps.pt_ota_proof.outcome == 'success'
+        env:
+          CONTROLLER_USB_SERIAL: ${{ secrets.CONTROLLER_USB_SERIAL }}
+          APP_SHA: ${{ steps.field_baseline.outputs.app_sha }}
+          MIGRATION_ID: ${{ steps.field_baseline.outputs.migration_id }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SERIAL_CAPTURE_PID:-}" ] && kill -0 "$SERIAL_CAPTURE_PID" 2>/dev/null; then
+            kill "$SERIAL_CAPTURE_PID"; wait "$SERIAL_CAPTURE_PID" || true
+          fi
+          MAC=$(esptool.py --port "$CONTROLLER_PORT" --chip esp32p4 --before default_reset --after no_reset read_mac \
+                | grep -oiE 'MAC: *([0-9a-f]{2}:){5}[0-9a-f]{2}' | head -1 | awk '{print $2}')
+          [ -n "$MAC" ] || { echo "::error::could not read the controller MAC"; exit 1; }
+          install -d -m 0700 "$RUNNER_TEMP/mig"
+          mkdir -p partition-migration
+          python3 tools/usb_migrate.py migrate --port "$CONTROLLER_PORT" --expect-mac "$MAC" \
+            --source artifact --dir build --expect-app-sha "$APP_SHA" \
+            --transition "$MIGRATION_ID" --backup-dir "$RUNNER_TEMP/mig/backup" \
+            --result partition-migration/result.json
+          python .github/scripts/capture_serial.py --usb-serial "$CONTROLLER_USB_SERIAL" \
+            --output controller-serial.log &
+          echo "SERIAL_CAPTURE_PID=$!" >> "$GITHUB_ENV"
+          # Same NVS, so the same Wi-Fi, credentials and API key.
+          deadline=$((SECONDS + 180)); INFO=""
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            INFO=$(curl -s --connect-timeout 2 --max-time 5 -H "X-API-Key: ${ARCTIC_API_KEY}" "$ARCTIC_URL/api/info" 2>/dev/null) || INFO=""
+            echo "$INFO" | python3 -c 'import sys,json; json.load(sys.stdin)["fault_capture"]' >/dev/null 2>&1 && break
+            sleep 3
+          done
+          python3 tools/partition_gate.py migrated --info-json "$INFO" \
+            --table build/partition_table/partition-table.bin | tee partition-migration/after.txt
+
+      - name: Delete the migration backup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/mig"
+
+      - name: Upload migration hashes
+        if: always() && steps.pt_migration.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: partition-migration
+          path: partition-migration/
+          retention-days: 30
 
       - name: Collect and clear any core dump from before the tests
         # The baseline install erases the whole flash, so a dump found here was
@@ -1882,6 +1959,8 @@ jobs:
           steps.web_tests.outcome == 'success' &&
           steps.rs485_tests.outcome == 'success' &&
           steps.upgrade_compare.outcome == 'success' &&
+          steps.pt_ota_proof.outcome == 'success' &&
+          (steps.field_baseline.outputs.mode == 'same' || steps.pt_migration.outcome == 'success') &&
           (
             (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
             github.event_name == 'merge_group' ||
@@ -1901,8 +1980,28 @@ jobs:
           WEB_OUTCOME: ${{ steps.web_tests.outcome }}
           RS485_OUTCOME: ${{ steps.rs485_tests.outcome }}
           UPGRADE_OUTCOME: ${{ steps.upgrade_compare.outcome }}
+          PT_MODE: ${{ steps.field_baseline.outputs.mode }}
+          PT_BASELINE_TAG: ${{ steps.field_baseline.outputs.tag }}
+          PT_BASELINE_DIGEST: ${{ steps.field_baseline.outputs.digest }}
+          PT_TARGET_DIGEST: ${{ steps.field_baseline.outputs.target_digest }}
+          PT_MIGRATION_ID: ${{ steps.field_baseline.outputs.migration_id }}
+          PT_OTA_OK: ${{ steps.pt_ota_proof.outcome == 'success' }}
+          PT_MIGRATION_OUTCOME: ${{ steps.pt_migration.outcome }}
+          PT_FALLBACK_USED: ${{ steps.ota_flash.outcome == 'failure' }}
         run: |
           set -euo pipefail
+          # Partition-table block (#429): which table the field had, which one
+          # this build needs and how the bench got there. create-release.yml
+          # and the reuse path re-check it against the manifest.
+          if [ "$PT_MODE" = "migrate" ]; then
+            [ "$PT_MIGRATION_OUTCOME" = "success" ] && PT_MIGRATION_OK=true || PT_MIGRATION_OK=false
+          else
+            PT_MIGRATION_OK=skipped
+          fi
+          python3 tools/partition_gate.py attest --mode "$PT_MODE" --baseline-tag "$PT_BASELINE_TAG" \
+            --baseline-digest "$PT_BASELINE_DIGEST" --target-digest "$PT_TARGET_DIGEST" \
+            --ota-ok "$PT_OTA_OK" --migration-ok "$PT_MIGRATION_OK" --fallback-used "$PT_FALLBACK_USED" \
+            --migration-id "$PT_MIGRATION_ID" > partition-table-block.json
           # Authoritative record that this exact main SHA passed the physical
           # device suite. create-release.yml consumes this instead of re-running
           # the ~40-minute hardware suite.
@@ -1935,6 +2034,7 @@ jobs:
                   "sha256": os.environ["FW_DIGEST"],
                   "test_endpoints_enabled": True,
               },
+              "partition_table": json.load(open("partition-table-block.json", encoding="utf-8")),
               "environment": {
                   "esp_idf_version": os.environ["ESP_IDF_VERSION"],
                   "target": "esp32p4",
@@ -1948,6 +2048,8 @@ jobs:
               json.dump(attestation, fh, indent=2, sort_keys=True)
           print(json.dumps(attestation, indent=2, sort_keys=True))
           PY
+          python3 tools/partition_gate.py check-attestation --attestation release-attestation.json \
+            --built-digest "$PT_TARGET_DIGEST"
 
       - name: Upload release validation attestation
         if: steps.attestation.outcome == 'success' && github.event_name == 'push'
@@ -1997,6 +2099,8 @@ jobs:
       contents: read
       actions: read
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
       - name: Download prior tree attestation
         uses: actions/download-artifact@v8
         with:
@@ -2038,6 +2142,9 @@ jobs:
               json.dump(att, fh, indent=2, sort_keys=True)
           print(json.dumps(att, indent=2, sort_keys=True))
           PY
+          # The same tree has the same manifest, so the reused partition_table
+          # block must still pass it.
+          python3 tools/partition_gate.py check-attestation --attestation release-attestation.json
       - name: Upload release validation attestation
         uses: actions/upload-artifact@v7
         with:

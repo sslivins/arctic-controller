@@ -7037,6 +7037,7 @@ components:
           - defrost_end
           - error_appeared
           - error_cleared
+          - fault_capture_suppressed
           - connected
           - disconnected
           - brownout_reset

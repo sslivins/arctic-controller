@@ -1,0 +1,10 @@
+{
+  "expected": "417aa3ed14614f587e045a12be6d34bda7f0259c8fcfd18c53c8dcc5c0f19f13",
+  "transitions": [
+    {
+      "id": "usb-history-0x6F0000",
+      "from": "c789a9d6bd458c63ab48f166b60c7bebde446f9457c92c58ccfb45f3bc102b79",
+      "to": "417aa3ed14614f587e045a12be6d34bda7f0259c8fcfd18c53c8dcc5c0f19f13"
+    }
+  ]
+}

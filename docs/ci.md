@@ -188,6 +188,40 @@ Guards:
   last reason, RSSI).
 * By hand on ghr-mi: `~/test-venv/bin/python tests/rs485/sim_usb_reset.py`
   (same port and busy checks, no opt-in needed).
+
+## The partition table gate
+
+An OTA replaces only the app, so a unit keeps its partition table until it is
+migrated over USB (docs/usb-migration.md). `tests/partition_table/manifest.json`
+pins it: `expected` is the sha256 of the table this tree builds, and each
+`transitions` entry `{id, from, to}` approves one USB migration (`to` is always
+`expected`; entries stay after the release so late units can still migrate).
+`tools/partition_gate.py` enforces it:
+
+- **Build** (device-tests and create-release): the built `partition-table.bin`
+  must be `expected`, at `0x8000`, on 16MB flash. A `partitions.csv` or
+  sdkconfig change fails here until the manifest is updated with an approved
+  transition. `tests/partition_table/test_gate.py` (hostside) pins the CSV
+  digest and every negative case.
+- **Mode**: the latest release's table decides it. `same` = it is `expected`;
+  `migrate` = it is a transition's `from`; anything else fails the run.
+- **OTA proof** (both modes, OTA path only): after the OTA, `/api/info` must
+  show `ota.image_state: valid` and partitions equal to the release's table.
+  In `migrate` mode also `history.geometry: legacy_2m` and fault capture
+  unavailable with reason `partition_table` (the degraded field state).
+- **USB migration** (`migrate` mode only): `tools/usb_migrate.py --source
+  artifact` moves the bench to the new table (full verified backup in a 0700
+  runner temp dir, deleted afterwards; only hashes are uploaded), then
+  `/api/info` must show the new partitions, `geometry: current` and capture
+  available with gate `usb_initial`. The suites then run on the new table.
+- **Attestation**: a `partition_table` block (mode, baseline tag and digest,
+  target digest, migration id, `ota_ok`, `migration_ok`, `fallback_used`)
+  is validated on write, on reuse and by create-release; the release also
+  requires the production table to equal the attested target.
+
+`usb-migration-rehearsal.yml` (manual, `ota-device-hardware` group) rehearses
+migrate -> restore on the bench from `ota_1`.
+
 ## Changing the policy
 
 `tests/test_ci_policy.py` extracts the gate scripts from the workflow YAML and
