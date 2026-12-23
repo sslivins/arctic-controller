@@ -104,20 +104,42 @@ jobs:
           # same-repo run (head_repository_id == this repo) so a fork PR can never
           # inject a forged "already validated" attestation.
           gh api "repos/${{ github.repository }}/actions/artifacts?name=${ARTIFACT_NAME}&per_page=100" > arts.json
-          SEL=$(jq -c --argjson repo "${REPO_ID}" '
+          RUNS=$(jq -r --argjson repo "${REPO_ID}" '
             [ .artifacts[]
               | select(.expired == false)
               | select(.workflow_run.head_repository_id == $repo) ]
-            | sort_by(.created_at) | last // empty' arts.json)
-          if [ -z "$SEL" ]; then
+            | sort_by(.created_at) | reverse | .[].workflow_run.id' arts.json)
+          if [ -z "$RUNS" ]; then
             echo "dedup=false" >> "$GITHUB_OUTPUT"
             echo "No prior same-repo validation for this tree — running the physical suite."
             exit 0
           fi
-          RUN_ID=$(echo "$SEL" | jq -r '.workflow_run.id')
-          echo "dedup=true" >> "$GITHUB_OUTPUT"
-          echo "source_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
-          echo "Tree already validated by run ${RUN_ID}; reusing its attestation and skipping the physical suite."
+          # A tree match is not enough: the field baseline may have moved since
+          # the evidence was made (a release from the transition's `from` to
+          # `expected`), and the reuse job would then reject it after the
+          # hardware suite was already skipped. Check each candidate, newest
+          # first, against the latest release's table now, and dedup only on one
+          # that reuse will accept. reuse-attestation repeats the check (races).
+          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          rm -rf /tmp/field && mkdir -p /tmp/field
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern partition-table.bin --dir /tmp/field
+          for RUN_ID in $RUNS; do
+            rm -rf prior && mkdir prior
+            if ! gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n "$ARTIFACT_NAME" -D prior; then
+              echo "Run ${RUN_ID}: attestation could not be downloaded; skipping it."
+              continue
+            fi
+            if python3 tools/partition_gate.py check-attestation --attestation prior/release-attestation.json \
+                 --baseline-table /tmp/field/partition-table.bin --tree-sha "$(git rev-parse 'HEAD^{tree}')"; then
+              echo "dedup=true" >> "$GITHUB_OUTPUT"
+              echo "source_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+              echo "Tree already validated by run ${RUN_ID} for the ${TAG} baseline; reusing its attestation and skipping the physical suite."
+              exit 0
+            fi
+            echo "Run ${RUN_ID}: its attestation does not cover the ${TAG} baseline; not reusable."
+          done
+          echo "dedup=false" >> "$GITHUB_OUTPUT"
+          echo "No prior validation of this tree covers the current field baseline (${TAG}) — running the physical suite."
 
       - name: Normalize the dedup decision
         id: normalize
@@ -310,6 +332,12 @@ jobs:
         # .github/scripts/bench_lease.sh for why this is not a shared
         # concurrency group.
         run: bash .github/scripts/bench_lease.sh take 3600
+
+      - name: No unrecovered USB migration on the bench
+        # A failed or cancelled migration keeps its backup on the runner
+        # (.github/scripts/migration_backup.py); nothing destructive runs
+        # until someone has recovered the bench and removed it.
+        run: python3 .github/scripts/migration_backup.py preflight
 
       - name: Download firmware
         uses: actions/download-artifact@v8
@@ -1212,8 +1240,11 @@ jobs:
         # approved table the way a field unit is moved (tools/usb_migrate.py,
         # docs/usb-migration.md): verified full backup, history erased, new
         # table + otadata + this build's app written, NVS and the bootloader
-        # proven unchanged. The backup holds credentials, stays on the runner
-        # in a 0700 directory and is deleted below; only hashes are uploaded.
+        # proven unchanged. The backup holds credentials: it stays on the
+        # runner in a 0700 directory keyed to this run and is never uploaded
+        # (only hashes are). It is deleted once the bench is verified; a
+        # failed or cancelled run restores from it or keeps it
+        # (.github/scripts/migration_backup.py finish).
         id: pt_migration
         if: steps.field_baseline.outputs.mode == 'migrate' && steps.pt_ota_proof.outcome == 'success'
         env:
@@ -1222,15 +1253,16 @@ jobs:
           MIGRATION_ID: ${{ steps.field_baseline.outputs.migration_id }}
         run: |
           set -euo pipefail
-          install -d -m 0700 "$RUNNER_TEMP/mig"
+          MIG=$(python3 .github/scripts/migration_backup.py path)
+          echo "MIG_DIR=$MIG" >> "$GITHUB_ENV"
           mkdir -p partition-migration
           # NVS fixtures, read through the API before the USB step: a paired
           # HA client whose token must keep working, the 8443 identity
           # certificate, TLS status, settings; plus the events the erase must
           # remove. The token stays in the 0700 directory.
-          python3 tests/upgrade/nvs_fixture.py issue --secret-file "$RUNNER_TEMP/mig/ha_token"
-          python3 tests/upgrade/nvs_fixture.py capture --secret-file "$RUNNER_TEMP/mig/ha_token" \
-            --out "$RUNNER_TEMP/mig/nvs-before.json"
+          python3 tests/upgrade/nvs_fixture.py issue --secret-file "$MIG/ha_token"
+          python3 tests/upgrade/nvs_fixture.py capture --secret-file "$MIG/ha_token" \
+            --out "$MIG/nvs-before.json"
           if [ -n "${SERIAL_CAPTURE_PID:-}" ] && kill -0 "$SERIAL_CAPTURE_PID" 2>/dev/null; then
             kill "$SERIAL_CAPTURE_PID"; wait "$SERIAL_CAPTURE_PID" || true
           fi
@@ -1245,7 +1277,7 @@ jobs:
           [ -n "$MAC" ] || { echo "::error::could not read the controller MAC"; exit 1; }
           python3 tools/usb_migrate.py migrate --port "$CONTROLLER_PORT" --expect-mac "$MAC" \
             --source artifact --dir build --expect-app-sha "$APP_SHA" \
-            --transition "$MIGRATION_ID" --backup-dir "$RUNNER_TEMP/mig/backup" \
+            --transition "$MIGRATION_ID" --backup-dir "$MIG/backup" \
             --result partition-migration/result.json
           # capture_serial.py appends, so the post-migration boot lands in the
           # same controller-serial.log the crash/heap gates scan.
@@ -1272,14 +1304,19 @@ jobs:
           gate | tee partition-migration/after.txt
           # NVS kept (same HA client and token, certificate, settings),
           # history erased (no pre-USB event), telemetry recording again.
-          python3 tests/upgrade/nvs_fixture.py check --before "$RUNNER_TEMP/mig/nvs-before.json" \
-            --secret-file "$RUNNER_TEMP/mig/ha_token" --expect migrated \
+          python3 tests/upgrade/nvs_fixture.py check --before "$MIG/nvs-before.json" \
+            --secret-file "$MIG/ha_token" --expect migrated \
             --out partition-migration/continuity.json
-          python3 tests/upgrade/nvs_fixture.py cleanup --secret-file "$RUNNER_TEMP/mig/ha_token"
+          python3 tests/upgrade/nvs_fixture.py cleanup --secret-file "$MIG/ha_token"
+          python3 .github/scripts/migration_backup.py done --dir "$MIG"
 
-      - name: Delete the migration backup
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/mig"
+      - name: Release or keep the migration backup
+        # Deleted only if the migration was verified above, or nothing was
+        # written; an interrupted migration is restored and verified first;
+        # otherwise the backup stays on the runner and this step fails, so
+        # the next run's preflight blocks until the bench is recovered.
+        if: always() && env.MIG_DIR != ''
+        run: python3 .github/scripts/migration_backup.py finish --dir "$MIG_DIR" --port "$CONTROLLER_PORT"
 
       - name: Upload migration hashes
         if: always() && steps.pt_migration.outcome != 'skipped'
@@ -1625,6 +1662,18 @@ jobs:
             exit 1
           fi
           echo "OK: serial capture produced ${REAL} lines of real device output."
+          # After a USB migration the capture restarts on the migrated unit;
+          # pre-migration output must not satisfy the check for that part.
+          MARK='^--- usb partition-table migration done '
+          if grep -qE "$MARK" controller-serial.log; then
+            POST=$(awk -v m="$MARK" 'found {print} $0 ~ m {found=1}' controller-serial.log \
+                   | grep -vE '^--- .* ---$' | grep -cE '[^[:space:]]' || true)
+            if [ "${POST:-0}" -eq 0 ]; then
+              echo "::error title=No serial output after the USB migration::controller-serial.log has no device output after the migration marker, so the crash/handler gates saw nothing from the migrated unit."
+              exit 1
+            fi
+            echo "OK: ${POST} lines of device output after the USB migration."
+          fi
 
       - name: Assert no httpd handler-registration failures
         if: always()
@@ -2233,7 +2282,7 @@ jobs:
           TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern partition-table.bin --dir /tmp/field
           python3 tools/partition_gate.py check-attestation --attestation release-attestation.json \
-            --baseline-table /tmp/field/partition-table.bin
+            --baseline-table /tmp/field/partition-table.bin --tree-sha "$TREE_SHA"
       - name: Upload release validation attestation
         uses: actions/upload-artifact@v7
         with:

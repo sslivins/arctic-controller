@@ -99,6 +99,9 @@ migration is interrupted (USB unplugged, power lost) that lock stays, and
 `migrate` refuses to run on that unit: the history region may already be
 erased, and a fresh backup would capture the damage. Restore from the backup
 the lock names (below); a verified restore or a verified migration removes it.
+The lock is published exclusively (a second run, or a retry racing the first,
+is refused and the unit is reset untouched), written completely and fsynced
+before any flash write. `restore` refuses a backup that the lock does not name.
 
 ## Manual commands
 
@@ -173,4 +176,15 @@ brings back the old table, otadata and both app slots exactly). Writing a
   `migrate` mode only. The attestation's `partition_table` block records the
   mode, digests and outcomes; `create-release.yml` re-checks it.
 - `usb-migration-rehearsal.yml` (manual) rehearses migrate -> restore on the
-  bench from `ota_1`, uploading hashes only.
+  bench from `ota_1`, uploading hashes only. It shares the device job's
+  concurrency group, and checks the artifact it flashes against the build job's
+  app sha256 and commit.
+- The bench backup lives in `runs/<run id>-<attempt>` under the state dir
+  (`.github/scripts/migration_backup.py`), not in `RUNNER_TEMP`. It is deleted
+  only when the job marked it verified, when no flash write happened, or after
+  an automatic restore from it succeeded. Otherwise (failed restore, cancelled
+  run, killed runner) it is kept, and every later destructive job stops at the
+  "No unrecovered USB migration" preflight until someone restores the unit
+  with `usb_migrate.py restore --backup-dir <dir>/backup` and deletes the
+  directory. The bench lease is a flock on ghr-mi only; it does not lock across
+  hosts.

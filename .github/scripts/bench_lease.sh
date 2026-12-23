@@ -13,7 +13,9 @@
 # run per group and cancels the older pending one when a newer run joins, so
 # putting the PR/merge-queue/push device runs and workflow_dispatch jobs in
 # one group would silently cancel queued merge-queue and push runs. The lease
-# makes jobs wait instead, and is visible to people on the host.
+# makes jobs wait instead, and is visible to people on the host. It is a
+# flock on this host only: every runner and person driving the bench must be
+# on the same host (ghr-mi); it does not lock across hosts.
 set -euo pipefail
 LOCK=${ARCTIC_BENCH_LOCK:-/var/tmp/arctic-bench.lock}
 PIDFILE="${RUNNER_TEMP:-/tmp}/arctic-bench-lease.pid"

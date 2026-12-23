@@ -9,10 +9,14 @@ name: USB Migration Rehearsal
 # with the other destructive bench workflows, ghr-mi (the only
 # [self-hosted, vm-mi] runner) runs one job at a time, and the job holds the
 # host-side bench lease (.github/scripts/bench_lease.sh) that device-tests
-# also takes, so the two never overlap even with a second runner. The
-# backup holds credentials: it stays in a 0700 directory on the runner and is
-# deleted at the end. Only hashes and API snapshots without secrets are
-# uploaded.
+# and hand work on the runner host also take, so they never overlap on this
+# host (the lease is not a cross-host lock). The backup holds credentials:
+# it stays on the runner in a 0700 directory keyed to the run, is never
+# uploaded, and is deleted only once the bench is back on the verified
+# pre-USB state (.github/scripts/migration_backup.py). Only hashes and API
+# snapshots without secrets are uploaded. The app digest and the build
+# fingerprint the device must report come from the hosted build job, not
+# from the file the runner downloaded.
 
 on:
   workflow_dispatch:
@@ -27,12 +31,16 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      app_sha: ${{ steps.stage.outputs.app_sha }}
     steps:
       - uses: actions/checkout@v6
         with:
           submodules: 'recursive'
       - name: Fetch dependencies
         run: git submodule update --init --recursive
+      - name: Stamp build fingerprint
+        run: echo -n "${GITHUB_SHA}" > build_sha.txt
       - name: Enable test endpoints
         run: |
           sed -i 's/^# CONFIG_TEST_ENDPOINTS is not set$/CONFIG_TEST_ENDPOINTS=y/' sdkconfig
@@ -47,11 +55,18 @@ jobs:
           python3 tools/partition_gate.py build \
             --table build/partition_table/partition-table.bin \
             --sdkconfig-h build/config/sdkconfig.h
+      - name: Stage the app digest and fingerprint
+        id: stage
+        run: |
+          set -euo pipefail
+          sudo cp build_sha.txt build/build_sha.txt
+          echo "app_sha=$(sha256sum build/arctic_controller.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: rehearsal-firmware
           path: |
             build/arctic_controller.bin
+            build/build_sha.txt
             build/partition_table/partition-table.bin
             build/ota_data_initial.bin
           retention-days: 3
@@ -62,14 +77,26 @@ jobs:
     timeout-minutes: 90
     env:
       ARCTIC_URL: http://arctic-controller-ghr.mi
+      APP_SHA: ${{ needs.build.outputs.app_sha }}
+      BUILD_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v6
       - name: Take the bench lease
         run: bash .github/scripts/bench_lease.sh take 3600
+      - name: No unrecovered USB migration on the bench
+        run: python3 .github/scripts/migration_backup.py preflight
       - uses: actions/download-artifact@v8
         with:
           name: rehearsal-firmware
           path: build/
+      - name: The downloaded app is the one that was built
+        run: |
+          set -euo pipefail
+          GOT=$(sha256sum build/arctic_controller.bin | cut -d' ' -f1)
+          if [ -z "$APP_SHA" ] || [ "$GOT" != "$APP_SHA" ] || [ "$(cat build/build_sha.txt)" != "$BUILD_SHA" ]; then
+            echo "::error::build/ is not what the build job produced (app $GOT, want ${APP_SHA:-<none>})"
+            exit 1
+          fi
       - name: Set up Python
         run: |
           python3 -m venv $HOME/test-venv
@@ -127,7 +154,7 @@ jobs:
           proof() {
             python3 tools/partition_gate.py ota-proof --mode migrate \
               --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" \
-              --ota-status-json "$OTA" --running ota_1
+              --ota-status-json "$OTA" --running ota_1 --build-sha "$BUILD_SHA"
           }
           deadline=$((SECONDS + 300)); INFO=""; OTA=""
           while [ "$SECONDS" -lt "$deadline" ]; do
@@ -141,12 +168,14 @@ jobs:
           python3 tests/upgrade/upgrade_check.py snapshot --out rehearsal/before.json
           # NVS fixtures through the API (HA client + token, 8443 certificate,
           # settings) and the events the erase must remove.
-          install -d -m 0700 "$RUNNER_TEMP/mig"
-          python3 tests/upgrade/nvs_fixture.py issue --secret-file "$RUNNER_TEMP/mig/ha_token"
-          python3 tests/upgrade/nvs_fixture.py capture --secret-file "$RUNNER_TEMP/mig/ha_token" \
-            --out "$RUNNER_TEMP/mig/nvs-before.json"
+          MIG=$(python3 .github/scripts/migration_backup.py path)
+          echo "MIG=$MIG" >> "$GITHUB_ENV"
+          python3 tests/upgrade/nvs_fixture.py issue --secret-file "$MIG/ha_token"
+          python3 tests/upgrade/nvs_fixture.py capture --secret-file "$MIG/ha_token" \
+            --out "$MIG/nvs-before.json"
 
       - name: Migrate forward
+        id: forward
         run: |
           set -euo pipefail
           MAC=$(esptool.py --port "$CONTROLLER_PORT" --chip esp32p4 --after no_reset read_mac \
@@ -154,11 +183,11 @@ jobs:
           for _ in $(seq 1 10); do fuser -s "$CONTROLLER_PORT" 2>/dev/null || break; sleep 1; done
           if fuser -s "$CONTROLLER_PORT" 2>/dev/null; then echo "::error::$CONTROLLER_PORT is busy"; exit 1; fi
           python3 tools/usb_migrate.py migrate --port "$CONTROLLER_PORT" --expect-mac "$MAC" \
-            --source artifact --dir build --expect-app-sha "$(sha256sum build/arctic_controller.bin | cut -d' ' -f1)" \
-            --backup-dir "$RUNNER_TEMP/mig/backup" --result rehearsal/forward.json
+            --source artifact --dir build --expect-app-sha "$APP_SHA" \
+            --backup-dir "$MIG/backup" --result rehearsal/forward.json
           gate() {
             python3 tools/partition_gate.py migrated --table build/partition_table/partition-table.bin \
-              --info-json "$INFO" --ota-status-json "$OTA" --running ota_0
+              --info-json "$INFO" --ota-status-json "$OTA" --running ota_0 --build-sha "$BUILD_SHA"
           }
           deadline=$((SECONDS + 240)); INFO=""; OTA=""
           while [ "$SECONDS" -lt "$deadline" ]; do
@@ -168,19 +197,23 @@ jobs:
             sleep 3
           done
           gate
-          python3 tests/upgrade/nvs_fixture.py check --before "$RUNNER_TEMP/mig/nvs-before.json" \
-            --secret-file "$RUNNER_TEMP/mig/ha_token" --expect migrated --out rehearsal/continuity_forward.json
+          python3 tests/upgrade/nvs_fixture.py check --before "$MIG/nvs-before.json" \
+            --secret-file "$MIG/ha_token" --expect migrated --out rehearsal/continuity_forward.json
 
       - name: Restore (reverse)
+        # Also after a failed forward step, once a backup exists: the
+        # rehearsal always ends on the verified pre-USB state when it can.
+        if: always() && steps.forward.outcome != 'skipped' && env.MIG != ''
         run: |
           set -euo pipefail
-          python3 tools/usb_migrate.py restore --port "$CONTROLLER_PORT" --backup-dir "$RUNNER_TEMP/mig/backup" \
+          [ -f "$MIG/backup/backup.json" ] || { echo "no backup was taken; nothing to restore"; exit 0; }
+          python3 tools/usb_migrate.py restore --port "$CONTROLLER_PORT" --backup-dir "$MIG/backup" \
             | tee rehearsal/restore.json
           # Back to exactly the pre-USB state: ota_1, committed, old table.
           proof() {
             python3 tools/partition_gate.py ota-proof --mode migrate \
               --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" \
-              --ota-status-json "$OTA" --running ota_1
+              --ota-status-json "$OTA" --running ota_1 --build-sha "$BUILD_SHA"
           }
           deadline=$((SECONDS + 240)); INFO=""; OTA=""
           while [ "$SECONDS" -lt "$deadline" ]; do
@@ -190,14 +223,20 @@ jobs:
             sleep 3
           done
           proof
-          python3 tests/upgrade/nvs_fixture.py check --before "$RUNNER_TEMP/mig/nvs-before.json" \
-            --secret-file "$RUNNER_TEMP/mig/ha_token" --expect restored --out rehearsal/continuity_restore.json
+          python3 tests/upgrade/nvs_fixture.py check --before "$MIG/nvs-before.json" \
+            --secret-file "$MIG/ha_token" --expect restored --out rehearsal/continuity_restore.json
           python3 tests/upgrade/upgrade_check.py compare rehearsal/before.json --out rehearsal/after_restore.json
-          python3 tests/upgrade/nvs_fixture.py cleanup --secret-file "$RUNNER_TEMP/mig/ha_token"
+          python3 tests/upgrade/nvs_fixture.py cleanup --secret-file "$MIG/ha_token"
+          # The bench is back on the verified pre-USB state: the backup can go.
+          python3 .github/scripts/migration_backup.py done --dir "$MIG"
 
-      - name: Delete the backup
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/mig"
+      - name: Release or keep the backup
+        # Deleted after the verified restore, or if nothing was written; an
+        # interrupted migration or restore is restored and verified first;
+        # otherwise kept on the runner, failing this step and blocking the
+        # next destructive bench run until someone recovers the bench.
+        if: always() && env.MIG != ''
+        run: python3 .github/scripts/migration_backup.py finish --dir "$MIG" --port "$CONTROLLER_PORT"
 
       - name: Release the bench lease
         if: always()

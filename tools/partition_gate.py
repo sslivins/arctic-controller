@@ -237,6 +237,16 @@ def check_attestation_block(att: dict, manifest: dict, baseline_digest: str,
     return pt
 
 
+def check_reusable(att: dict, tree_sha: str) -> None:
+    """What reuse-attestation requires besides the table block: the record is
+    for this exact tree and every hardware suite passed."""
+    if att.get("tree_sha") != tree_sha:
+        raise GateError(f"attestation tree_sha {att.get('tree_sha')!r} is not this tree ({tree_sha})")
+    for suite in ("ui", "api", "web"):
+        if att.get("suites", {}).get(suite) != "success":
+            raise GateError(f"attestation suite {suite!r} did not pass")
+
+
 def _info(info_json: str) -> dict:
     try:
         d = json.loads(info_json)
@@ -402,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--baseline-table", type=Path, required=True,
                    help="the latest release's partition-table.bin, read now")
     p.add_argument("--built-digest")
+    p.add_argument("--tree-sha", help="also require this tree and passing ui/api/web suites")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "csv-digest":
@@ -440,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
             att = json.loads(a.attestation.read_text(encoding="utf-8"))
             if not a.baseline_table.is_file():
                 raise GateError(f"latest release table missing: {a.baseline_table}")
+            if a.tree_sha is not None:
+                check_reusable(att, a.tree_sha)
             pt = check_attestation_block(att, m, sha256(a.baseline_table.read_bytes()), a.built_digest)
             print(f"OK: partition_table attestation ({pt['mode']})")
     except GateError as exc:

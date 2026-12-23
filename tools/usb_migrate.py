@@ -296,19 +296,66 @@ def check_no_lock(mac: str) -> None:
                     f"{info.get('backup_dir', '?')}: run restore from it first")
 
 
+def _fsync_dir(path: Path) -> None:
+    """Make a create/rename/unlink in `path` durable (POSIX; Windows has no
+    directory handles to sync)."""
+    if os.name != "posix":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write_lock(mac: str, bdir: Path, meta: dict) -> None:
+    """Publish the lock exclusively and durably before the first write: the
+    complete record goes to a private temporary file, is fsynced, then
+    hard-linked to its name (fails if a lock exists, so a concurrent or
+    retried run can never replace it, and a reader never sees a partial
+    record), and the directory is fsynced."""
     lp = lock_path(mac)
     lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lp.write_text(json.dumps({"mac": mac, "backup_dir": str(bdir.resolve()),
-                              "sha256_full": meta["sha256_full"], "started_utc": meta["created_utc"]},
-                             indent=2, sort_keys=True))
+    body = json.dumps({"mac": mac, "backup_dir": str(bdir.resolve()),
+                       "sha256_full": meta["sha256_full"], "started_utc": meta["created_utc"]},
+                      indent=2, sort_keys=True).encode()
+    tmp = lp.with_name(f"{lp.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, lp)
+        except FileExistsError:
+            raise Abort(f"another migration of {mac} holds the lock {lp}; nothing written")
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+    _fsync_dir(lp.parent)
+    if json.loads(lp.read_bytes()) != json.loads(body):
+        raise Abort(f"the lock {lp} does not hold this run's record; nothing written")
+
+
+def read_lock(mac: str) -> dict | None:
+    try:
+        return json.loads(lock_path(mac).read_text())
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return {}
 
 
 def clear_lock(mac: str) -> None:
+    lp = lock_path(mac)
     try:
-        lock_path(mac).unlink()
+        lp.unlink()
     except FileNotFoundError:
-        pass
+        return
+    _fsync_dir(lp.parent)
 
 
 def make_tool(a) -> "Tool":
@@ -400,7 +447,11 @@ def migrate(a) -> int:
 
     # Mutation. The bootloader is not written; image header fields are kept.
     restore_hint = (f"python tools/usb_migrate.py restore --port {a.port} --backup-dir {bdir}")
-    write_lock(ident["mac"], bdir, meta)
+    try:
+        write_lock(ident["mac"], bdir, meta)
+    except Abort:
+        reset_untouched(tool)
+        raise
     try:
         log("erasing the history region and writing table, otadata and app...")
         tool.esp("erase-region", hex(HISTORY_OFF), hex(HISTORY_LEN))
@@ -438,6 +489,10 @@ def restore(a) -> int:
         raise Abort("full.bin is not 16 MiB")
     if sha256_file(full) != meta["sha256_full"]:
         raise Abort("full.bin does not match backup.json")
+    lock = read_lock(meta["mac"])
+    if lock is not None and lock.get("sha256_full") != meta["sha256_full"]:
+        raise Abort(f"the unit's lock {lock_path(meta['mac'])} names another backup "
+                    f"({lock.get('backup_dir', '?')}); restore from that one")
     tool = make_tool(a)
     ident = identity(tool)
     if ident["mac"] != meta["mac"]:

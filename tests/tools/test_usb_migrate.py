@@ -293,3 +293,159 @@ def test_restore_efuse_abort_resets(env):
     assert _restore(bdir) == 1
     assert tool.ops[-1] == "reset"
     assert not any(op.startswith("write") for op in tool.ops)
+
+
+# ---------------------------------------------------------------------------
+# Lock publication (#429 review, blocker 2): exclusive, complete, durable.
+# ---------------------------------------------------------------------------
+def test_lock_is_exclusive_and_complete(env):
+    meta = {"sha256_full": "a" * 64, "created_utc": "t1"}
+    um.write_lock(MAC, env.tmp / "first", meta)
+    first = um.lock_path(MAC).read_bytes()
+    with pytest.raises(um.Abort):
+        um.write_lock(MAC, env.tmp / "second", {"sha256_full": "b" * 64, "created_utc": "t2"})
+    assert um.lock_path(MAC).read_bytes() == first
+    assert json.loads(first)["backup_dir"] == str((env.tmp / "first").resolve())
+    assert [p.name for p in um.state_dir().iterdir()] == [um.lock_path(MAC).name]   # no temp files left
+
+
+def test_lock_taken_between_check_and_publish_stops_before_any_write(env, monkeypatch):
+    """An interrupted retry (or a second operator) races past check_no_lock:
+    the exclusive publish refuses, the first lock survives, nothing is written,
+    and the device is reset into its own firmware."""
+    env.use(FakeTool(env.flash))
+    um.write_lock(MAC, env.tmp / "earlier", {"sha256_full": "e" * 64, "created_utc": "t0"})
+    held = um.lock_path(MAC).read_bytes()
+    monkeypatch.setattr(um, "check_no_lock", lambda mac: None)
+    assert _migrate(env, env.tmp / "retry") == 1
+    assert um.lock_path(MAC).read_bytes() == held
+    assert not any(op.startswith(("write", "erase")) for op in env.tool.ops)
+    assert env.tool.ops[-1] == "reset"
+    assert bytes(env.flash) == env.original
+
+
+def test_restore_refuses_a_backup_the_lock_does_not_name(env):
+    env.use(FakeTool(env.flash))
+    other = env.tmp / "other"
+    assert _migrate(env, other) == 0
+    um.write_lock(MAC, env.tmp / "bk", {"sha256_full": "f" * 64, "created_utc": "t"})
+    migrated = bytes(env.flash)
+    assert _restore(other) == 1
+    assert bytes(env.flash) == migrated
+    assert um.lock_path(MAC).exists()
+
+# ---------------------------------------------------------------------------
+# CI backup retention (.github/scripts/migration_backup.py).
+# ---------------------------------------------------------------------------
+_mb_spec = importlib.util.spec_from_file_location("migration_backup",
+                                                  ROOT / ".github" / "scripts" / "migration_backup.py")
+mb = importlib.util.module_from_spec(_mb_spec)
+_mb_spec.loader.exec_module(mb)
+
+
+@pytest.fixture()
+def run(env, monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_RUN_ID", "4242")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    assert mb.main(["preflight"]) == 0
+    assert mb.main(["path"]) == 0
+    d = Path(capsys.readouterr().out.strip().splitlines()[-1])
+    assert d.is_dir()
+    if os.name == "posix":
+        assert stat.S_IMODE(d.stat().st_mode) == 0o700
+    return d
+
+
+def _restore_with(env, tool=None):
+    def restore(port, backup):
+        if tool is not None:
+            env.use(tool)
+        return _restore(backup)
+    return restore
+
+
+def test_ci_verified_run_deletes_backup(env, run):
+    env.use(FakeTool(env.flash))
+    assert _migrate(env, run / "backup") == 0
+    assert mb.main(["done", "--dir", str(run)]) == 0
+    assert mb.finish(run, "/dev/null", restore=_restore_with(env)) == 0
+    assert not run.exists()
+    assert mb.main(["preflight"]) == 0
+
+
+def test_ci_no_write_deletes_backup(env, run):
+    env.use(FakeTool(env.flash, fail_at="read:0x0"))
+    with pytest.raises(Interrupt):
+        _migrate(env, run / "backup")
+    assert mb.finish(run, "/dev/null", restore=_restore_with(env)) == 0
+    assert not run.exists()
+    assert bytes(env.flash) == env.original
+
+
+@pytest.mark.parametrize("cut", ["erase", "write:0x8000", "write:0x50000"])
+def test_ci_failure_after_erase_restores_then_deletes(env, run, cut):
+    env.use(FakeTool(env.flash, fail_at=cut))
+    with pytest.raises(Interrupt):
+        _migrate(env, run / "backup")
+    assert um.lock_path(MAC).exists()          # the flash may be half written
+    assert mb.finish(run, "/dev/null", restore=_restore_with(env, FakeTool(env.flash))) == 0
+    assert bytes(env.flash) == env.original
+    assert not run.exists() and not um.lock_path(MAC).exists()
+    assert mb.main(["preflight"]) == 0
+
+
+def test_ci_failed_restore_keeps_backup_and_blocks(env, run, capsys):
+    env.use(FakeTool(env.flash, fail_at="erase"))
+    with pytest.raises(Interrupt):
+        _migrate(env, run / "backup")
+    good = (run / "backup" / "full.bin").read_bytes()
+
+    def broken_restore(port, backup):
+        env.use(FakeTool(env.flash, fail_at="write:0x0"))
+        try:
+            return _restore(backup)
+        except Interrupt:
+            return 1
+
+    assert mb.finish(run, "/dev/null", restore=broken_restore) == 1
+    assert (run / "backup" / "full.bin").read_bytes() == good      # kept, intact
+    assert um.lock_path(MAC).exists()
+    capsys.readouterr()
+    assert mb.main(["preflight"]) == 1                              # blocks destructive work
+    assert "Bench needs recovery" in capsys.readouterr().out
+    # Explicit recovery: restore from the kept backup, then the directory goes.
+    env.use(FakeTool(env.flash))
+    assert _restore(run / "backup") == 0
+    assert bytes(env.flash) == env.original
+    assert mb.finish(run, "/dev/null", restore=_restore_with(env)) == 1   # not verified by a job: kept
+    mb._remove(run)
+    assert mb.main(["preflight"]) == 0
+
+
+def test_ci_cancelled_after_migration_keeps_backup(env, run, capsys):
+    """Cancelled (or a check failed) after a verified migration but before
+    the job's own checks passed: nothing to auto-restore, so keep and block."""
+    env.use(FakeTool(env.flash))
+    assert _migrate(env, run / "backup") == 0
+    assert mb.finish(run, "/dev/null", restore=_restore_with(env)) == 1
+    assert (run / "backup" / "backup.json").is_file()
+    capsys.readouterr()
+    assert mb.main(["preflight"]) == 1
+
+
+def test_ci_killed_runner_blocks_the_next_run(env, run, monkeypatch, capsys):
+    """No finish step at all (runner killed): the next run's preflight sees
+    the leftover directory and lock."""
+    env.use(FakeTool(env.flash, fail_at="write:0x8000"))
+    with pytest.raises(Interrupt):
+        _migrate(env, run / "backup")
+    monkeypatch.setenv("GITHUB_RUN_ID", "4243")
+    capsys.readouterr()
+    assert mb.main(["preflight"]) == 1
+    out = capsys.readouterr().out
+    assert str(run) in out and "unit lock" in out
+
+
+def test_ci_run_dir_is_never_reused(env, run, capsys):
+    assert mb.main(["path"]) == 1
+    assert run.is_dir()
