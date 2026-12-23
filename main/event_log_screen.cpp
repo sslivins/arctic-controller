@@ -11,6 +11,7 @@
 #include "heatpump_errors.h"
 #include "macon_advanced_params.h"
 #include "macon_faults.h"
+#include "raw_write_diag.h"
 #include "time_manager.h"
 #include "ui_common.h"
 #include "fonts/fonts.h"
@@ -142,9 +143,6 @@ static string_id_t event_type_to_str_id(event_type_t type) {
         case EVENT_EXT_SENSOR_LOST:     return STR_EVENT_EXT_SENSOR_LOST;
         case EVENT_EXT_SENSOR_RESTORED: return STR_EVENT_EXT_SENSOR_RESTORED;
         case EVENT_PARAM_CHANGED:       return STR_EVENT_PARAM_CHANGED;
-        case EVENT_REGISTER_WRITTEN:    return STR_EVENT_PARAM_CHANGED;
-        case EVENT_BUS_PAUSED:          return STR_EVENT_PARAM_CHANGED;
-        case EVENT_BUS_RESUMED:         return STR_EVENT_PARAM_CHANGED;
         default:                    return STR_EVENT_SYSTEM_START;
     }
 }
@@ -186,9 +184,6 @@ static const char* event_type_icon(event_type_t type) {
         case EVENT_EXT_SENSOR_LOST:     return LV_SYMBOL_WARNING;
         case EVENT_EXT_SENSOR_RESTORED: return LV_SYMBOL_OK;
         case EVENT_PARAM_CHANGED:       return LV_SYMBOL_EDIT;
-        case EVENT_REGISTER_WRITTEN:    return LV_SYMBOL_EDIT;
-        case EVENT_BUS_PAUSED:          return LV_SYMBOL_PAUSE;
-        case EVENT_BUS_RESUMED:         return LV_SYMBOL_PLAY;
         default:                    return LV_SYMBOL_FILE;
     }
 }
@@ -231,9 +226,6 @@ static lv_color_t event_type_color(event_type_t type) {
         case EVENT_MODE_CHANGED:
         case EVENT_SETPOINT_CHANGED:
         case EVENT_PARAM_CHANGED:
-        case EVENT_REGISTER_WRITTEN:
-        case EVENT_BUS_PAUSED:
-        case EVENT_BUS_RESUMED:
         case EVENT_SYSTEM_START:
         case EVENT_FIRMWARE_UPDATED:
             return COLOR_ACCENT;
@@ -432,6 +424,25 @@ static void format_event_detail(char* buf, size_t buf_size, const event_entry_t*
             break;
         }
         case EVENT_PARAM_CHANGED: {
+            const raw_write_diag::DiagEvent dk = raw_write_diag::diag_kind(p);
+            if (dk == raw_write_diag::DiagEvent::RegisterWritten) {
+                char from[8];
+                if (raw_write_diag::event_old_known(p))
+                    snprintf(from, sizeof(from), "%u", (unsigned)raw_write_diag::event_old(p));
+                else
+                    snprintf(from, sizeof(from), "?");
+                snprintf(buf, buf_size, "@%u: %s → %u (%s)",
+                         (unsigned)raw_write_diag::event_addr(p), from,
+                         (unsigned)raw_write_diag::event_value(p),
+                         raw_write_diag::result_key(raw_write_diag::event_result(p)));
+                break;
+            }
+            if (dk != raw_write_diag::DiagEvent::None) {
+                snprintf(buf, buf_size, "Bus %s: %u s",
+                         dk == raw_write_diag::DiagEvent::BusPaused ? "paused" : "resumed",
+                         (unsigned)raw_write_diag::event_seconds(p));
+                break;
+            }
             const uint8_t ap = event_param_ap(p);
             const arctic::AdvancedParam* param = arctic::advanced_param_lookup(ap);
             char from[40], to[40];

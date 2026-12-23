@@ -1,10 +1,17 @@
 // Host tests for raw_write_diag: the PUT /api/heatpump/raw-write allowlist,
-// body validation and the register_written event payload.
+// body validation, the diagnostic event encoding (and that the v3.16.0 event
+// reader still decodes and keeps it), the read-back gate and pause decisions.
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
+#include <vector>
+
+#include "esp_partition_fake.h"
+#include "event_log.h"
+#include "history_storage.h"
+#include "macon_advanced_params.h"
 #include "raw_write_diag.h"
 
 static int g_failures = 0;
@@ -92,6 +99,113 @@ int main()
     CHECK(raw_write_diag::validate_pause(true, 2.5, &secs) != nullptr);
     CHECK(raw_write_diag::validate_pause(true, NAN, &secs) != nullptr);
     CHECK(raw_write_diag::validate_pause(false, 20, &secs) != nullptr);
+
+    // ---- Fix 1: events use EVENT_PARAM_CHANGED, which v3.16.0 decodes -----
+    // event_log.h, history_storage.cpp and the AP table are byte-identical to
+    // v3.16.0 (git diff v3.16.0 is empty for them), so these checks run the
+    // v3.16.0 reader.
+    CHECK((int)EVENT_TYPE_COUNT == 35);          // no new event type
+    CHECK((int)EVENT_PARAM_CHANGED == 34);
+    const uint32_t diag[] = {
+        raw_write_diag::event_payload(36, true, 129, 1, 0),
+        raw_write_diag::event_payload(57, false, 0, 96, (unsigned)arctic::MaconResult::NoResponse),
+        raw_write_diag::event_payload(35, true, 255, 255, (unsigned)arctic::MaconResult::UnsupportedRegister),
+        raw_write_diag::pause_payload(300),
+        raw_write_diag::resume_payload(20),
+    };
+    for (uint32_t p : diag) {
+        // Same bits as v3.16.0's own packer, decoded by v3.16.0's unpackers.
+        CHECK(p == event_param_changed_pack(event_param_ap(p), event_param_from(p), event_param_to(p)));
+        // No real AP: v3.16.0 shows "APn" with null name / no unit / no options.
+        const uint8_t ap = event_param_ap(p);
+        CHECK(ap > arctic::ADV_AP_MAX);
+        CHECK(arctic::advanced_param_lookup(ap) == nullptr);
+        CHECK(arctic::advanced_enum_option_count(ap) == 0);
+        CHECK(arctic::advanced_sign_flag(ap) == nullptr);
+        CHECK(raw_write_diag::diag_kind(p) != raw_write_diag::DiagEvent::None);
+    }
+    CHECK(event_param_from(diag[0]) == 129 && (event_param_to(diag[0]) & 0xFF) == 1);
+    CHECK(event_param_from(diag[1]) == EVENT_PARAM_UNKNOWN);
+    CHECK(raw_write_diag::diag_kind(diag[3]) == raw_write_diag::DiagEvent::BusPaused);
+    CHECK(raw_write_diag::event_seconds(diag[3]) == 300);
+    CHECK(raw_write_diag::diag_kind(diag[4]) == raw_write_diag::DiagEvent::BusResumed);
+    CHECK(raw_write_diag::event_seconds(diag[4]) == 20);
+    // Real AP changes are not mistaken for diagnostic ones.
+    for (int ap = 0; ap <= arctic::ADV_AP_MAX; ++ap) {
+        CHECK(raw_write_diag::diag_kind(event_param_changed_pack((uint8_t)ap, -5, 40)) ==
+              raw_write_diag::DiagEvent::None);
+    }
+
+    // The v3.16.0 journal keeps the diagnostic records AND what follows them
+    // across a reboot (unknown types would be treated as a corrupt tail).
+    {
+        flash_fake::install_history_partition();
+        CHECK(history_storage_init() == ESP_OK);
+        uint32_t id = 1;
+        std::vector<uint32_t> want;
+        for (uint32_t p : diag) {
+            event_entry_t e{};
+            e.timestamp = 1000 + id;
+            e.type = EVENT_PARAM_CHANGED;
+            e.payload = p;
+            CHECK(history_storage_append_event(id++, &e) == ESP_OK);
+            want.push_back(p);
+        }
+        event_entry_t later{};
+        later.timestamp = 5000;
+        later.type = EVENT_SYSTEM_START;
+        later.payload = 7;
+        CHECK(history_storage_append_event(id++, &later) == ESP_OK);
+
+        CHECK(history_storage_init() == ESP_OK);  // reboot
+        std::vector<event_entry_t> out(32);
+        std::vector<uint32_t> ids(32);
+        size_t count = 0;
+        uint32_t next_id = 0;
+        CHECK(history_storage_load_events(out.data(), ids.data(), out.size(), &count, &next_id) == ESP_OK);
+        CHECK(count == want.size() + 1);
+        for (size_t i = 0; i < want.size() && i < count; ++i) {
+            CHECK(out[i].type == EVENT_PARAM_CHANGED && out[i].payload == want[i]);
+        }
+        if (count == want.size() + 1) {
+            CHECK(out[count - 1].type == EVENT_SYSTEM_START && out[count - 1].payload == 7);
+        }
+        CHECK(next_id == id);
+    }
+
+    // ---- Fix 4: `after` only after the register's window refreshed --------
+    using raw_write_diag::kReadbackMaxUs;
+    using raw_write_diag::kReadbackMinUs;
+    CHECK(!raw_write_diag::readback_refreshed(10, 10));
+    CHECK(raw_write_diag::readback_refreshed(11, 10));
+    CHECK(raw_write_diag::readback_refreshed(0, 0xFFFFFFFFu));          // wraps
+    CHECK(!raw_write_diag::readback_done(kReadbackMinUs - 1, 11, 10));   // too early
+    CHECK(raw_write_diag::readback_done(kReadbackMinUs, 11, 10));
+    CHECK(!raw_write_diag::readback_done(kReadbackMinUs + 500000, 10, 10)); // no refresh yet
+    CHECK(raw_write_diag::readback_done(kReadbackMaxUs, 10, 10));        // gives up (after:null)
+    CHECK(kReadbackMaxUs <= 3000 * 1000);
+
+    // ---- Fix 3: a call while paused may shorten, never extend --------------
+    using raw_write_diag::PauseDecision;
+    using raw_write_diag::pause_decide;
+    const int64_t S = 1000000;
+    CHECK(pause_decide(100 * S, 0, 20) == PauseDecision::Start);             // idle
+    CHECK(pause_decide(100 * S, 100 * S, 20) == PauseDecision::Start);       // just ended
+    CHECK(pause_decide(100 * S, 120 * S, 10) == PauseDecision::Shorten);
+    CHECK(pause_decide(100 * S, 120 * S, 20) == PauseDecision::Shorten);     // same deadline
+    CHECK(pause_decide(100 * S, 120 * S, 21) == PauseDecision::RejectExtend);
+    // A chain of shorten calls never pushes a pause past 300 s from its start.
+    {
+        const int64_t start = 0;
+        int64_t until = start + 300 * S;
+        for (int64_t now = S; now < until; now += 7 * S) {
+            for (uint32_t s = 1; s <= 300; s += 13) {
+                if (pause_decide(now, until, s) == PauseDecision::Shorten) {
+                    CHECK(now + (int64_t)s * S <= start + 300 * S);
+                }
+            }
+        }
+    }
 
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

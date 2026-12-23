@@ -43,15 +43,54 @@ inline const char* validate(bool has_addr, double addr, bool has_value, double v
     return nullptr;
 }
 
-// EVENT_REGISTER_WRITTEN payload: addr in bits 24..31, old value in 16..23,
-// written value in 8..15, bus result (arctic::MaconResult) in bits 0..6, bit 7
-// set when the old value was unknown.
+// ---- Event encoding --------------------------------------------------------
+//
+// The diagnostic build adds NO event type: v3.16.0 treats unknown type IDs as
+// a corrupt journal tail, so a rollback would drop later history. The events
+// are recorded as EVENT_PARAM_CHANGED with an AP byte no real parameter uses
+// (real APs are 1..57), in the documented event_param_changed_pack layout
+// (ap << 24 | from12 << 12 | to12), so v3.16.0 still decodes them (as an
+// unknown "APn" change) and keeps every record.
+//
+//   register write: ap = 0x80 | addr, from = old byte (or -2048 = unknown),
+//                   to = written byte | result << 8   (0..0x5FF, positive)
+//   bus paused:     ap = 0xF0, from = 0, to = seconds requested (1..300)
+//   bus resumed:    ap = 0xF1, from = 0, to = seconds paused
+constexpr uint8_t kEvApRegisterBase = 0x80;
+constexpr uint8_t kEvApBusPaused = 0xF0;
+constexpr uint8_t kEvApBusResumed = 0xF1;
+constexpr int kEvUnknown = -2048;  // == EVENT_PARAM_UNKNOWN
+
+inline uint32_t ev_pack(uint8_t ap, int from, int to)
+{
+    return ((uint32_t)ap << 24) | (((uint32_t)from & 0xFFF) << 12) | ((uint32_t)to & 0xFFF);
+}
+inline int ev_sext12(uint32_t v) { return (v & 0x800) ? (int)(v & 0xFFF) - 0x1000 : (int)(v & 0xFFF); }
+inline uint8_t ev_ap(uint32_t p) { return (uint8_t)(p >> 24); }
+inline int ev_from(uint32_t p) { return ev_sext12(p >> 12); }
+inline int ev_to(uint32_t p) { return ev_sext12(p); }
+
+enum class DiagEvent { None, RegisterWritten, BusPaused, BusResumed };
+
+// Which diagnostic event an EVENT_PARAM_CHANGED payload is (None = a real AP).
+inline DiagEvent diag_kind(uint32_t p)
+{
+    const uint8_t ap = ev_ap(p);
+    if (ap == kEvApBusPaused) return DiagEvent::BusPaused;
+    if (ap == kEvApBusResumed) return DiagEvent::BusResumed;
+    if (ap >= kEvApRegisterBase && ap < kEvApBusPaused) return DiagEvent::RegisterWritten;
+    return DiagEvent::None;
+}
+
 inline uint32_t event_payload(uint16_t addr, bool old_known, uint8_t old_value,
                               uint8_t value, unsigned result)
 {
-    return ((uint32_t)(addr & 0xFF) << 24) | ((uint32_t)old_value << 16) |
-           ((uint32_t)value << 8) | (old_known ? 0u : 0x80u) | (result & 0x7Fu);
+    return ev_pack((uint8_t)(kEvApRegisterBase | (addr & 0x7F)),
+                   old_known ? (int)old_value : kEvUnknown,
+                   (int)value | (int)((result & 0x7u) << 8));
 }
+inline uint32_t pause_payload(uint32_t seconds) { return ev_pack(kEvApBusPaused, 0, (int)(seconds & 0x7FF)); }
+inline uint32_t resume_payload(uint32_t seconds) { return ev_pack(kEvApBusResumed, 0, (int)(seconds & 0x7FF)); }
 
 // Stable key for a bus result (arctic::MaconResult as an integer): "ack",
 // "nak", "timeout", ...
@@ -82,10 +121,43 @@ inline const char* validate_pause(bool has_seconds, double seconds, uint32_t* se
     return nullptr;
 }
 
-inline uint16_t event_addr(uint32_t p) { return (uint16_t)(p >> 24); }
-inline bool event_old_known(uint32_t p) { return (p & 0x80u) == 0; }
-inline uint8_t event_old(uint32_t p) { return (uint8_t)(p >> 16); }
-inline uint8_t event_value(uint32_t p) { return (uint8_t)(p >> 8); }
-inline unsigned event_result(uint32_t p) { return p & 0x7Fu; }
+inline uint16_t event_addr(uint32_t p) { return (uint16_t)(ev_ap(p) & 0x7F); }
+inline bool event_old_known(uint32_t p) { return ev_from(p) != kEvUnknown; }
+inline uint8_t event_old(uint32_t p) { return (uint8_t)ev_from(p); }
+inline uint8_t event_value(uint32_t p) { return (uint8_t)(ev_to(p) & 0xFF); }
+inline unsigned event_result(uint32_t p) { return (unsigned)((ev_to(p) >> 8) & 0x7); }
+inline uint32_t event_seconds(uint32_t p) { return (uint32_t)ev_to(p); }
+
+// ---- Read-back -------------------------------------------------------------
+//
+// `after` is reported only when the poll window that contains the address
+// decoded a response after the write (its success counter moved past the
+// value captured under the bus mutex at the write). The wait ends at >= 2 s
+// once that window refreshed, or at 3 s regardless.
+constexpr int64_t kReadbackMinUs = 2000 * 1000;
+constexpr int64_t kReadbackMaxUs = 3000 * 1000;
+
+inline bool readback_refreshed(uint32_t window_ok_now, uint32_t window_ok_at_write)
+{
+    return window_ok_now != window_ok_at_write;
+}
+inline bool readback_done(int64_t waited_us, uint32_t window_ok_now, uint32_t window_ok_at_write)
+{
+    if (waited_us >= kReadbackMaxUs) return true;
+    return waited_us >= kReadbackMinUs && readback_refreshed(window_ok_now, window_ok_at_write);
+}
+
+// ---- Pause -----------------------------------------------------------------
+//
+// One uninterrupted pause never exceeds kMaxPauseS: a call while paused may
+// shorten the pause (or keep it), never extend it.
+enum class PauseDecision { Start, Shorten, RejectExtend };
+
+inline PauseDecision pause_decide(int64_t now_us, int64_t current_until_us, uint32_t seconds)
+{
+    const int64_t want = now_us + (int64_t)seconds * 1000000;
+    if (now_us >= current_until_us) return PauseDecision::Start;
+    return want > current_until_us ? PauseDecision::RejectExtend : PauseDecision::Shorten;
+}
 
 }  // namespace raw_write_diag
