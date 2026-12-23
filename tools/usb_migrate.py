@@ -13,8 +13,18 @@ procedure is in docs/usb-migration.md; CI runs the same script.
 
 Every step checks the tool's exit code and parsed output and aborts before
 the first write on any failure. The backup directory holds a full flash
-image with credentials in it: it is created mode 0700, never uploaded, and
-only sha256 values are printed.
+image with credentials in it: it must not exist yet, it is created mode 0700
+(files 0400, written to a temporary name and renamed), never uploaded, and
+only sha256 values are printed. backup.json is written last: a directory
+without it is not a backup.
+
+The backup is the only way back, so it is never overwritten. Before the
+first write to flash, migrate records the unit's backup in a lock file
+(~/.arctic-usb-migrate/<mac>.json, or $ARCTIC_MIGRATE_STATE). While it
+exists, migrate refuses to run on that unit: an interrupted migration may
+already have erased history, and a new backup would capture the damage.
+Run restore from the recorded backup first; a verified restore or a
+verified migration removes the lock.
 
 Works with esptool v5 (`esptool`, `read-flash`, `default-reset`) and v4
 (`esptool.py`, `read_flash`, `default_reset`); the version is detected.
@@ -29,6 +39,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -220,9 +231,78 @@ def check_artifacts(d: Path, expect_app_sha: str, manifest: dict) -> dict:
 
 
 def make_backup_dir(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
+    """A new private directory. An existing path is refused: it may hold the
+    only good backup of a unit whose migration was interrupted."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        raise Abort(f"{path} already exists; use a new --backup-dir (an earlier backup is never overwritten)")
     os.chmod(path, 0o700)
+    check_private(path, 0o700)
     return path
+
+
+def check_private(path: Path, mode: int) -> None:
+    """POSIX: the mode must be exactly `mode`. Windows has no mode bits; the
+    directory inherits the profile's ACL, so keep backups under the user's
+    profile there (docs/usb-migration.md)."""
+    if os.name != "posix":
+        return
+    got = stat.S_IMODE(path.stat().st_mode)
+    if got != mode:
+        raise Abort(f"{path} has mode {oct(got)}, expected {oct(mode)}")
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """Write via a temporary name, fsync, rename, then make it read-only."""
+    tmp = path.with_name(path.name + ".part")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    os.chmod(path, 0o400)
+    check_private(path, 0o400)
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("ARCTIC_MIGRATE_STATE") or Path.home() / ".arctic-usb-migrate")
+
+
+def lock_path(mac: str) -> Path:
+    return state_dir() / (mac.lower().replace(":", "") + ".json")
+
+
+def check_no_lock(mac: str) -> None:
+    lp = lock_path(mac)
+    if lp.exists():
+        try:
+            info = json.loads(lp.read_text())
+        except ValueError:
+            info = {}
+        raise Abort(f"an earlier migration of {mac} did not finish (lock {lp}). Its backup is "
+                    f"{info.get('backup_dir', '?')}: run restore from it first")
+
+
+def write_lock(mac: str, bdir: Path, meta: dict) -> None:
+    lp = lock_path(mac)
+    lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lp.write_text(json.dumps({"mac": mac, "backup_dir": str(bdir.resolve()),
+                              "sha256_full": meta["sha256_full"], "started_utc": meta["created_utc"]},
+                             indent=2, sort_keys=True))
+
+
+def clear_lock(mac: str) -> None:
+    try:
+        lock_path(mac).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def make_tool(a) -> "Tool":
+    return Tool(a.port, a.baud, a.esptool, a.espefuse)
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +327,8 @@ def migrate(a) -> int:
             raise Abort("--source artifact needs --dir and --expect-app-sha")
         art = check_artifacts(Path(a.dir), a.expect_app_sha, manifest)
 
-    tool = Tool(a.port, a.baud, a.esptool, a.espefuse)
+    check_no_lock(a.expect_mac)
+    tool = make_tool(a)
     # 2. Identity.
     ident = identity(tool)
     if ident["mac"] != a.expect_mac.lower():
@@ -258,9 +339,12 @@ def migrate(a) -> int:
     log("eFuses: flash encryption off, secure boot off")
     # 4. Source layout.
     bdir = make_backup_dir(Path(a.backup_dir))
-    cur = bdir / "cur_table.bin"
+    cur = bdir / "cur_table.bin.part"
     tool.read(TABLE_OFF, TABLE_LEN, cur)
-    cur_sha = sha256_file(cur)
+    cur_bytes = cur.read_bytes()
+    cur.unlink()
+    write_private(bdir / "cur_table.bin", cur_bytes)
+    cur_sha = hashlib.sha256(cur_bytes).hexdigest()
     if cur_sha == manifest["expected"]:
         log("already migrated: the device has the approved table; nothing written")
         return 0
@@ -269,14 +353,17 @@ def migrate(a) -> int:
     log(f"source table ok ({cur_sha[:16]} = transition {trans['id']} from)")
     # 5. Full backup, proven equal to flash.
     full = bdir / "full.bin"
+    raw = bdir / "full.bin.read"
     log("reading the whole flash (16 MiB, about 6 minutes at 460800 baud)...")
-    tool.read(0, FLASH_SIZE, full)
-    tool.verify("0x0", str(full))
-    blob = full.read_bytes()
+    tool.read(0, FLASH_SIZE, raw)
+    tool.verify("0x0", str(raw))
+    blob = raw.read_bytes()
+    raw.unlink()
+    write_private(full, blob)
     nvs = bdir / "nvs_slice.bin"
     boot = bdir / "bootloader_slice.bin"
-    nvs.write_bytes(blob[NVS_OFF:NVS_OFF + NVS_LEN])
-    boot.write_bytes(blob[BOOTLOADER_OFF:BOOTLOADER_OFF + BOOTLOADER_LEN])
+    write_private(nvs, blob[NVS_OFF:NVS_OFF + NVS_LEN])
+    write_private(boot, blob[BOOTLOADER_OFF:BOOTLOADER_OFF + BOOTLOADER_LEN])
     if hashlib.sha256(blob[TABLE_OFF:TABLE_OFF + TABLE_LEN]).hexdigest() != cur_sha:
         raise Abort("the backup's table differs from the table just read")
     meta = {
@@ -285,13 +372,17 @@ def migrate(a) -> int:
         "source_table_sha": cur_sha, "transition": trans["id"],
         "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
-    (bdir / "backup.json").write_text(json.dumps(meta, indent=2, sort_keys=True))
+    # Re-read what landed on disk: the backup is proven from the files, not memory.
+    if sha256_file(full) != meta["sha256_full"]:
+        raise Abort("full.bin on disk differs from the image read")
+    write_private(bdir / "backup.json", json.dumps(meta, indent=2, sort_keys=True).encode())
     del blob
     log(f"backup verified: full {meta['sha256_full'][:16]}, nvs {meta['sha256_nvs'][:16]}, "
         f"bootloader {meta['sha256_bootloader'][:16]}")
 
     # Mutation. The bootloader is not written; image header fields are kept.
     restore_hint = (f"python tools/usb_migrate.py restore --port {a.port} --backup-dir {bdir}")
+    write_lock(ident["mac"], bdir, meta)
     try:
         log("erasing the history region and writing table, otadata and app...")
         tool.esp("erase-region", hex(HISTORY_OFF), hex(HISTORY_LEN))
@@ -306,6 +397,7 @@ def migrate(a) -> int:
         log(f"  {restore_hint}")
         raise
     log("verified: new table/otadata/app on flash, NVS and bootloader unchanged")
+    clear_lock(ident["mac"])
     tool.esp("read-mac", after="hard-reset")
     log("migration done; the device is booting ota_0")
     result = {"ok": True, "transition": trans["id"], "source_table_sha": cur_sha,
@@ -320,13 +412,15 @@ def migrate(a) -> int:
 
 def restore(a) -> int:
     bdir = Path(a.backup_dir)
+    if not (bdir / "backup.json").is_file():
+        raise Abort(f"{bdir} has no backup.json: not a complete backup")
     meta = json.loads((bdir / "backup.json").read_text())
     full = bdir / "full.bin"
     if full.stat().st_size != FLASH_SIZE or meta.get("size") != FLASH_SIZE:
         raise Abort("full.bin is not 16 MiB")
     if sha256_file(full) != meta["sha256_full"]:
         raise Abort("full.bin does not match backup.json")
-    tool = Tool(a.port, a.baud, a.esptool, a.espefuse)
+    tool = make_tool(a)
     ident = identity(tool)
     if ident["mac"] != meta["mac"]:
         raise Abort(f"device MAC {ident['mac']} is not the backup's {meta['mac']}")
@@ -336,6 +430,7 @@ def restore(a) -> int:
     log("restoring the full backup...")
     tool.write_keep("0x0", str(full))
     tool.verify("0x0", str(full))
+    clear_lock(meta["mac"])
     tool.esp("read-mac", after="hard-reset")
     log(f"restored {meta['sha256_full'][:16]} and verified; the device is booting")
     print(json.dumps({"ok": True, "restored_sha256": meta["sha256_full"]}, sort_keys=True))

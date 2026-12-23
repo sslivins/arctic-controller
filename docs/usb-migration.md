@@ -79,9 +79,20 @@ Then it writes, verifies and resets:
    `fault_capture.available: true`, `fault_capture.gate: "valid"` (the bootloader writes
 `ota_seq` into the blank otadata on the first boot; `"usb_initial"` would mean it is still blank).
 
-The backup directory is created mode 0700 and holds a full flash image,
-including credentials. Keep it until the unit has run for a day, then delete
-it. Never upload it.
+The backup directory must not exist yet: an existing one is refused, so a
+retry can never overwrite the only good image. It is created mode 0700 and its
+files 0400 (each written to a temporary name, synced, then renamed);
+`backup.json` is written last, and a directory without it is not a backup.
+On Windows there are no mode bits: keep the directory under your profile. It
+holds a full flash image, including credentials. Keep it until the unit has
+run for a day, then delete it. Never upload it.
+
+Just before the first write to flash the script records the unit's backup in
+`~/.arctic-usb-migrate/<mac>.json` (or `$ARCTIC_MIGRATE_STATE`). If the
+migration is interrupted (USB unplugged, power lost) that lock stays, and
+`migrate` refuses to run on that unit: the history region may already be
+erased, and a fresh backup would capture the damage. Restore from the backup
+the lock names (below); a verified restore or a verified migration removes it.
 
 ## Manual commands
 
@@ -136,7 +147,8 @@ script prints the restore command:
 python tools/usb_migrate.py restore --port /dev/ttyACM0 --backup-dir ~/arctic-backup-HP2
 ```
 
-It checks the backup against `backup.json`, the MAC and flash ID, writes the
+This works after any interruption too, including one that killed the script
+itself. It checks the backup against `backup.json`, the MAC and flash ID, writes the
 whole image back with `keep` header flags, verifies it and resets. Manually:
 `esptool ... write-flash --flash-mode keep --flash-freq keep --flash-size keep 0x0 full.bin`,
 then `verify-flash 0x0 full.bin`.
