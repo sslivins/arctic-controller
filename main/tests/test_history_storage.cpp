@@ -753,6 +753,218 @@ void telemetry_write_failure_is_reported_not_swallowed() {
 }
 
 // ------------------------------------------------------------------------
+// Format 3 and the two partition geometries (#429)
+// ------------------------------------------------------------------------
+void current_geometry_is_detected() {
+    flash_fake::install_current_history_partition();
+    CHECK_ERR(history_storage_init(), ESP_OK);
+    CHECK(history_storage_geometry() == HISTORY_GEOMETRY_CURRENT);
+    CHECK(std::strcmp(history_storage_geometry_name(history_storage_geometry()), "current") == 0);
+    CHECK(history_storage_partition_size() == 0x6F0000);
+    CHECK(history_storage_telemetry_sectors() == 688);
+    // 687 usable sectors x 63 records x 30 s = 15.03 days.
+    CHECK(history_storage_telemetry_retention_s() == 43281u * 30u);
+    const void* part = nullptr;
+    size_t off = 0, size = 0;
+    CHECK(history_storage_capture_region(&part, &off, &size));
+    CHECK(part != nullptr);
+    CHECK(off == 3008u * 1024u);
+    CHECK(size == 4096u * 1024u);
+    CHECK(off + size == 0x6F0000);
+}
+
+void legacy_geometry_has_no_capture_region() {
+    flash_fake::install_history_partition();
+    CHECK_ERR(history_storage_init(), ESP_OK);
+    CHECK(history_storage_geometry() == HISTORY_GEOMETRY_LEGACY_2M);
+    CHECK(std::strcmp(history_storage_geometry_name(history_storage_geometry()), "legacy_2m") == 0);
+    CHECK(history_storage_telemetry_sectors() == 448);
+    // 447 usable sectors x 63 records x 30 s = 9.78 days.
+    CHECK(history_storage_telemetry_retention_s() == 28161u * 30u);
+    const void* part = &part;
+    size_t off = 1, size = 1;
+    CHECK(!history_storage_capture_region(&part, &off, &size));
+    CHECK(part == nullptr && off == 0 && size == 0);
+}
+
+void unknown_geometry_still_records_events() {
+    flash_fake::install("history", 0x40, 1024 * 1024);
+    CHECK_ERR(history_storage_init(), ESP_OK);
+    CHECK(history_storage_geometry() == HISTORY_GEOMETRY_UNKNOWN);
+    CHECK(!history_storage_capture_region(nullptr, nullptr, nullptr));
+    event_entry_t e = make_event(100, 1);
+    CHECK_ERR(history_storage_append_event(1, &e), ESP_OK);
+}
+
+history_telemetry_sample_t make_v3_sample(uint32_t ts, int16_t base) {
+    history_telemetry_sample_t s = make_sample(ts, 0, base);
+    s.flags3 = HISTORY_TELEMETRY_FLAGS3_ALL;
+    s.suction_deci_c = (int16_t)(-200 + base);
+    s.discharge_deci_c = (int16_t)(550 + base);
+    s.ipm_deci_c = (int16_t)(400 + base);
+    s.compressor_deci_hz = (uint16_t)(650 + base);
+    s.fan_rpm = 720;
+    s.eev_steps = 180;
+    s.eev_aux_steps = 95;
+    s.ac_deci_a = 123;
+    s.dc_bus_deci_v = 3401;
+    return s;
+}
+
+void v3_fields_round_trip_on_both_geometries() {
+    for (int g = 0; g < 2; ++g) {
+        // Separate children: init() latches the first partition it finds.
+        std::fflush(stdout);
+        pid_t pid = fork();
+        if (pid == 0) {
+            g_failures = 0;
+            if (g == 0) flash_fake::install_current_history_partition();
+            else flash_fake::install_history_partition();
+            CHECK_ERR(history_storage_init(), ESP_OK);
+            history_telemetry_sample_t a = make_v3_sample(1000, 5);
+            history_telemetry_sample_t b = make_v3_sample(1030, 6);
+            b.flags3 = HISTORY_TELEMETRY_SUCTION_VALID | HISTORY_TELEMETRY_DC_BUS_VALID;
+            history_telemetry_sample_t c = make_sample(1060, 0, 7);   // no format 3 fields
+            CHECK_ERR(history_storage_append_telemetry(&a), ESP_OK);
+            CHECK_ERR(history_storage_append_telemetry(&b), ESP_OK);
+            CHECK_ERR(history_storage_append_telemetry(&c), ESP_OK);
+            auto all = all_telemetry();
+            CHECK(all.size() == 3);
+            if (all.size() == 3) {
+                CHECK(all[0].flags3 == HISTORY_TELEMETRY_FLAGS3_ALL);
+                CHECK(all[0].suction_deci_c == -195);
+                CHECK(all[0].discharge_deci_c == 555);
+                CHECK(all[0].ipm_deci_c == 405);
+                CHECK(all[0].compressor_deci_hz == 655);
+                CHECK(all[0].fan_rpm == 720);
+                CHECK(all[0].eev_steps == 180);
+                CHECK(all[0].eev_aux_steps == 95);
+                CHECK(all[0].ac_deci_a == 123);
+                CHECK(all[0].dc_bus_deci_v == 3401);
+                // Only the flagged fields come back; the rest read as zero.
+                CHECK(all[1].flags3 == (HISTORY_TELEMETRY_SUCTION_VALID | HISTORY_TELEMETRY_DC_BUS_VALID));
+                CHECK(all[1].suction_deci_c == -194);
+                CHECK(all[1].dc_bus_deci_v == 3401);
+                CHECK(all[1].discharge_deci_c == 0);
+                CHECK(all[1].compressor_deci_hz == 0);
+                CHECK(all[2].flags3 == 0);
+                CHECK(all[2].suction_deci_c == 0);
+                CHECK(all[2].inlet_deci_c == 7);
+            }
+            std::fflush(stdout);
+            _exit(g_failures == 0 ? 0 : 1);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        flash_fake::reset();
+    }
+}
+
+// The ring must stop at the end of its range: the capture region after it
+// belongs to the fault capture store.
+void telemetry_ring_never_touches_the_capture_region() {
+    flash_fake::install_current_history_partition();
+    CHECK_ERR(history_storage_init(), ESP_OK);
+    const uint32_t n = 688u * 63u + 200u;   // wraps the whole ring
+    for (uint32_t i = 0; i < n; ++i) {
+        history_telemetry_sample_t s = make_v3_sample(100000 + i * 30, (int16_t)(i % 40));
+        CHECK_ERR(history_storage_append_telemetry(&s), ESP_OK);
+    }
+    CHECK(flash_fake::is_erased("history", 3008u * 1024u, 4096u * 1024u));
+    uint32_t latest = 0;
+    CHECK_ERR(history_storage_latest_telemetry_timestamp(&latest), ESP_OK);
+    CHECK(latest == 100000 + (n - 1) * 30);
+}
+
+// Format 2 sectors, as 3.5-3.16 wrote them.
+struct V2Record {
+    uint32_t sequence;
+    uint32_t timestamp;
+    int16_t inlet_deci_c;
+    int16_t outlet_deci_c;
+    int16_t setpoint_deci_c;
+    uint8_t mode;
+    uint8_t flags;
+    int16_t tank_deci_c;
+    uint16_t average_power_w;
+    uint16_t average_heat_w;
+    uint16_t average_cop_x100;
+    int16_t outdoor_coil_deci_c;
+    int16_t outdoor_air_deci_c;
+    uint8_t flags2;
+    uint8_t spare[7];
+    uint32_t crc32;
+};
+static_assert(sizeof(V2Record) == 40, "format 2 layout");
+
+void poke_v2_sector(size_t sector, uint32_t generation, uint32_t first_seq, uint32_t ts,
+                    size_t n) {
+    const size_t slots = (4096 - 32) / sizeof(V2Record);
+    std::vector<uint8_t> img(4096, 0xFF);
+    V1Header h;
+    std::memset(&h, 0xFF, sizeof(h));
+    h.magic = 0x48545331;
+    h.version = 2;
+    h.header_size = 32;
+    h.generation = generation;
+    h.first_sequence = first_seq;
+    h.record_size = sizeof(V2Record);
+    h.records_per_sector = (uint16_t)slots;
+    h.reserved = 0xFFFFFFFF;
+    h.crc32 = esp_crc32_le(0, reinterpret_cast<const uint8_t*>(&h), offsetof(V1Header, crc32));
+    h.committed = 0;
+    std::memcpy(img.data(), &h, sizeof(h));
+    for (size_t i = 0; i < n && i < slots; ++i) {
+        V2Record r;
+        std::memset(&r, 0xFF, sizeof(r));
+        r.sequence = first_seq + (uint32_t)i;
+        r.timestamp = ts + (uint32_t)i * 30;
+        r.inlet_deci_c = (int16_t)(200 + i);
+        r.outlet_deci_c = 250;
+        r.setpoint_deci_c = 450;
+        r.mode = HISTORY_TELEMETRY_MODE_HEATING;
+        r.flags = HISTORY_TELEMETRY_CONNECTED | HISTORY_TELEMETRY_INLET_VALID;
+        r.tank_deci_c = 0;
+        r.average_power_w = 0;
+        r.average_heat_w = 0;
+        r.average_cop_x100 = 0;
+        r.outdoor_coil_deci_c = -100;
+        r.outdoor_air_deci_c = -50;
+        r.flags2 = HISTORY_TELEMETRY_OUTDOOR_COIL_VALID;
+        r.crc32 = esp_crc32_le(0, reinterpret_cast<const uint8_t*>(&r), offsetof(V2Record, crc32));
+        std::memcpy(img.data() + 32 + i * sizeof(V2Record), &r, sizeof(r));
+    }
+    flash_fake::poke("history", EVENT_REGION + sector * 4096, img.data(), img.size());
+}
+
+// A 3.16 unit upgraded in place (old table) keeps its format 2 history and
+// appends format 3 after it.
+void upgrade_keeps_format_2_history() {
+    flash_fake::install_history_partition();
+    poke_v2_sector(0, 7, 1, 2000, 10);
+    CHECK_ERR(history_storage_init(), ESP_OK);
+    history_telemetry_sample_t s = make_v3_sample(2000 + 10 * 30, 3);
+    CHECK_ERR(history_storage_append_telemetry(&s), ESP_OK);
+}
+
+void after_upgrade_format_2_and_3_read_back() {
+    boot();
+    auto all = all_telemetry();
+    CHECK(all.size() == 11);
+    for (size_t i = 0; i + 1 < all.size(); ++i) {
+        CHECK(all[i].timestamp < all[i + 1].timestamp);
+    }
+    if (all.size() == 11) {
+        CHECK(all[0].inlet_deci_c == 200);
+        CHECK(all[0].outdoor_coil_deci_c == -100);
+        CHECK(all[0].flags3 == 0);
+        CHECK(all[10].flags3 == HISTORY_TELEMETRY_FLAGS3_ALL);
+        CHECK(all[10].dc_bus_deci_v == 3401);
+    }
+}
+
+// ------------------------------------------------------------------------
 // Shutdown paths
 // ------------------------------------------------------------------------
 void begin_reboot_stops_accepting_writes() {
@@ -902,6 +1114,14 @@ SCENARIO("telemetry tank reading round trips", telemetry_tank_reading_round_trip
     SCENARIO("re-upgrading after a rollback appends after the newest data",
              reupgrade_after_rollback_continues_after_the_newest_data,
              reupgraded_device_appends_after_the_rolled_back_samples);
+    SCENARIO("the current table is detected", current_geometry_is_detected);
+    SCENARIO("the legacy table has no capture region", legacy_geometry_has_no_capture_region);
+    SCENARIO("an unknown table still records events", unknown_geometry_still_records_events);
+    SCENARIO("format 3 fields round-trip on both tables", v3_fields_round_trip_on_both_geometries);
+    SCENARIO("the telemetry ring never touches the capture region",
+             telemetry_ring_never_touches_the_capture_region);
+    SCENARIO("upgrading keeps format 2 telemetry", upgrade_keeps_format_2_history,
+             after_upgrade_format_2_and_3_read_back);
     SCENARIO("telemetry survives a reboot", write_five_telemetry_samples,
              expect_five_telemetry_samples_after_reboot);
     SCENARIO("telemetry query filters by time window",

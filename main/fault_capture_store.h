@@ -276,6 +276,8 @@ private:
         // completion: durable prefix of the open file
         uint32_t dur_bytes;
         uint32_t dur_frames;
+        uint32_t dur_crc;
+        uint16_t dur_nsec;
         uint8_t data[kSectorSize + kChunkHeaderSize];
     };
     struct TripEvent {
@@ -310,6 +312,11 @@ private:
         uint32_t markers;
         uint32_t payload_bytes;
         uint32_t payload_crc;
+        // Last chunk known to be on flash (what a write error commits).
+        uint32_t dur_bytes;
+        uint32_t dur_frames;
+        uint32_t dur_crc;
+        uint16_t dur_nsec;
         uint32_t pre_frames;
         uint32_t cursor;           // next ring sequence to read
         uint32_t trip_unix;

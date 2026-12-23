@@ -652,6 +652,8 @@ Store::Op* Store::op_push(uint8_t type, uint16_t sector, uint32_t off, const voi
     op.file_id = o_->active ? o_->file_id : 0;
     op.dur_bytes = 0;
     op.dur_frames = 0;
+    op.dur_crc = 0;
+    op.dur_nsec = 0;
     if (data && len) memcpy(op.data, data, len);
     return &op;
 }
@@ -725,6 +727,15 @@ void Store::op_complete(const Op& op, bool ok) {
         drop_ops_for(op.file_id);
         if (o_->active && o_->file_id == op.file_id) {
             if (f && f->published) {
+                // Commit only what is known to be on flash: the failed write
+                // and everything queued after it are gone, so the file ends at
+                // the last durable chunk (complete:false, reason error).
+                OpenFile& o = *o_;
+                o.staged = 0;
+                o.payload_bytes = o.dur_bytes;
+                o.frames = o.dur_frames;
+                o.payload_crc = o.dur_crc;
+                if (o.dur_nsec && o.dur_nsec < o.nsec) o.nsec = o.dur_nsec;
                 close_file(kCloseError, 0);
             } else {
                 counters_.dropped++;
@@ -742,6 +753,12 @@ void Store::op_complete(const Op& op, bool ok) {
         case kDoneChunk:
             f->prefix_bytes = op.dur_bytes;
             f->prefix_frames = op.dur_frames;
+            if (o_->active && o_->file_id == op.file_id) {
+                o_->dur_bytes = op.dur_bytes;
+                o_->dur_frames = op.dur_frames;
+                o_->dur_crc = op.dur_crc;
+                o_->dur_nsec = op.dur_nsec;
+            }
             break;
         case kDonePrew:
             f->published = true;
@@ -892,6 +909,10 @@ bool Store::open_file(uint8_t kind, const TripEvent& t, uint64_t now_mono) {
     o.frames = o.gaps = o.markers = 0;
     o.payload_bytes = 0;
     o.payload_crc = 0;
+    o.dur_bytes = 0;
+    o.dur_frames = 0;
+    o.dur_crc = 0;
+    o.dur_nsec = 1;
     o.pre_frames = 0;
     o.cursor = seq;
     o.trip_unix = t.unix_s;
@@ -978,6 +999,8 @@ void Store::flush_chunk() {
     o.pos += kChunkHeaderSize + o.staged;
     op->dur_bytes = o.payload_bytes;
     op->dur_frames = o.frames;
+    op->dur_crc = o.payload_crc;
+    op->dur_nsec = o.nsec;
     o.staged = 0;
 }
 

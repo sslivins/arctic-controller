@@ -1,0 +1,1142 @@
+// Native tests for the fault capture core (#429): the FCS1 on-flash format and
+// frame codec, the OTA capture gate, and the store (allocator, writer state
+// machine, extension/markers, rate limit, eviction, recovery), including a
+// power cut at every flash operation of a capture.
+//
+// The store is pure C++ over a Flash interface, so the medium here is an
+// in-memory NOR image with real semantics: erase sets 0xFF, a write can only
+// clear bits, and a write that would need to set a bit is counted as a
+// violation (the store must never rely on rewriting programmed bytes).
+//
+// A reboot is a new Store over the same image and the same "NVS" (Env): the
+// store keeps no statics, so this is a cold start.
+//
+// The capture-size measurement at the end uses a register stream shaped like
+// HP2's P06 repro (#429, 2026-12-22): six fast registers changing every
+// 2-7 s, four slow ones every 20-30 s, a few status words every 2 min, the
+// rest constant.
+
+#include "fault_capture_format.h"
+#include "fault_capture_ring.h"
+#include "fault_capture_store.h"
+#include "ota_gate.h"
+
+#include "esp_rom_crc.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <thread>
+#include <vector>
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond)                                                        \
+    do {                                                                   \
+        ++g_checks;                                                        \
+        if (!(cond)) {                                                     \
+            std::printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);  \
+            ++g_failures;                                                  \
+        }                                                                  \
+    } while (0)
+
+using namespace fc;
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// NOR flash with a power cut
+// ---------------------------------------------------------------------------
+struct NorFlash : Flash {
+    std::vector<uint8_t> mem;
+    long ops = 0;             // writes + erases that reached the medium
+    long cut_at = -1;         // the op with this index is torn, then power is gone
+    bool dead = false;
+    long violations = 0;      // writes that needed a 0 -> 1 transition
+    long fail_write_at = -1;  // this write op returns false (no power cut)
+
+    explicit NorFlash(uint32_t sectors) : mem((size_t)sectors * kSectorSize, 0xFF) {}
+
+    bool read(uint32_t off, void* dst, size_t n) override {
+        if (off + n > mem.size()) return false;
+        std::memcpy(dst, mem.data() + off, n);
+        return true;
+    }
+    bool write(uint32_t off, const void* src, size_t n) override {
+        if (dead) return true;
+        if (off + n > mem.size()) return false;
+        const long me = ops++;
+        if (me == fail_write_at) return false;
+        const uint8_t* s = static_cast<const uint8_t*>(src);
+        size_t len = n;
+        if (me == cut_at) {
+            len = n / 2;   // torn: the first half reached the cells
+            dead = true;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            uint8_t& c = mem[off + i];
+            if ((c & s[i]) != s[i]) violations++;
+            c &= s[i];
+        }
+        return true;
+    }
+    bool erase_sector(uint32_t sector) override {
+        if (dead) return true;
+        if ((size_t)(sector + 1) * kSectorSize > mem.size()) return false;
+        const long me = ops++;
+        size_t len = kSectorSize;
+        if (me == cut_at) {
+            len = kSectorSize / 2;   // interrupted erase: half the sector
+            dead = true;
+        }
+        std::memset(mem.data() + (size_t)sector * kSectorSize, 0xFF, len);
+        return true;
+    }
+};
+
+struct TestEnv : Env {
+    uint32_t unix_s = 0;
+    uint32_t nvs_next = 0;
+    int suppressed_calls = 0;
+    uint32_t unix_now() override { return unix_s; }
+    uint32_t load_next_id() override { return nvs_next; }
+    bool store_next_id(uint32_t next) override {
+        nvs_next = next;
+        return true;
+    }
+    uint8_t code_idx(uint16_t site) override { return site < kCodeBuckets ? (uint8_t)site : kCodeBuckets - 1; }
+    void on_suppressed(uint16_t) override { suppressed_calls++; }
+    const char* fw_version() override { return "3.17.0-test"; }
+};
+
+void* test_alloc(size_t n) { return std::calloc(1, n); }
+
+// ---------------------------------------------------------------------------
+// Register stream shaped like HP2 during the P06 repro
+// ---------------------------------------------------------------------------
+uint32_t mix(uint32_t a, uint32_t b) {
+    uint32_t h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u + (a << 6) + (a >> 2));
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    return h;
+}
+
+constexpr uint16_t kRegs = 160;
+
+uint16_t reg_value(uint16_t i, uint64_t t_ms) {
+    const uint32_t s = (uint32_t)(t_ms / 1000);
+    static const uint32_t fast_period[6] = {2, 3, 4, 5, 6, 7};
+    if (i < 6) {
+        // compressor Hz, DC bus (wide), AC current, suction, discharge, inlet
+        const uint32_t h = mix(i, s / fast_period[i]);
+        if (i == 1) return (uint16_t)(320 + h % 40);
+        return (uint16_t)(20 + h % 80);
+    }
+    if (i < 10) {
+        // EEVs, outdoor coil, IPM: every 20-30 s
+        const uint32_t h = mix(i, s / (20 + (i - 6) * 3));
+        return (uint16_t)(i < 8 ? 150 + h % 200 : 30 + h % 40);
+    }
+    if (i < 14) return (uint16_t)(mix(i, s / 120) & 0x0F0F);   // status words
+    if (i % 7 == 0) return (uint16_t)(400 + i);                // constant, wide
+    return (uint16_t)(i & 0x3F);                               // constant
+}
+
+void fill_frame(uint64_t t_ms, uint16_t* regs) {
+    for (uint16_t i = 0; i < kRegs; ++i) regs[i] = reg_value(i, t_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Rig: one boot of the controller
+// ---------------------------------------------------------------------------
+struct Rig {
+    NorFlash* flash;
+    TestEnv* env;
+    std::unique_ptr<RingSlot[]> slots;
+    FrameRing ring;
+    std::unique_ptr<Store> st;
+    uint64_t now = 0;
+    uint32_t boot_id;
+
+    Rig(NorFlash* f, TestEnv* e, const Config& cfg, uint32_t boot, bool open = true,
+        uint64_t start_ms = 1000)
+        : flash(f), env(e), slots(new RingSlot[512]), st(new Store()), now(start_ms), boot_id(boot) {
+        ring.init(slots.get(), 512);
+        const bool ok = st->init(flash, env, &ring, cfg, (uint32_t)(flash->mem.size() / kSectorSize),
+                                 boot, test_alloc);
+        CHECK(ok);
+        st->scan(now);
+        if (open) st->open_gate(now);
+    }
+
+    void push(uint64_t t) {
+        uint16_t regs[kRegs];
+        fill_frame(t, regs);
+        ring.push(t, 3, true, 0, kRegs, regs);
+    }
+
+    // Advances to `until` one second at a time, pushing a frame each second,
+    // tripping at the listed times and servicing as the writer task would
+    // (another pass 20 ms later while work is queued). Stops early at a
+    // power cut.
+    void run(uint64_t until, const std::vector<std::pair<uint64_t, uint16_t>>& trips = {}) {
+        while (now < until && !flash->dead) {
+            now += 1000;
+            push(now);
+            for (const auto& t : trips) {
+                if (t.first == now) st->trip(t.second, now, env->unix_s ? env->unix_s : 0);
+            }
+            for (int i = 0; i < 50 && !flash->dead; ++i) {
+                if (st->service(now + (uint64_t)i * 20) >= 1000) break;
+            }
+            if (env->unix_s) env->unix_s++;
+        }
+    }
+
+    std::vector<FileSummary> files() {
+        std::vector<FileSummary> v(kMaxFiles);
+        v.resize(st->list(v.data(), v.size()));
+        return v;
+    }
+};
+
+// Downloads a file, decodes every frame and checks each register frame
+// against the generator. Returns the walk's last step.
+struct Download {
+    Store::Step last = Store::Step::Fail;
+    uint32_t frames = 0;
+    uint32_t gaps = 0;
+    uint32_t markers = 0;
+    uint32_t bytes = 0;
+    uint32_t mismatches = 0;
+    bool first_is_key = false;
+    uint64_t first_t = 0;
+    uint64_t last_t = 0;
+};
+
+Download download(Store& st, uint32_t id) {
+    Download d;
+    FileSummary s{};
+    if (!st.summary(id, &s, nullptr)) return d;
+    std::unique_ptr<Store::Walk> w(new Store::Walk());
+    if (!st.dl_begin(id, w.get())) return d;
+    std::unique_ptr<Decoder> dec(new Decoder());
+    dec->reset(s.base_mono);
+    std::vector<uint8_t> buf(kSectorSize);
+    bool first = true;
+    for (;;) {
+        uint16_t len = 0;
+        uint8_t flags = 0;
+        d.last = st.dl_next(w.get(), buf.data(), &len, &flags);
+        if (d.last != Store::Step::Chunk) break;
+        d.bytes += kChunkHeaderSize + len;
+        size_t p = 0;
+        while (p < len) {
+            DecodedFrame f;
+            const size_t k = dec->decode(buf.data() + p, len - p, &f);
+            if (!k) {
+                d.mismatches++;
+                return d;
+            }
+            if (first) {
+                d.first_is_key = f.kind == kFrameKey;
+                first = false;
+            }
+            if (f.kind <= kFrameBitmap) {
+                d.frames++;
+                if (!d.first_t) d.first_t = f.t_ms;
+                d.last_t = f.t_ms;
+                const uint64_t t = (f.t_ms + 500) / 1000 * 1000;
+                if (f.count != kRegs) d.mismatches++;
+                for (uint16_t i = 0; i < f.count && i < kRegs; ++i) {
+                    if (f.regs[i] != reg_value(i, t)) {
+                        d.mismatches++;
+                        break;
+                    }
+                }
+            } else if (f.kind == kFrameGap) {
+                d.gaps++;
+            } else {
+                d.markers++;
+            }
+            p += k;
+        }
+    }
+    return d;
+}
+
+Config small_cfg() {
+    Config c;
+    c.pre_s = 20;
+    c.post_s = 20;
+    c.keyframe_s = 10;
+    c.flush_bytes = 256;
+    c.flush_age_ms = 3000;
+    c.quiet_s = 600;
+    c.rate_window_s = 3600;
+    c.max_full_starts = 100;
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// Format
+// ---------------------------------------------------------------------------
+void test_varints() {
+    const uint32_t vals[] = {0, 1, 127, 128, 300, 16383, 16384, 0x0FFFFFFF, 0xFFFFFFFF};
+    for (uint32_t v : vals) {
+        uint8_t b[8];
+        const size_t n = varint_put(b, v);
+        uint32_t r = 0;
+        CHECK(varint_get(b, n, &r) == n);
+        CHECK(r == v);
+        CHECK(varint_get(b, n - 1, &r) == 0);   // truncated
+    }
+    const uint8_t too_long[] = {0xFF, 0xFF, 0xFF, 0xFF, 0x1F};
+    uint32_t r = 0;
+    CHECK(varint_get(too_long, sizeof(too_long), &r) == 0);
+}
+
+void test_records_seal_and_reject_bit_flips() {
+    SectorHeader h{};
+    h.kind = kKindHead;
+    h.file_id = 7;
+    h.boot_id = 9;
+    seal_sector_header(&h);
+    CHECK(sector_header_valid(h));
+    CHECK(sector_header_live(h));
+    SectorHeader t = h;
+    t.tomb = 0;
+    CHECK(sector_header_valid(t));
+    CHECK(!sector_header_live(t));
+    t = h;
+    t.file_id ^= 1;
+    CHECK(!sector_header_valid(t));
+
+    Descriptor d{};
+    d.file_id = 7;
+    d.pre_s = 300;
+    seal_descriptor(&d);
+    CHECK(descriptor_valid(d));
+    d.pre_s = 301;
+    CHECK(!descriptor_valid(d));
+
+    PrewRecord p{};
+    p.sector_index = 1;
+    p.byte_offset = 100;
+    seal_prew(&p);
+    CHECK(prew_valid(p));
+    p.byte_offset = 101;
+    CHECK(!prew_valid(p));
+
+    SyncRecord s{};
+    s.unix_s = 1700000000;
+    seal_sync(&s);
+    CHECK(sync_valid(s));
+    s.unix_s++;
+    CHECK(!sync_valid(s));
+
+    CommitRecord c{};
+    c.sector_count = 2;
+    c.payload_bytes = 1234;
+    seal_commit(&c);
+    CHECK(commit_valid(c));
+    c.frames = 1;
+    CHECK(!commit_valid(c));
+
+    TripRecord tr{};
+    tr.kind = kTripTrigger;
+    tr.site = 5;
+    seal_trip(&tr);
+    CHECK(trip_valid(tr));
+    tr.site = 6;
+    CHECK(!trip_valid(tr));
+
+    uint8_t erased[16];
+    std::memset(erased, 0xFF, sizeof(erased));
+    CHECK(record_erased(erased, sizeof(erased)));
+    erased[15] = 0xFE;
+    CHECK(!record_erased(erased, sizeof(erased)));
+}
+
+// Pins the wire format that tools/fault_capture.py decodes.
+void test_codec_golden_bytes() {
+    Encoder e;
+    e.reset(10000, 60000);
+    RegFrame f{};
+    f.t_ms = 11000;
+    f.mask = 1;
+    f.connected = true;
+    f.base = 0;
+    f.count = 3;
+    f.regs[0] = 1;
+    f.regs[1] = 2;
+    f.regs[2] = 0x0300;
+    uint8_t out[kMaxFrameBytes];
+    size_t n = e.encode_regs(f, out);
+    const uint8_t key[] = {0x68, 0x64, 0x00, 0x03, 0x01, 0x00, 0x02, 0x00, 0x00, 0x03};
+    CHECK(n == sizeof(key) && std::memcmp(out, key, n) == 0);
+
+    f.t_ms = 12000;
+    f.regs[1] = 5;
+    n = e.encode_regs(f, out);
+    const uint8_t bitmap[] = {0x2A, 0x64, 0x02, 0x05};
+    CHECK(n == sizeof(bitmap) && std::memcmp(out, bitmap, n) == 0);
+
+    n = e.encode_gap(12000, 4500, kGapNoFrames, out);
+    const uint8_t gap[] = {0x03, 0x00, 0xC2, 0x03, 0x03};
+    CHECK(n == sizeof(gap) && std::memcmp(out, gap, n) == 0);
+
+    n = e.encode_trip(12010, kTripMarker, 0x0102, out);
+    const uint8_t trip[] = {0x04, 0x01, 0x03, 0x02, 0x01};
+    CHECK(n == sizeof(trip) && std::memcmp(out, trip, n) == 0);
+
+    // A 160-register frame with one change far in is SPARSE.
+    Encoder e2;
+    e2.reset(0, 60000);
+    RegFrame g{};
+    g.count = 160;
+    g.t_ms = 1000;
+    e2.encode_regs(g, out);
+    g.t_ms = 2000;
+    g.regs[100] = 9;
+    n = e2.encode_regs(g, out);
+    const uint8_t sparse[] = {0x01, 0x64, 0x01, 0x64, 0x09};
+    CHECK(n == sizeof(sparse) && std::memcmp(out, sparse, n) == 0);
+}
+
+void test_codec_round_trip() {
+    Encoder e;
+    Decoder d;
+    e.reset(5000, 10000);
+    d.reset(5000);
+    std::vector<uint8_t> stream;
+    std::vector<RegFrame> sent;
+    uint8_t out[kMaxFrameBytes];
+    uint32_t keys = 0;
+    for (int i = 0; i < 200; ++i) {
+        RegFrame f{};
+        f.t_ms = 5000 + (uint64_t)i * 1000 + (i % 3) * 7;   // jitter, rounds to 10 ms
+        f.mask = (uint8_t)(i % 4);
+        f.connected = i % 5 != 0;
+        f.base = 0;
+        f.count = i < 150 ? kRegs : 120;                    // a count change forces a KEY
+        fill_frame((uint64_t)i * 1000, f.regs);
+        if (i % 17 == 0) f.regs[i % f.count] = 0xFFFF;
+        const size_t n = e.encode_regs(f, out);
+        if ((out[0] & 7) == kFrameKey) keys++;
+        stream.insert(stream.end(), out, out + n);
+        sent.push_back(f);
+        if (i == 60) {
+            const size_t k = e.encode_trip(f.t_ms, kTripExtend, 3, out);
+            stream.insert(stream.end(), out, out + k);
+        }
+    }
+    // KEY at the start, every 10 s, and at the count change.
+    CHECK(keys >= 20 && keys <= 22);
+    size_t p = 0, idx = 0;
+    int trips = 0;
+    while (p < stream.size()) {
+        DecodedFrame f;
+        const size_t k = d.decode(stream.data() + p, stream.size() - p, &f);
+        CHECK(k > 0);
+        if (!k) break;
+        p += k;
+        if (f.kind == kFrameTrip) {
+            trips++;
+            CHECK(f.trip_kind == kTripExtend && f.trip_site == 3);
+            continue;
+        }
+        const RegFrame& s = sent[idx++];
+        CHECK(f.count == s.count);
+        CHECK(f.mask == s.mask);
+        CHECK(f.connected == s.connected);
+        CHECK(std::memcmp(f.regs, s.regs, s.count * 2) == 0);
+        const int64_t dt = (int64_t)f.t_ms - (int64_t)s.t_ms;
+        CHECK(dt >= -5 && dt <= 5);   // nearest 10 ms, no drift
+    }
+    CHECK(idx == sent.size());
+    CHECK(trips == 1);
+}
+
+void test_codec_rejects_malformed_input() {
+    Decoder d;
+    d.reset(0);
+    DecodedFrame f;
+    // A delta before any KEY.
+    const uint8_t sparse[] = {0x01, 0x64, 0x01, 0x00, 0x09};
+    CHECK(d.decode(sparse, sizeof(sparse), &f) == 0);
+    // A truncated KEY.
+    const uint8_t key[] = {0x68, 0x64, 0x00, 0x03, 0x01, 0x00, 0x02, 0x00, 0x00, 0x03};
+    for (size_t n = 0; n < sizeof(key); ++n) CHECK(d.decode(key, n, &f) == 0);
+    CHECK(d.decode(key, sizeof(key), &f) == sizeof(key));
+    // Index past the frame.
+    const uint8_t bad_idx[] = {0x01, 0x64, 0x01, 0x05, 0x09};
+    CHECK(d.decode(bad_idx, sizeof(bad_idx), &f) == 0);
+    // Bitmap bits past count.
+    const uint8_t bad_bits[] = {0x02, 0x64, 0x08};
+    CHECK(d.decode(bad_bits, sizeof(bad_bits), &f) == 0);
+    // Unknown kind.
+    const uint8_t bad_kind[] = {0x07, 0x00, 0x00};
+    CHECK(d.decode(bad_kind, sizeof(bad_kind), &f) == 0);
+    // A malformed frame leaves the state alone: the next good delta applies.
+    const uint8_t good[] = {0x2A, 0x64, 0x02, 0x05};
+    CHECK(d.decode(good, sizeof(good), &f) == sizeof(good));
+    CHECK(f.regs[0] == 1 && f.regs[1] == 5 && f.regs[2] == 0x0300);
+}
+
+// ---------------------------------------------------------------------------
+// Ring
+// ---------------------------------------------------------------------------
+void test_ring_basics() {
+    std::unique_ptr<RingSlot[]> slots(new RingSlot[8]);
+    FrameRing r;
+    r.init(slots.get(), 8);
+    RegFrame out{};
+    CHECK(r.read(0, &out) == FrameRing::Read::NotYet);
+    uint16_t regs[kRegs];
+    for (uint32_t i = 0; i < 12; ++i) {
+        fill_frame(i * 1000, regs);
+        CHECK(r.push(i * 1000, 3, true, 0, kRegs, regs));
+    }
+    CHECK(r.head() == 12);
+    CHECK(r.oldest() == 4);
+    CHECK(r.read(3, &out) == FrameRing::Read::Overwritten);
+    CHECK(r.read(4, &out) == FrameRing::Read::Ok);
+    CHECK(out.t_ms == 4000 && out.count == kRegs && out.regs[0] == reg_value(0, 4000));
+    // A slot stays readable by a second, overlapping capture.
+    CHECK(r.read(4, &out) == FrameRing::Read::Ok);
+    uint64_t t = 0;
+    CHECK(r.time_of(11, &t) && t == 11000);
+    CHECK(r.read(12, &out) == FrameRing::Read::NotYet);
+    CHECK(r.producer_drops() == 0);
+}
+
+// One producer that never waits, one consumer: every frame the consumer gets
+// must be internally consistent (no torn copy), and drops must be counted.
+void test_ring_concurrent() {
+    std::unique_ptr<RingSlot[]> slots(new RingSlot[16]);
+    FrameRing r;
+    r.init(slots.get(), 16);
+    const uint32_t n = 200000;
+    std::atomic<bool> done{false};
+    std::thread prod([&] {
+        uint16_t regs[kRegs];
+        for (uint32_t i = 0; i < n; ++i) {
+            for (uint16_t k = 0; k < kRegs; ++k) regs[k] = (uint16_t)(i + k);
+            r.push(i, 0, true, 0, kRegs, regs);
+        }
+        done.store(true);
+    });
+    uint32_t got = 0, torn = 0, overwritten = 0;
+    uint32_t seq = 0;
+    std::unique_ptr<RegFrame> f(new RegFrame());
+    while (!done.load() || seq < r.head()) {
+        const FrameRing::Read res = r.read(seq, f.get());
+        if (res == FrameRing::Read::Ok) {
+            got++;
+            for (uint16_t k = 0; k < f->count; ++k) {
+                if (f->regs[k] != (uint16_t)(f->t_ms + k)) {
+                    torn++;
+                    break;
+                }
+            }
+            seq++;
+        } else if (res == FrameRing::Read::Overwritten) {
+            overwritten++;
+            seq = r.oldest();
+        } else if (res == FrameRing::Read::Busy) {
+            continue;
+        } else if (done.load()) {
+            break;
+        }
+    }
+    prod.join();
+    CHECK(torn == 0);
+    CHECK(got > 0);
+    CHECK(r.head() + r.producer_drops() == n);
+    std::printf("  ring: %u read, %u overrun resyncs, %u producer drops\n", got, overwritten,
+                r.producer_drops());
+}
+
+// ---------------------------------------------------------------------------
+// OTA gate
+// ---------------------------------------------------------------------------
+OtaSelectEntry entry(uint32_t seq, uint32_t state) {
+    OtaSelectEntry e;
+    std::memset(&e, 0xFF, sizeof(e));
+    e.ota_seq = seq;
+    e.ota_state = state;
+    e.crc = esp_rom_crc32_le(UINT32_MAX, (const uint8_t*)&e.ota_seq, 4);
+    return e;
+}
+
+OtaSelectEntry erased_entry() {
+    OtaSelectEntry e;
+    std::memset(&e, 0xFF, sizeof(e));
+    return e;
+}
+
+GateState gate(bool read_ok, bool all_erased, OtaSelectEntry a, OtaSelectEntry b, int slot) {
+    GateInput in{};
+    in.read_ok = read_ok;
+    in.all_erased = all_erased;
+    in.entry[0] = a;
+    in.entry[1] = b;
+    in.running_slot = slot;
+    return ota_gate_evaluate(in);
+}
+
+void test_ota_gate() {
+    const auto E = erased_entry();
+    CHECK(gate(false, false, E, E, 0) == GateState::OtadataError);
+    CHECK(gate(true, true, E, E, 0) == GateState::UsbInitial);
+    CHECK(gate(true, true, E, E, 1) == GateState::OtadataMismatch);
+    CHECK(gate(true, false, E, E, 0) == GateState::OtadataCorrupt);
+    // seq 1 -> ota_0, seq 2 -> ota_1
+    CHECK(gate(true, false, entry(1, kOtaImgValid), E, 0) == GateState::Valid);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), E, 1) == GateState::OtadataMismatch);
+    CHECK(gate(true, false, E, entry(2, kOtaImgValid), 1) == GateState::Valid);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgPendingVerify), 1) ==
+          GateState::PendingVerify);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgNew), 1) == GateState::PendingVerify);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgUndefined), 1) ==
+          GateState::PendingVerify);
+    // A rollback: the newer entry is aborted, we run the older slot -> mismatch.
+    CHECK(gate(true, false, entry(3, kOtaImgValid), entry(2, kOtaImgAborted), 0) == GateState::Valid);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgAborted), 0) ==
+          GateState::OtadataMismatch);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgAborted), 1) == GateState::OtaState);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgInvalid), 1) == GateState::OtaState);
+    // A corrupt CRC on the newer entry falls back to the older one.
+    OtaSelectEntry bad = entry(2, kOtaImgValid);
+    bad.crc ^= 1;
+    CHECK(gate(true, false, entry(1, kOtaImgValid), bad, 0) == GateState::Valid);
+    CHECK(gate(true, false, entry(1, kOtaImgValid), entry(2, kOtaImgValid), -1) ==
+          GateState::OtadataMismatch);
+
+    CHECK(ota_gate_open(GateState::UsbInitial) && ota_gate_open(GateState::Valid));
+    CHECK(!ota_gate_open(GateState::PendingVerify) && !ota_gate_open(GateState::OtadataError));
+    CHECK(ota_gate_retry(GateState::PendingVerify));
+    CHECK(!ota_gate_retry(GateState::OtaState) && !ota_gate_retry(GateState::OtadataMismatch) &&
+          !ota_gate_retry(GateState::OtadataCorrupt) && !ota_gate_retry(GateState::OtadataError));
+    CHECK(std::strcmp(ota_gate_name(GateState::Valid), "valid") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+void test_full_capture_round_trips_and_survives_reboot() {
+    NorFlash flash(1024);   // the real 4 MiB region
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg;             // production defaults: 300 s + 300 s, KEY every 60 s
+    uint32_t id = 0;
+    {
+        Rig rig(&flash, &env, cfg, 0x1111);
+        rig.run(400 * 1000);
+        CHECK(rig.files().empty());
+        CHECK(flash.ops == 0);   // nothing is written until a trip
+        rig.run(1000 * 1000, {{401 * 1000, 6}});
+        auto files = rig.files();
+        CHECK(files.size() == 1);
+        if (files.size() != 1) return;
+        const FileSummary& f = files[0];
+        id = f.id;
+        CHECK(f.kind == kFileFull);
+        CHECK(f.complete && !f.damaged && !f.open);
+        CHECK(f.close_reason == kClosePostDone);
+        CHECK(f.pre_s == 300 && f.post_s == 300);
+        CHECK(f.frames >= 598 && f.frames <= 602);
+        CHECK(f.trip_unix != 0);
+        CHECK(f.nrecords == 1);
+        CHECK(f.newest && (f.episode & kEpisodeFirst) && (f.episode & kEpisodeLatest));
+        Download d = download(*rig.st, id);
+        CHECK(d.last == Store::Step::End);
+        CHECK(d.mismatches == 0);
+        CHECK(d.first_is_key);
+        CHECK(d.frames == f.frames);
+        CHECK(d.gaps == 0);
+        CHECK(d.first_t >= 100 * 1000 && d.first_t <= 102 * 1000);
+        CHECK(d.last_t >= 699 * 1000 && d.last_t <= 701 * 1000);
+        std::printf("  capture size (HP2-shaped, 160 regs, 1 Hz, 300+300 s): %u frames, %u payload "
+                    "bytes, %u sectors (%u KiB on flash), %.1f B/frame\n",
+                    f.frames, f.bytes, f.sectors, f.sectors * 4, (double)f.bytes / f.frames);
+        CHECK(f.sectors < 60);   // far inside the 192-sector budget
+        CHECK(flash.violations == 0);
+        CHECK(!rig.st->busy());
+    }
+    {
+        Rig rig(&flash, &env, cfg, 0x2222, true, 50);
+        auto files = rig.files();
+        CHECK(files.size() == 1);
+        if (files.empty()) return;
+        CHECK(files[0].id == id && files[0].complete && !files[0].damaged);
+        Download d = download(*rig.st, id);
+        CHECK(d.last == Store::Step::End && d.mismatches == 0 && d.frames == files[0].frames);
+        CHECK(rig.st->next_id() == id + 1);
+    }
+}
+
+void test_closed_gate_never_writes() {
+    NorFlash flash(64);
+    TestEnv env;
+    Rig rig(&flash, &env, small_cfg(), 1, /*open=*/false);
+    rig.run(120 * 1000, {{50 * 1000, 6}, {90 * 1000, 7}});
+    CHECK(flash.ops == 0);
+    CHECK(rig.files().empty());
+    CHECK(rig.st->counters().gate_dropped == 2);
+    CHECK(env.nvs_next == 0);
+}
+
+void test_same_code_extends_other_code_marks() {
+    NorFlash flash(256);
+    TestEnv env;
+    Config cfg = small_cfg();
+    cfg.extend_cap_s = 1800;
+    Rig rig(&flash, &env, cfg, 1);
+    // P06 at 40 s, again at 55 s (extends to 75 s), E49 at 60 s (marker).
+    rig.run(200 * 1000, {{40 * 1000, 6}, {55 * 1000, 6}, {60 * 1000, 9}});
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.size() != 1) return;
+    const FileSummary& f = files[0];
+    CHECK(f.complete);
+    CHECK(f.nrecords == 3);
+    CHECK(f.frames >= 53 && f.frames <= 57);   // 20 s pre + 35 s post
+    Download d = download(*rig.st, f.id);
+    CHECK(d.mismatches == 0);
+    CHECK(d.markers == 2);
+    CHECK(d.last_t >= 74 * 1000 && d.last_t <= 76 * 1000);
+    // The marker code has the file too, so it is that code's newest.
+    CHECK(f.newest);
+}
+
+void test_extension_is_capped() {
+    NorFlash flash(256);
+    TestEnv env;
+    Config cfg = small_cfg();
+    cfg.extend_cap_s = 50;
+    Rig rig(&flash, &env, cfg, 1);
+    std::vector<std::pair<uint64_t, uint16_t>> trips;
+    for (uint64_t t = 40; t <= 160; t += 10) trips.push_back({t * 1000, 6});
+    rig.run(300 * 1000, trips);
+    auto files = rig.files();
+    CHECK(!files.empty());
+    if (files.empty()) return;
+    Download d = download(*rig.st, files[0].id);
+    // The first file ends at first trip + 50 s however long the trips go on.
+    CHECK(d.last_t <= 91 * 1000);
+    CHECK(d.mismatches == 0);
+}
+
+void test_rate_limit_summary_then_suppress_then_quiet() {
+    NorFlash flash(256);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.max_full_starts = 3;
+    cfg.quiet_s = 600;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(500 * 1000, {{100 * 1000, 6}, {200 * 1000, 6}, {300 * 1000, 6}, {400 * 1000, 6}});
+        auto files = rig.files();
+        CHECK(files.size() == 4);
+        if (files.size() != 4) return;
+        CHECK(files[0].kind == kFileFull && files[1].kind == kFileFull && files[2].kind == kFileFull);
+        CHECK(files[3].kind == kFileSummary);
+        CHECK(files[3].pre_s <= 10 && files[3].post_s == 20);
+        CHECK(env.suppressed_calls == 1);
+        CHECK(rig.st->code_latched(6));
+        // While latched, a trip opens nothing.
+        rig.run(600 * 1000, {{550 * 1000, 6}});
+        CHECK(rig.files().size() == 4);
+        CHECK(rig.st->counters().suppressed == 2);
+        CHECK(env.suppressed_calls == 1);
+        // Another code is not limited.
+        rig.run(700 * 1000, {{650 * 1000, 9}});
+        CHECK(rig.files().size() == 5);
+    }
+    {
+        // The limiter is rebuilt from the synced trip records after a reboot.
+        Rig rig(&flash, &env, cfg, 2);
+        CHECK(rig.st->code_latched(6));
+        rig.run(rig.now + 100 * 1000, {{rig.now + 50 * 1000, 6}});
+        CHECK(rig.files().size() == 5);
+        // 600 s with no P06 clears the latch, but the three full starts are
+        // still inside the hour, so the next trip is a summary again.
+        const uint64_t t = rig.now + 700 * 1000;
+        rig.run(t + 100 * 1000, {{t, 6}});
+        auto files = rig.files();
+        CHECK(files.size() == 6);
+        if (files.size() == 6) CHECK(files[5].kind == kFileSummary);
+        CHECK(rig.st->code_latched(6));
+        CHECK(env.suppressed_calls == 2);
+    }
+}
+
+void test_quiet_latch_clears_and_window_expires() {
+    NorFlash flash(256);
+    TestEnv env;
+    Config cfg = small_cfg();
+    cfg.max_full_starts = 2;
+    cfg.rate_window_s = 300;
+    cfg.quiet_s = 200;
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(400 * 1000, {{100 * 1000, 6}, {160 * 1000, 6}, {220 * 1000, 6}});
+    auto files = rig.files();
+    CHECK(files.size() == 3);
+    if (files.size() == 3) CHECK(files[2].kind == kFileSummary);
+    CHECK(rig.st->code_latched(6));
+    // 200 s quiet clears the latch; by 800 s the window holds no starts.
+    rig.run(900 * 1000, {{800 * 1000, 6}});
+    CHECK(!rig.st->code_latched(6));
+    files = rig.files();
+    CHECK(files.size() == 4);
+    if (files.size() == 4) CHECK(files[3].kind == kFileFull);
+}
+
+// Fills a small region with episodes and checks what eviction keeps.
+void test_eviction_keeps_episode_ends_and_newest() {
+    NorFlash flash(24);
+    TestEnv env;
+    Config cfg = small_cfg();
+    cfg.pre_s = 10;
+    cfg.post_s = 10;
+    cfg.quiet_s = 100;
+    Rig rig(&flash, &env, cfg, 1);
+    // Code 6: one episode of four files (trips 40 s apart, < quiet).
+    rig.run(200 * 1000, {{40 * 1000, 6}, {80 * 1000, 6}, {120 * 1000, 6}, {160 * 1000, 6}});
+    auto files = rig.files();
+    CHECK(files.size() == 4);
+    if (files.size() != 4) return;
+    const uint32_t first = files[0].id, mid1 = files[1].id, mid2 = files[2].id, last = files[3].id;
+    CHECK(files[0].episode == kEpisodeFirst);
+    CHECK(files[1].episode == 0 && files[2].episode == 0);
+    CHECK(files[3].episode == kEpisodeLatest && files[3].newest);
+    // Code 9: separate episodes until the region is full several times over.
+    std::vector<std::pair<uint64_t, uint16_t>> trips;
+    for (uint64_t t = 400; t < 4000; t += 150) trips.push_back({t * 1000, 9});
+    uint32_t prev_evictions = 0;
+    bool mid_went_first = true;
+    for (const auto& tr : trips) {
+        rig.run(tr.first + 60 * 1000, {tr});
+        const uint32_t ev = rig.st->counters().early_evictions;
+        if (ev > prev_evictions && prev_evictions == 0) {
+            // The very first eviction must take a mid-episode file.
+            mid_went_first = rig.st->file_by_id(mid1) == nullptr && rig.st->file_by_id(first) != nullptr &&
+                             rig.st->file_by_id(last) != nullptr;
+        }
+        prev_evictions = ev;
+        CHECK(rig.st->usage().used_bytes <= 24u * kSectorSize);
+    }
+    CHECK(prev_evictions > 0);
+    CHECK(mid_went_first);
+    CHECK(rig.st->file_by_id(mid1) == nullptr && rig.st->file_by_id(mid2) == nullptr);
+    // The newest file of every code is never evicted.
+    files = rig.files();
+    bool newest6 = false, newest9 = false;
+    for (const auto& f : files) {
+        if (f.code_idx == 6 && f.newest) newest6 = true;
+        if (f.code_idx == 9 && f.newest) newest9 = true;
+        Download d = download(*rig.st, f.id);
+        CHECK(d.last == Store::Step::End && d.mismatches == 0);
+    }
+    CHECK(newest6);
+    CHECK(newest9);
+    CHECK(rig.st->file_by_id(last) != nullptr);
+    CHECK(flash.violations == 0);
+    // Ids are never reused, even after eviction and a reboot.
+    const uint32_t next = rig.st->next_id();
+    Rig again(&flash, &env, cfg, 2);
+    CHECK(again.st->next_id() >= next);
+    for (const auto& f : again.files()) {
+        Download d = download(*again.st, f.id);
+        CHECK(d.last == Store::Step::End && d.mismatches == 0);
+    }
+}
+
+void test_expiry_needs_a_clock_and_uses_first_synced() {
+    NorFlash flash(128);
+    TestEnv env;   // clock not synced
+    Config cfg = small_cfg();
+    cfg.expiry_s = 1000;
+    uint32_t id = 0;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(200 * 1000, {{40 * 1000, 6}});
+        auto files = rig.files();
+        CHECK(files.size() == 1);
+        if (files.empty()) return;
+        id = files[0].id;
+        CHECK(files[0].trip_unix == 0);
+        CHECK(files[0].first_synced == 0);
+        // The clock syncs: the file gets a first-synced stamp.
+        env.unix_s = 1766400000;
+        rig.run(rig.now + 5 * 1000);
+        const FileInfo* fi = rig.st->file_by_id(id);
+        CHECK(fi && fi->first_synced >= 1766400000);
+    }
+    {
+        Rig rig(&flash, &env, cfg, 2);
+        const FileInfo* fi = rig.st->file_by_id(id);
+        CHECK(fi && fi->first_synced >= 1766400000);   // durable across a reboot
+        env.unix_s += 2000;
+        rig.run(rig.now + 70 * 1000);
+        CHECK(rig.st->file_by_id(id) == nullptr);
+        CHECK(rig.st->counters().expired == 1);
+    }
+}
+
+void test_unpublished_capture_is_discarded_at_boot() {
+    // Power goes before the pre-window boundary is durable: nothing is listed.
+    NorFlash flash(64);
+    TestEnv env;
+    Config cfg = small_cfg();
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(40 * 1000);
+        rig.st->trip(6, rig.now, 0);
+        rig.st->service(rig.now);   // the head write only
+        rig.st->service(rig.now + 20);
+    }
+    Rig rig(&flash, &env, cfg, 2);
+    CHECK(rig.files().empty());
+    CHECK(rig.st->next_id() >= 2);   // the id stays consumed
+    rig.run(rig.now + 80 * 1000, {{rig.now + 30 * 1000, 6}});
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (!files.empty()) CHECK(files[0].complete && files[0].id >= 2);
+}
+
+void test_write_error_closes_published_file_as_error() {
+    NorFlash flash(128);
+    TestEnv env;
+    Config cfg = small_cfg();
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(40 * 1000, {{30 * 1000, 6}});
+    // Fail one write once the pre-window is published.
+    flash.fail_write_at = flash.ops + 2;
+    rig.run(120 * 1000);
+    auto files = rig.files();
+    CHECK(rig.st->counters().op_errors >= 1);
+    for (const auto& f : files) {
+        CHECK(!f.open);
+        Download d = download(*rig.st, f.id);
+        CHECK(d.mismatches == 0);
+        if (!f.complete) CHECK(f.close_reason == kCloseError || f.close_reason == kCloseNone);
+    }
+    // The store keeps working.
+    flash.fail_write_at = -1;
+    rig.run(rig.now + 80 * 1000, {{rig.now + 30 * 1000, 9}});
+    bool got9 = false;
+    for (const auto& f : rig.files()) got9 |= f.code_idx == 9 && f.complete;
+    CHECK(got9);
+}
+
+void test_planned_reboot_publishes_incomplete() {
+    NorFlash flash(128);
+    TestEnv env;
+    Config cfg = small_cfg();
+    uint32_t id = 0;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(35 * 1000, {{30 * 1000, 6}});   // 5 s into the post window
+        rig.st->shutdown(rig.now, 64);
+        CHECK(!rig.st->busy());
+        auto files = rig.files();
+        CHECK(files.size() == 1);
+        if (!files.empty()) id = files[0].id;
+    }
+    Rig rig(&flash, &env, cfg, 2);
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.empty()) return;
+    CHECK(files[0].id == id);
+    CHECK(!files[0].complete && !files[0].damaged);
+    CHECK(files[0].close_reason == kCloseReboot);
+    Download d = download(*rig.st, id);
+    CHECK(d.last == Store::Step::End && d.mismatches == 0 && d.frames >= 20);
+}
+
+void test_bit_rot_is_detected_on_download() {
+    NorFlash flash(128);
+    TestEnv env;
+    Config cfg = small_cfg();
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(120 * 1000, {{30 * 1000, 6}});
+    auto files = rig.files();
+    CHECK(files.size() == 1);
+    if (files.empty()) return;
+    // Flip a bit in the middle of the payload of a data sector.
+    const FileInfo* fi = rig.st->file_by_id(files[0].id);
+    CHECK(fi != nullptr);
+    if (!fi) return;
+    flash.mem[(size_t)fi->head * kSectorSize + kHeadPayloadOff + 600] &= 0x7F;
+    Download d = download(*rig.st, files[0].id);
+    CHECK(d.last == Store::Step::Fail);
+    CHECK(d.mismatches == 0);   // everything handed out was verified
+    auto after = rig.files();
+    CHECK(after.size() == 1 && after[0].damaged && !after[0].complete);
+    // A reboot agrees.
+    Rig again(&flash, &env, cfg, 2);
+    auto rb = again.files();
+    CHECK(rb.size() == 1 && rb[0].damaged && !rb[0].complete);
+}
+
+// ---------------------------------------------------------------------------
+// Power cut at every flash operation
+// ---------------------------------------------------------------------------
+struct CutResult {
+    long ops = 0;
+    int failures = 0;
+};
+
+// Phase 1 (no cut) writes a committed file of code 9. Phase 2 captures a
+// code 6 trip, with power cut at `cut` ops into phase 2 (-1: never). Then a
+// cold boot must list only verifiable files, keep the code 9 file intact
+// (unless `tiny` made eviction legitimately take it), never reuse an id, and
+// capture the next trip completely.
+long power_cut_run(long cut, bool tiny, int* failures) {
+    const int before = g_failures;
+    NorFlash flash(tiny ? 10 : 64);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.pre_s = tiny ? 8 : 20;
+    cfg.post_s = tiny ? 8 : 20;
+    uint32_t first_id = 0;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(80 * 1000, {{30 * 1000, 9}});
+        auto files = rig.files();
+        CHECK(files.size() == 1);
+        if (!files.empty()) first_id = files[0].id;
+        if (tiny) {
+            rig.run(160 * 1000, {{110 * 1000, 10}});
+        }
+    }
+    const long base_ops = flash.ops;
+    uint32_t max_opened = 0;
+    {
+        Rig rig(&flash, &env, cfg, 2);
+        if (cut >= 0) flash.cut_at = base_ops + cut;
+        rig.run(25 * 1000);
+        rig.st->trip(6, rig.now, env.unix_s);
+        rig.run(120 * 1000);
+        max_opened = env.nvs_next;
+    }
+    const long phase2_ops = flash.ops - base_ops;
+    flash.dead = false;
+    flash.cut_at = -1;
+    {
+        Rig rig(&flash, &env, cfg, 3);
+        auto files = rig.files();
+        bool first_present = false;
+        for (const auto& f : files) {
+            CHECK(!f.open);
+            Download d = download(*rig.st, f.id);
+            CHECK(d.last == Store::Step::End);
+            CHECK(d.mismatches == 0);
+            CHECK(d.frames == f.frames);
+            if (f.frames) CHECK(d.first_is_key);
+            if (f.complete) CHECK(f.close_reason == kClosePostDone && !f.damaged);
+            if (f.id == first_id) {
+                first_present = true;
+                CHECK(f.complete && !f.damaged);
+            }
+        }
+        if (!tiny) CHECK(first_present);
+        CHECK(rig.st->next_id() >= max_opened);
+        const uint32_t next = rig.st->next_id();
+        rig.run(rig.now + 60 * 1000, {{rig.now + 25 * 1000, 7}});
+        bool got = false;
+        for (const auto& f : rig.files()) {
+            if (f.code_idx == 7) {
+                got = f.complete && f.id >= next;
+                Download d = download(*rig.st, f.id);
+                CHECK(d.last == Store::Step::End && d.mismatches == 0);
+            }
+        }
+        CHECK(got);
+    }
+    CHECK(flash.violations == 0);
+    *failures = g_failures - before;
+    return phase2_ops;
+}
+
+void test_power_cut_sweep(bool tiny) {
+    int f = 0;
+    const long total = power_cut_run(-1, tiny, &f);
+    CHECK(total > 10);
+    int bad = 0;
+    for (long cut = 0; cut <= total; ++cut) {
+        int fails = 0;
+        power_cut_run(cut, tiny, &fails);
+        if (fails) {
+            if (bad < 5) std::printf("  power cut at op %ld/%ld: %d failure(s)\n", cut, total, fails);
+            bad++;
+        }
+    }
+    std::printf("  power cut sweep (%s region): %ld cut points, %d bad\n", tiny ? "10-sector" : "64-sector",
+                total + 1, bad);
+}
+
+}  // namespace
+
+int main() {
+    struct T {
+        const char* name;
+        void (*fn)();
+    };
+#ifdef FC_TEST_RING_ONLY
+    // ThreadSanitizer build: only the concurrent parts.
+    const T tests[] = {
+        {"ring basics", test_ring_basics},
+        {"ring under a concurrent producer", test_ring_concurrent},
+    };
+#else
+    const T tests[] = {
+        {"varints", test_varints},
+        {"records seal and reject bit flips", test_records_seal_and_reject_bit_flips},
+        {"codec golden bytes", test_codec_golden_bytes},
+        {"codec round trip", test_codec_round_trip},
+        {"codec rejects malformed input", test_codec_rejects_malformed_input},
+        {"ring basics", test_ring_basics},
+        {"ring under a concurrent producer", test_ring_concurrent},
+        {"ota gate", test_ota_gate},
+        {"a full capture round-trips and survives a reboot", test_full_capture_round_trips_and_survives_reboot},
+        {"a closed gate never writes", test_closed_gate_never_writes},
+        {"same code extends, other code marks", test_same_code_extends_other_code_marks},
+        {"extension is capped", test_extension_is_capped},
+        {"rate limit: summary, suppress, rebuild", test_rate_limit_summary_then_suppress_then_quiet},
+        {"quiet clears the latch", test_quiet_latch_clears_and_window_expires},
+        {"eviction keeps episode ends and newest", test_eviction_keeps_episode_ends_and_newest},
+        {"expiry needs a clock", test_expiry_needs_a_clock_and_uses_first_synced},
+        {"an unpublished capture is discarded", test_unpublished_capture_is_discarded_at_boot},
+        {"a write error closes the file", test_write_error_closes_published_file_as_error},
+        {"a planned reboot publishes complete:false", test_planned_reboot_publishes_incomplete},
+        {"bit rot is caught on download", test_bit_rot_is_detected_on_download},
+        {"power cut at every op", [] { test_power_cut_sweep(false); }},
+        {"power cut at every op, eviction", [] { test_power_cut_sweep(true); }},
+    };
+#endif
+    int failed = 0;
+    for (const T& t : tests) {
+        const int before = g_failures;
+        std::printf("[ RUN  ] %s\n", t.name);
+        std::fflush(stdout);
+        t.fn();
+        const bool ok = g_failures == before;
+        std::printf("[ %s ] %s\n", ok ? " OK " : "FAIL", t.name);
+        if (!ok) failed++;
+    }
+    std::printf("%d/%zu tests passed, %d checks, %d failures\n", (int)(sizeof(tests) / sizeof(tests[0])) - failed,
+                sizeof(tests) / sizeof(tests[0]), g_checks, g_failures);
+    return failed ? 1 : 0;
+}
