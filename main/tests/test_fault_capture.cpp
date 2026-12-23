@@ -320,6 +320,7 @@ void test_records_seal_and_reject_bit_flips() {
 
     Descriptor d{};
     d.file_id = 7;
+    d.kind = kFileFull;
     d.pre_s = 300;
     seal_descriptor(&d);
     CHECK(descriptor_valid(d));
@@ -700,7 +701,7 @@ void test_same_code_extends_other_code_marks() {
     Config cfg = small_cfg();
     cfg.extend_cap_s = 1800;
     Rig rig(&flash, &env, cfg, 1);
-    // P06 at 40 s, again at 55 s (extends to 75 s), E49 at 60 s (marker).
+    // P06 at 40 s, again at 55 s (extends), E49 at 60 s (marker, extends to 80 s).
     rig.run(200 * 1000, {{40 * 1000, 6}, {55 * 1000, 6}, {60 * 1000, 9}});
     auto files = rig.files();
     CHECK(files.size() == 1);
@@ -708,11 +709,12 @@ void test_same_code_extends_other_code_marks() {
     const FileSummary& f = files[0];
     CHECK(f.complete);
     CHECK(f.nrecords == 3);
-    CHECK(f.frames >= 53 && f.frames <= 57);   // 20 s pre + 35 s post
+    // Any trip extends: 20 s pre + post to 60 + 20 = 80 s.
+    CHECK(f.frames >= 59 && f.frames <= 61);
     Download d = download(*rig.st, f.id);
     CHECK(d.mismatches == 0);
     CHECK(d.markers == 2);
-    CHECK(d.last_t >= 74 * 1000 && d.last_t <= 76 * 1000);
+    CHECK(d.last_t >= 78 * 1000 && d.last_t <= 81 * 1000);
     // The marker code has the file too, so it is that code's newest.
     CHECK(f.newest);
 }
@@ -915,28 +917,57 @@ void test_unpublished_capture_is_discarded_at_boot() {
 }
 
 void test_write_error_closes_published_file_as_error() {
-    NorFlash flash(128);
-    TestEnv env;
-    Config cfg = small_cfg();
-    Rig rig(&flash, &env, cfg, 1);
-    rig.run(40 * 1000, {{30 * 1000, 6}});
-    // Fail one write once the pre-window is published.
-    flash.fail_write_at = flash.ops + 2;
-    rig.run(120 * 1000);
-    auto files = rig.files();
-    CHECK(rig.st->counters().op_errors >= 1);
-    for (const auto& f : files) {
-        CHECK(!f.open);
-        Download d = download(*rig.st, f.id);
-        CHECK(d.mismatches == 0);
-        if (!f.complete) CHECK(f.close_reason == kCloseError || f.close_reason == kCloseNone);
+    // Fail one write at each point after the pre-window is published: a chunk
+    // failure must close the file as "error" at its last durable chunk, a
+    // commit failure leaves a torn file, and either way the walk verifies,
+    // a reboot agrees, and the store keeps capturing.
+    int saw_error_close = 0;
+    int saw_torn = 0;
+    for (int k = 1; k <= 30; ++k) {
+        NorFlash flash(128);
+        TestEnv env;
+        Config cfg = small_cfg();
+        cfg.flush_bytes = 64;
+        std::vector<FileSummary> files;
+        {
+            Rig rig(&flash, &env, cfg, 1);
+            rig.run(41 * 1000, {{30 * 1000, 6}});
+            flash.fail_write_at = flash.ops + k;
+            rig.run(120 * 1000);
+            files = rig.files();
+            CHECK(rig.st->counters().op_errors >= 1 || flash.fail_write_at >= flash.ops);
+            for (const auto& f : files) {
+                CHECK(!f.open);
+                Download d = download(*rig.st, f.id);
+                CHECK(d.last == Store::Step::End && d.mismatches == 0 && d.frames == f.frames);
+                if (!f.complete) {
+                    CHECK(f.close_reason == kCloseError || f.close_reason == kCloseNone);
+                    CHECK(!f.damaged);
+                    if (f.close_reason == kCloseError) saw_error_close++;
+                    else saw_torn++;
+                }
+            }
+            flash.fail_write_at = -1;
+            rig.run(rig.now + 80 * 1000, {{rig.now + 30 * 1000, 9}});
+            bool got9 = false;
+            for (const auto& f : rig.files()) got9 |= f.code_idx == 9 && f.complete;
+            CHECK(got9);
+        }
+        Rig again(&flash, &env, cfg, 2);
+        for (const auto& f : files) {
+            const FileInfo* fi = again.st->file_by_id(f.id);
+            CHECK(fi != nullptr);
+            if (!fi) continue;
+            auto rb = again.files();
+            for (const auto& r : rb) {
+                if (r.id != f.id) continue;
+                CHECK(r.complete == f.complete && r.close_reason == f.close_reason && r.frames == f.frames);
+            }
+        }
     }
-    // The store keeps working.
-    flash.fail_write_at = -1;
-    rig.run(rig.now + 80 * 1000, {{rig.now + 30 * 1000, 9}});
-    bool got9 = false;
-    for (const auto& f : rig.files()) got9 |= f.code_idx == 9 && f.complete;
-    CHECK(got9);
+    std::printf("  write error sweep: %d closed as error, %d torn commits\n", saw_error_close, saw_torn);
+    CHECK(saw_error_close > 0);
+    CHECK(saw_torn > 0);
 }
 
 void test_planned_reboot_publishes_incomplete() {
@@ -977,7 +1008,8 @@ void test_bit_rot_is_detected_on_download() {
     const FileInfo* fi = rig.st->file_by_id(files[0].id);
     CHECK(fi != nullptr);
     if (!fi) return;
-    flash.mem[(size_t)fi->head * kSectorSize + kHeadPayloadOff + 600] &= 0x7F;
+    CHECK(files[0].bytes > 200);
+    flash.mem[(size_t)fi->head * kSectorSize + kHeadPayloadOff + 100] ^= 0x01;
     Download d = download(*rig.st, files[0].id);
     CHECK(d.last == Store::Step::Fail);
     CHECK(d.mismatches == 0);   // everything handed out was verified
@@ -1010,6 +1042,8 @@ long power_cut_run(long cut, bool tiny, int* failures) {
     Config cfg = small_cfg();
     cfg.pre_s = tiny ? 8 : 20;
     cfg.post_s = tiny ? 8 : 20;
+    // Small chunks so a capture is many flash operations.
+    cfg.flush_bytes = 64;
     uint32_t first_id = 0;
     {
         Rig rig(&flash, &env, cfg, 1);
@@ -1018,7 +1052,10 @@ long power_cut_run(long cut, bool tiny, int* failures) {
         CHECK(files.size() == 1);
         if (!files.empty()) first_id = files[0].id;
         if (tiny) {
-            rig.run(160 * 1000, {{110 * 1000, 10}});
+            // Fill the region so phase 2 has to evict.
+            std::vector<std::pair<uint64_t, uint16_t>> trips;
+            for (int i = 0; i < 10; ++i) trips.push_back({(110 + 25 * i) * 1000ull, (uint16_t)(10 + (i & 1))});
+            rig.run(400 * 1000, trips);
         }
     }
     const long base_ops = flash.ops;
@@ -1028,8 +1065,14 @@ long power_cut_run(long cut, bool tiny, int* failures) {
         if (cut >= 0) flash.cut_at = base_ops + cut;
         rig.run(25 * 1000);
         rig.st->trip(6, rig.now, env.unix_s);
-        rig.run(120 * 1000);
+        rig.run(rig.now + 120 * 1000);
         max_opened = env.nvs_next;
+        if (cut < 0 && tiny) {
+            const Counters& c = rig.st->counters();
+            std::printf("  tiny phase 2: %u early evictions, %u dropped\n", (unsigned)c.early_evictions,
+                        (unsigned)c.dropped);
+            CHECK(c.early_evictions > 0);
+        }
     }
     const long phase2_ops = flash.ops - base_ops;
     flash.dead = false;

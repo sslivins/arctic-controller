@@ -742,8 +742,11 @@ void Store::op_complete(const Op& op, bool ok) {
                 abandon_file();
             }
         } else if (f) {
-            // A closing file whose commit failed stays a torn file.
+            // A closing file whose commit failed stays a torn file: no
+            // commit record, so report it the way the next boot's scan will.
             f->open = false;
+            f->close_reason = kCloseNone;
+            f->complete = false;
             roles_dirty_ = true;
         }
         return;
