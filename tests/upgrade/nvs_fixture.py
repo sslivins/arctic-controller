@@ -98,7 +98,7 @@ def capture(secret: Path | None) -> dict:
     ha = _get("/api/ha/status")
     snap = {
         "ha_paired": ha.get("paired"),
-        "ha_clients": sorted((c["id"], c["name"], c["scope"], c["created_at"]) for c in ha.get("clients", [])),
+        "ha_clients": sorted([c["id"], c["name"], c["scope"], c["created_at"]] for c in ha.get("clients", [])),
         "cert_sha256": cert_sha256(),
         "tls": {k: v for k, v in _get("/api/tls/status").items() if k != "https_active"},
         "settings": upgrade_check.read_settings(upgrade_check.Device(BASE, KEY)),
@@ -140,8 +140,12 @@ def cmd_capture(a) -> int:
 
 def check(before: dict, after: dict, expect: str) -> list[str]:
     bad = []
+    # "before" was read back from JSON and "after" is fresh: compare both in
+    # their JSON form (tuples and lists would never compare equal).
+    def norm(v):
+        return json.loads(json.dumps(v, sort_keys=True))
     for k in ("ha_paired", "ha_clients", "cert_sha256", "tls", "settings"):
-        if before[k] != after[k]:
+        if norm(before[k]) != norm(after[k]):
             bad.append(f"{k} changed across the USB step")
     if "fixture_token_ok" in before and after.get("fixture_token_ok") is not True:
         bad.append("the fixture HA token no longer authenticates")

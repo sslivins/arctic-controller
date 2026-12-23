@@ -1,6 +1,7 @@
 """tests/upgrade/nvs_fixture.py: the continuity verdicts (#429)."""
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -34,6 +35,14 @@ def _snap(**over):
 def test_migrated_ok():
     after = _snap(events=[["boot", 70, 9, 1, 0]])
     assert nf.check(_snap(), after, "migrated") == []
+
+
+def test_snapshot_read_back_from_json_matches_a_fresh_one():
+    # The bench caught this: the saved snapshot comes back with lists, a fresh
+    # capture may hold tuples. The same NVS must still compare equal.
+    fresh = _snap(ha_clients=[(7, "usb-migration-fixture", "read", 100)], events=[("boot", 70, 9, 1, 0)])
+    saved = json.loads(json.dumps(_snap()))
+    assert nf.check(saved, fresh, "migrated") == []
 
 
 @pytest.mark.parametrize("over, msg", [
