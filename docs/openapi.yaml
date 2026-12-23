@@ -2739,13 +2739,73 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: Not the bus master, or another write is in progress
+          description: Not the bus master, bus TX paused, or another write is in progress
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
           description: Busy, try again shortly
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/heatpump/diag/pause-polling:
+    put:
+      tags:
+      - HeatPump
+      summary: Pause all master bus TX (diagnostic)
+      description: |
+        Stops all bus transmission by the controller (polls and writes) for
+        `seconds`, then resumes on its own. The deadline is held in RAM and
+        checked by the poll task; a reboot clears it. A new call replaces the
+        deadline (at most 300 s from now). Logged as `bus_paused` and
+        `bus_resumed` events. Register writes are refused (409) while paused.
+      operationId: putHeatpumpDiagPausePolling
+      x-internal: true
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [seconds]
+              properties:
+                seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 300
+      responses:
+        '200':
+          description: Paused
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seconds, deadline_uptime_ms, resume_at]
+                properties:
+                  seconds:
+                    type: integer
+                  deadline_uptime_ms:
+                    type: integer
+                    description: Controller uptime (ms) when TX resumes
+                  resume_at:
+                    type: integer
+                    nullable: true
+                    description: Unix time TX resumes; null if the clock is not set
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Not the bus master
           content:
             application/json:
               schema:
@@ -6509,6 +6569,8 @@ components:
           - ext_sensor_restored
           - param_changed
           - register_written
+          - bus_paused
+          - bus_resumed
           example: power_on
         category:
           type: string
@@ -6546,6 +6608,7 @@ components:
             - `firmware_updated`: `(from << 16) | to`, each version packed as `(major << 12) | (minor << 7) | patch`, 0 if unknown
             - `param_changed`: `(ap << 24) | (from << 12) | to`, `from` and `to` as signed 12-bit values, -2048 if unknown
             - `register_written`: `(addr << 24) | (old << 16) | (value << 8) | result`, bit 7 set when the old value was unknown; result 0=ack, 1=write failed, 2=timeout, 3=bad response, 4=unsupported register, 5=nak. Decoded as `addr`, `from`, `to`, `result`, `acked`.
+            - `bus_paused`: seconds requested; `bus_resumed`: seconds actually paused. Decoded as `seconds`.
             - All other events: 0
           example: 0
         from_mode:

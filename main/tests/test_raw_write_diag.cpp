@@ -82,6 +82,17 @@ int main()
     CHECK(std::strcmp(raw_write_diag::result_key((unsigned)arctic::MaconResult::NoResponse),
                       "timeout") == 0);
 
+    // pause-polling: whole seconds 1..300.
+    uint32_t secs = 0;
+    CHECK(raw_write_diag::validate_pause(true, 1, &secs) == nullptr && secs == 1);
+    CHECK(raw_write_diag::validate_pause(true, 300, &secs) == nullptr && secs == 300);
+    CHECK(raw_write_diag::validate_pause(true, 0, &secs) != nullptr);
+    CHECK(raw_write_diag::validate_pause(true, 301, &secs) != nullptr);
+    CHECK(raw_write_diag::validate_pause(true, -5, &secs) != nullptr);
+    CHECK(raw_write_diag::validate_pause(true, 2.5, &secs) != nullptr);
+    CHECK(raw_write_diag::validate_pause(true, NAN, &secs) != nullptr);
+    CHECK(raw_write_diag::validate_pause(false, 20, &secs) != nullptr);
+
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

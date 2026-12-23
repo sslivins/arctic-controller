@@ -29,6 +29,7 @@
 #include "macon_link.h"             // arctic::MaconResult / macon_result_name
 #include "macon_advanced_params.h"  // arctic::AdvWritePlan
 #include "heatpump_controller.h"    // arctic::liveIngestSink / liveIngestBeginCycle / liveIngestEndCycle
+#include "event_log.h"              // EVENT_BUS_RESUMED (diagnostic pause)
 
 static const char *TAG = "macon_master";
 
@@ -66,6 +67,8 @@ static std::atomic<bool>        s_active{false};
 static std::atomic<bool>        s_shutdown{false};
 static bool                     s_initialized = false;
 static std::atomic<bool>        s_blocked{false};
+// Diagnostic TX pause deadline (esp_timer us); 0 or past = not paused. RAM only.
+static std::atomic<int64_t>     s_pause_until_us{0};
 
 // Diagnostics snapshot, published by the poll task / write paths and read by
 // HTTP handlers. Guarded by a spinlock (never held across bus I/O).
@@ -119,7 +122,27 @@ bool is_blocked_by_other_master()
 static void poll_task(void *)
 {
     ESP_LOGI(TAG, "Active-master poll task started");
+    bool paused = false;
+    int64_t pause_started_us = 0;
     for (;;) {
+        // Diagnostic pause: skip all TX until the deadline passes, then resume
+        // here (no timer or handler state involved).
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us < s_pause_until_us.load()) {
+            if (!paused) {
+                paused = true;
+                pause_started_us = now_us;
+                ESP_LOGW(TAG, "Bus TX paused (diagnostic)");
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (paused) {
+            paused = false;
+            const uint32_t secs = (uint32_t)((now_us - pause_started_us + 500000) / 1000000);
+            ESP_LOGW(TAG, "Bus TX resumed after %u s (diagnostic pause)", (unsigned)secs);
+            event_log_record(EVENT_BUS_RESUMED, secs);
+        }
         if (s_bus_mutex && s_master) {
             // Each poll cycle is bracketed by the controller's image-lock so the
             // library sink can ingest decoded windows internally; the bus mutex
@@ -213,13 +236,30 @@ static bool acquire_for_write(const char *what)
     if (!s_active.load() || s_master == nullptr || s_bus_mutex == nullptr) {
         return false;
     }
+    if (tx_paused()) {
+        ESP_LOGW(TAG, "%s write rejected: bus TX paused (diagnostic)", what);
+        return false;
+    }
     if (!s_shutdown.load()) {
         xSemaphoreTake(s_bus_mutex, portMAX_DELAY);
-        if (!s_shutdown.load()) return true;
+        if (!s_shutdown.load() && !tx_paused()) return true;
         xSemaphoreGive(s_bus_mutex);
     }
-    ESP_LOGW(TAG, "%s write rejected: reboot pending", what);
+    ESP_LOGW(TAG, "%s write rejected: reboot pending or bus paused", what);
     return false;
+}
+
+int64_t pause_tx(uint32_t seconds)
+{
+    const int64_t until = esp_timer_get_time() + (int64_t)seconds * 1000000;
+    s_pause_until_us.store(until);
+    ESP_LOGW(TAG, "Bus TX pause requested for %u s", (unsigned)seconds);
+    return until;
+}
+
+bool tx_paused()
+{
+    return esp_timer_get_time() < s_pause_until_us.load();
 }
 
 // Serialise a verified setpoint write through the bus mutex, then log the

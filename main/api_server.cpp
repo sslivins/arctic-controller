@@ -289,6 +289,7 @@ static esp_err_t heatpump_raw_handler(httpd_req_t* req);
 static esp_err_t heatpump_windows_handler(httpd_req_t* req);
 // Diagnostic single-register write (allowlisted addresses, MASTER mode only).
 static esp_err_t heatpump_raw_write_handler(httpd_req_t* req);
+static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_get_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_single_get_handler(httpd_req_t* req);
 static esp_err_t heatpump_advanced_put_handler(httpd_req_t* req);
@@ -1526,6 +1527,15 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(heatpump_raw_write_uri);
+
+    // PUT /api/heatpump/diag/pause-polling - diagnostic master bus TX pause
+    httpd_uri_t heatpump_pause_polling_uri = {
+        .uri = "/api/heatpump/diag/pause-polling",
+        .method = HTTP_PUT,
+        .handler = heatpump_pause_polling_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(heatpump_pause_polling_uri);
     
     // GET /api/heatpump/advanced - List all advanced (AP) parameters
     httpd_uri_t heatpump_advanced_uri = {
@@ -6026,6 +6036,10 @@ static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
         send_json_error(req, "409 Conflict", "Register writes need the controller to be the bus master");
         return ESP_OK;
     }
+    if (macon_master::tx_paused()) {
+        send_json_error(req, "409 Conflict", "Bus TX is paused (pause-polling)");
+        return ESP_OK;
+    }
     const int64_t now = esp_timer_get_time();
     int64_t claim = s_raw_write_claim.load();
     if ((claim != 0 && now - claim < kRawWriteClaimUs) ||
@@ -6050,6 +6064,52 @@ static esp_err_t heatpump_raw_write_handler(httpd_req_t* req)
              p.before_known ? (int)(p.before & 0xFF) : -1, (unsigned)value,
              raw_write_diag::result_key((unsigned)p.result));
     return slow_request_defer(req, heatpump_raw_write_handler);
+}
+
+// ---- PUT /api/heatpump/diag/pause-polling (diagnostic bus TX pause) ----
+//
+// Sets a RAM-only deadline that the master poll task checks itself; the task
+// resumes TX on its own when it passes and logs bus_resumed. A new call
+// replaces the deadline (shorten, or extend to at most 300 s from now).
+static esp_err_t heatpump_pause_polling_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    cJSON* root = perf_read_json_body(req, 64);
+    if (!root) return ESP_OK;
+    const cJSON* s = cJSON_GetObjectItem(root, "seconds");
+    uint32_t seconds = 0;
+    const char* bad = raw_write_diag::validate_pause(cJSON_IsNumber(s),
+                                                     cJSON_IsNumber(s) ? s->valuedouble : 0,
+                                                     &seconds);
+    cJSON_Delete(root);
+    if (bad) {
+        send_json_error(req, "400 Bad Request", bad);
+        return ESP_OK;
+    }
+    if (!macon_master::is_active()) {
+        send_json_error(req, "409 Conflict", "Pausing needs the controller to be the bus master");
+        return ESP_OK;
+    }
+    const int64_t until_us = macon_master::pause_tx(seconds);
+    event_log_record(EVENT_BUS_PAUSED, seconds);
+    ESP_LOGW(TAG, "pause-polling: bus TX paused for %u s", (unsigned)seconds);
+
+    const time_t now_unix = time(nullptr);
+    char resume_s[24];
+    if (now_unix > 1700000000) {  // clock is set
+        snprintf(resume_s, sizeof(resume_s), "%lld", (long long)now_unix + seconds);
+    } else {
+        snprintf(resume_s, sizeof(resume_s), "null");
+    }
+    char body[160];
+    snprintf(body, sizeof(body),
+             "{\"seconds\":%u,\"deadline_uptime_ms\":%lld,\"resume_at\":%s}",
+             (unsigned)seconds, (long long)(until_us / 1000), resume_s);
+    set_json_content_type(req);
+    return httpd_resp_sendstr(req, body);
 }
 
 static cJSON* perf_config_json(void)

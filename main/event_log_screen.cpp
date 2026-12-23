@@ -143,6 +143,8 @@ static string_id_t event_type_to_str_id(event_type_t type) {
         case EVENT_EXT_SENSOR_RESTORED: return STR_EVENT_EXT_SENSOR_RESTORED;
         case EVENT_PARAM_CHANGED:       return STR_EVENT_PARAM_CHANGED;
         case EVENT_REGISTER_WRITTEN:    return STR_EVENT_PARAM_CHANGED;
+        case EVENT_BUS_PAUSED:          return STR_EVENT_PARAM_CHANGED;
+        case EVENT_BUS_RESUMED:         return STR_EVENT_PARAM_CHANGED;
         default:                    return STR_EVENT_SYSTEM_START;
     }
 }
@@ -185,6 +187,8 @@ static const char* event_type_icon(event_type_t type) {
         case EVENT_EXT_SENSOR_RESTORED: return LV_SYMBOL_OK;
         case EVENT_PARAM_CHANGED:       return LV_SYMBOL_EDIT;
         case EVENT_REGISTER_WRITTEN:    return LV_SYMBOL_EDIT;
+        case EVENT_BUS_PAUSED:          return LV_SYMBOL_PAUSE;
+        case EVENT_BUS_RESUMED:         return LV_SYMBOL_PLAY;
         default:                    return LV_SYMBOL_FILE;
     }
 }
@@ -228,6 +232,8 @@ static lv_color_t event_type_color(event_type_t type) {
         case EVENT_SETPOINT_CHANGED:
         case EVENT_PARAM_CHANGED:
         case EVENT_REGISTER_WRITTEN:
+        case EVENT_BUS_PAUSED:
+        case EVENT_BUS_RESUMED:
         case EVENT_SYSTEM_START:
         case EVENT_FIRMWARE_UPDATED:
             return COLOR_ACCENT;
