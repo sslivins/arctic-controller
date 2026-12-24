@@ -68,7 +68,12 @@ struct SectorHeader {          // 32 B at the start of every sector
     uint32_t pad;              // 28
 };
 
+// kFileSummary: written by 3.17.0's rate limit only; 3.17.1 reads, never writes it.
 enum : uint8_t { kFileFull = 1, kFileSummary = 2 };
+// Descriptor::fmt. Anything but kFmtEpisodes reads as legacy (3.17.0: no tags,
+// ledgers or ordinals; episodes from quiet gaps).
+constexpr uint8_t kFmtEpisodes = 2;
+constexpr uint8_t kFmtLegacy = 0xFF;
 
 struct Descriptor {            // 224 B at head + 32, immutable
     uint32_t magic;            // FCD1
@@ -85,7 +90,8 @@ struct Descriptor {            // 224 B at head + 32, immutable
     uint64_t base_mono_ms;     // time base of the first frame's dt
     uint32_t frame_ms;         // minimum frame interval
     char fw[32];               // firmware version that wrote the file (NUL-padded)
-    uint8_t reserved[136];
+    uint8_t fmt;               // kFmtEpisodes (3.17.1+); 0xFF (erased) = 3.17.0 legacy
+    uint8_t reserved[135];
     uint32_t desc_crc;         // crc32 over the preceding 220 bytes
 };
 
@@ -112,6 +118,9 @@ enum CloseReason : uint16_t {
     kCloseSectorCap = 4,
     kCloseReboot = 5,
     kCloseError = 6,
+    // 3.17.1: an extension past the base window found no space without breaking
+    // protection: closed at its current length, complete. 3.17.0 lists it incomplete.
+    kCloseTruncatedNoSpace = 7,
 };
 const char* close_reason_name(uint16_t r);
 
@@ -139,6 +148,21 @@ enum TripKind : uint8_t {
     kTripMarker = 3,
     kTripSuppressed = 4,
 };
+// Slot-table records 3.17.1 adds beside the trip records (same 16 B layout and
+// crc16, so 3.17.0's trip_valid(), which accepts kinds 1-4, skips them):
+//   EpisodeTag (kSlotTag): code_idx; site = first ordinal of the episode in
+//     this file; unix_s = the episode's first trip (0 = unsynced);
+//     mono_offset_ms = episode_id; ordinal = flags (0xFFFF). Written just
+//     before the first record of a (code, episode) in a file.
+//   Ledger (kSlotLedger): code_idx; site = trips in the episode (saturating);
+//     unix_s = its last trip; mono_offset_ms = episode_id; ordinal = trips not
+//     recorded in any file (saturating). Bound by (code, episode_id), never by
+//     slot position; the newest valid one for a group wins.
+// episode_id = first file id * 64 + slot of the episode's first tag: unique
+// while file ids stay below 2^26 (67 M captures).
+constexpr uint8_t kSlotTag = 0x10;
+constexpr uint8_t kSlotLedger = 0x11;
+constexpr uint16_t kOrdinalUnknown = 0xFFFF;
 const char* trip_kind_name(uint8_t k);
 
 struct TripRecord {            // 16 B, 64 slots at head + 1024
@@ -147,7 +171,7 @@ struct TripRecord {            // 16 B, 64 slots at head + 1024
     uint16_t site;
     uint32_t unix_s;           // 0 = unsynced
     uint32_t mono_offset_ms;   // from Descriptor::base_mono_ms
-    uint16_t reserved;         // 0xFFFF
+    uint16_t ordinal;          // per-code episode ordinal 1..0xFFFE; 0xFFFF = unknown (3.17.0)
     uint16_t crc16;            // low 16 bits of crc32 over bytes 0-13
 };
 
@@ -187,7 +211,9 @@ bool sync_valid(const SyncRecord& s);
 void seal_commit(CommitRecord* c);
 bool commit_valid(const CommitRecord& c);
 void seal_trip(TripRecord* t);
-bool trip_valid(const TripRecord& t);
+bool trip_valid(const TripRecord& t);              // trip kinds 1-4 (what 3.17.0 accepts)
+bool slot_valid(const TripRecord& t);              // trip kinds, tag or ledger
+void seal_slot(TripRecord* t);                     // crc only (tag, ledger)
 bool record_erased(const void* p, size_t n);
 uint32_t chunk_crc(const ChunkHeader& h, const uint8_t* data);
 

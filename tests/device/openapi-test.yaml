@@ -937,6 +937,54 @@ paths:
         "423":
           $ref: "#/components/responses/Locked"
 
+  /api/test/set-demo-register:
+    post:
+      tags: [Mocking]
+      summary: Write one raw register of the demo Macon image
+      description: |
+        Writes a raw register value into the demo image (the 0-107 window),
+        so tests can drive conditions that have no catalog field, such as
+        the provisional lockout (@36 bit 0) and freeze-protection (@4 bit 2)
+        capture triggers. The demo simulation may overwrite registers it
+        owns on its next tick. Requires demo mode; 403 otherwise.
+      parameters:
+        - in: header
+          name: X-Session-Id
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [addr, value]
+              properties:
+                addr: {type: integer, minimum: 0, maximum: 65535}
+                value: {type: integer, minimum: 0, maximum: 65535}
+      responses:
+        "200":
+          description: Written
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: {type: boolean}
+                  addr: {type: integer}
+                  value: {type: integer}
+        "400":
+          description: Invalid JSON, or the register is outside the image window
+        "403":
+          description: Demo mode is not enabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "423":
+          $ref: "#/components/responses/Locked"
+
   /api/test/inject-fault:
     post:
       tags: [Mocking]
@@ -1160,12 +1208,14 @@ paths:
         defaults first. `{"settle":true}` also ends the current episode
         after the config is applied: the capture writer first handles every
         trip queued before the request, then cuts an open capture's post
-        window to now (it closes through the normal path), clears every
-        code's rate limit and latch and publishes the capture list. The
+        window to now (it closes through the normal path), ends every
+        code's episode, resets its safety valve and publishes the capture
+        list once the read-back and the stale-latest sweep are done. The
         answer waits (up to 25 s) for the writer to acknowledge that, so
         state left by an earlier test can't absorb the next trip. Not
         persisted: a reboot restores the defaults. Answers the config in
-        effect.
+        effect. The 3.17.0 keys `rate_window_s`, `max_full_starts`,
+        `summary_pre_s` and `summary_post_s` are refused with 400.
       parameters:
         - in: header
           name: X-Session-Id
@@ -1186,14 +1236,27 @@ paths:
                 keyframe_s: {type: integer, minimum: 1, maximum: 600}
                 min_frame_ms: {type: integer, minimum: 0, maximum: 10000}
                 extend_cap_s: {type: integer, minimum: 1, maximum: 1800}
-                rate_window_s: {type: integer, minimum: 1, maximum: 86400}
-                max_full_starts: {type: integer, minimum: 1, maximum: 100}
                 quiet_s: {type: integer, minimum: 1, maximum: 86400}
                 expiry_s: {type: integer, minimum: 1, maximum: 2592000}
-                summary_pre_s: {type: integer, minimum: 1, maximum: 600}
-                summary_post_s: {type: integer, minimum: 1, maximum: 600}
                 gap_ms: {type: integer, minimum: 1000, maximum: 60000}
                 close_grace_ms: {type: integer, minimum: 0, maximum: 60000}
+                onset_n:
+                  type: integer
+                  minimum: 1
+                  maximum: 10
+                  description: Onset captures per episode (trips 1..onset_n).
+                valve_trips_per_h:
+                  type: integer
+                  minimum: 1
+                  maximum: 10000
+                  description: Safety valve rate; above it a code gets one capture per valve_gap_s.
+                valve_gap_s: {type: integer, minimum: 1, maximum: 86400}
+                valve_window_s: {type: integer, minimum: 1, maximum: 86400}
+                ledger_gap_s:
+                  type: integer
+                  minimum: 1
+                  maximum: 3600
+                  description: Least time between ledger appends to the latest capture.
       responses:
         "200":
           description: The config in effect

@@ -2364,6 +2364,53 @@ static esp_err_t set_demo_field_post_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// ============================================================================
+// POST /api/test/set-demo-register {addr, value} — raw demo-image register
+// write (#449: drives the provisional lockout/freeze pseudo-code triggers).
+// ============================================================================
+
+static esp_err_t set_demo_register_post_handler(httpd_req_t* req)
+{
+    CHECK_SESSION_LOCK(req);
+    if (!arctic::isDemoMode()) {
+        send_json_error(req, "403 Forbidden", "Demo mode is not enabled");
+        return ESP_OK;
+    }
+    char body[128];
+    int received = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (received <= 0) {
+        send_json_error(req, "400 Bad Request", "Empty request body");
+        return ESP_OK;
+    }
+    body[received] = '\0';
+    cJSON* root = cJSON_Parse(body);
+    const cJSON* a = root ? cJSON_GetObjectItem(root, "addr") : NULL;
+    const cJSON* v = root ? cJSON_GetObjectItem(root, "value") : NULL;
+    if (!cJSON_IsNumber(a) || !cJSON_IsNumber(v) || a->valuedouble < 0 || a->valuedouble > 65535 ||
+        v->valuedouble < 0 || v->valuedouble > 65535) {
+        cJSON_Delete(root);
+        send_json_error(req, "400 Bad Request", "addr and value must be numbers 0-65535");
+        return ESP_OK;
+    }
+    const uint16_t addr = (uint16_t)a->valuedouble;
+    const uint16_t value = (uint16_t)v->valuedouble;
+    cJSON_Delete(root);
+#if CONFIG_DEMO_MODE
+    const bool ok = arctic::setDemoRegister(addr, value);
+#else
+    const bool ok = false;
+#endif
+    if (!ok) {
+        send_json_error(req, "400 Bad Request", "Register outside the image window");
+        return ESP_OK;
+    }
+    set_json_content_type(req);
+    char out[64];
+    snprintf(out, sizeof(out), "{\"success\":true,\"addr\":%u,\"value\":%u}", (unsigned)addr, (unsigned)value);
+    httpd_resp_sendstr(req, out);
+    return ESP_OK;
+}
+
 static esp_err_t record_reset_reason_post_handler(httpd_req_t* req)
 {
     CHECK_SESSION_LOCK(req);
@@ -3038,14 +3085,17 @@ static esp_err_t ota_hold_commit_post_handler(httpd_req_t* req)
 // ============================================================================
 // POST /api/test/fault-capture-config
 // Body (all optional): {"pre_s","post_s","keyframe_s","min_frame_ms",
-// "extend_cap_s","rate_window_s","max_full_starts","quiet_s","expiry_s",
-// "summary_pre_s","summary_post_s","gap_ms","close_grace_ms"} or
+// "extend_cap_s","quiet_s","expiry_s","gap_ms","close_grace_ms","onset_n",
+// "valve_trips_per_h","valve_gap_s","valve_window_s","ledger_gap_s"} or
 // {"reset":true}. Shrinks the windows so device tests fit the sleep budget.
+// The 3.17.0 keys rate_window_s, max_full_starts, summary_pre_s and
+// summary_post_s are refused (400).
 // {"settle":true} (with or without knobs) also ends the current episode
 // after the config is applied: the writer handles every trip queued before
 // the request, cuts an open capture's post window to now (it closes through
-// the normal path), clears the rate limit and latch and publishes the
-// snapshot. The answer waits for that acknowledgement on the slow-request
+// the normal path), ends every code's episode and resets its valve, and
+// publishes the snapshot once the read-back and the stale sweep are done.
+// The answer waits for that acknowledgement on the slow-request
 // worker (bounded; 504 if it does not come), so a capture left open by an
 // earlier test can't absorb the next test's trip.
 // Not persisted: a reboot restores the Kconfig defaults. Answers the config
@@ -3116,16 +3166,28 @@ static esp_err_t fault_capture_config_post_handler(httpd_req_t* req)
         {"keyframe_s", &cfg.keyframe_s, 1, 600},
         {"min_frame_ms", &cfg.min_frame_ms, 0, 10000},
         {"extend_cap_s", &cfg.extend_cap_s, 1, 1800},
-        {"rate_window_s", &cfg.rate_window_s, 1, 86400},
-        {"max_full_starts", &cfg.max_full_starts, 1, 100},
         {"quiet_s", &cfg.quiet_s, 1, 86400},
         {"expiry_s", &cfg.expiry_s, 1, 30 * 86400},
-        {"summary_pre_s", &cfg.summary_pre_s, 1, 600},
-        {"summary_post_s", &cfg.summary_post_s, 1, 600},
         {"gap_ms", &cfg.gap_ms, 1000, 60000},
         {"close_grace_ms", &cfg.close_grace_ms, 0, 60000},
+        {"onset_n", &cfg.onset_n, 1, 10},
+        {"valve_trips_per_h", &cfg.valve_trips_per_h, 1, 10000},
+        {"valve_gap_s", &cfg.valve_gap_s, 1, 86400},
+        {"valve_window_s", &cfg.valve_window_s, 1, 86400},
+        {"ledger_gap_s", &cfg.ledger_gap_s, 1, 3600},
     };
+    // 3.17.0 knobs the retention policy replaced (#449): refused, not ignored.
+    static const char* const kRemoved[] = {"rate_window_s", "max_full_starts", "summary_pre_s", "summary_post_s"};
     const char* error = nullptr;
+    for (const char* r : kRemoved) {
+        if (body && cJSON_GetObjectItem(body, r)) {
+            cJSON_Delete(body);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "%.40s is no longer supported", r);
+            send_json_error(req, "400 Bad Request", msg);
+            return ESP_OK;
+        }
+    }
     for (auto& k : knobs) {
         const cJSON* v = body ? cJSON_GetObjectItem(body, k.key) : nullptr;
         if (!v) continue;
@@ -4260,6 +4322,14 @@ void test_endpoints_register(httpd_handle_t server)
         .user_ctx = NULL
     };
     reg_test_uri(server, &set_demo_field_uri);
+
+    httpd_uri_t set_demo_register_uri = {
+        .uri = "/api/test/set-demo-register",
+        .method = HTTP_POST,
+        .handler = set_demo_register_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &set_demo_register_uri);
 
     httpd_uri_t set_demo_field_options_uri = {
         .uri = "/api/test/set-demo-field",

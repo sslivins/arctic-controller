@@ -316,6 +316,10 @@ void getStatusDescription(char* buffer, size_t buffer_size);
 // Allows testing read-only values (temps, readings, errors, status) via REST API.
 bool setDemoField(const char* field, int32_t value);
 
+// Test hook (#449): write one raw register of the demo image by wire address
+// (MaconImage::set_register). False outside demo mode or the image window.
+bool setDemoRegister(uint16_t addr, uint16_t value);
+
 // Inject (or clear) a fault by its canonical Macon code (opaque to the
 // controller — the arctic-macon library owns the code namespace).
 // Delegates the code -> (register, bit) mapping to the arctic-macon library so

@@ -25,6 +25,7 @@ const char* close_reason_name(uint16_t r) {
         case kCloseSectorCap: return "sector_cap";
         case kCloseReboot: return "reboot";
         case kCloseError: return "error";
+        case kCloseTruncatedNoSpace: return "truncated_no_space";
         default: return "none";
     }
 }
@@ -35,6 +36,8 @@ const char* trip_kind_name(uint8_t k) {
         case kTripExtend: return "extend";
         case kTripMarker: return "marker";
         case kTripSuppressed: return "suppressed";
+        case kSlotTag: return "episode_tag";
+        case kSlotLedger: return "ledger";
         default: return "unknown";
     }
 }
@@ -69,7 +72,7 @@ bool sector_header_live(const SectorHeader& h) {
 
 void seal_descriptor(Descriptor* d) {
     d->magic = kMagicDesc;
-    memset(d->reserved, 0xFF, sizeof(d->reserved));
+    memset(d->reserved, 0xFF, sizeof(d->reserved));   // fmt is the caller's
     d->desc_crc = crc32(d, offsetof(Descriptor, desc_crc));
 }
 
@@ -110,7 +113,6 @@ bool commit_valid(const CommitRecord& c) {
 }
 
 void seal_trip(TripRecord* t) {
-    t->reserved = 0xFFFF;
     t->crc16 = (uint16_t)(crc32(t, 14) & 0xFFFF);
 }
 
@@ -118,6 +120,14 @@ bool trip_valid(const TripRecord& t) {
     return t.kind >= kTripTrigger && t.kind <= kTripSuppressed &&
            t.crc16 == (uint16_t)(crc32(&t, 14) & 0xFFFF);
 }
+
+bool slot_valid(const TripRecord& t) {
+    const bool kind_ok = (t.kind >= kTripTrigger && t.kind <= kTripSuppressed) || t.kind == kSlotTag ||
+                         t.kind == kSlotLedger;
+    return kind_ok && t.crc16 == (uint16_t)(crc32(&t, 14) & 0xFFFF);
+}
+
+void seal_slot(TripRecord* t) { t->crc16 = (uint16_t)(crc32(t, 14) & 0xFFFF); }
 
 bool record_erased(const void* p, size_t n) {
     const uint8_t* b = static_cast<const uint8_t*>(p);

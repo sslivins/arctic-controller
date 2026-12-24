@@ -22,6 +22,13 @@ before a fault to 5 minutes after it. The download is JSON in the
 recording was cut short (power loss, flash error) and holds its verified
 prefix only, and `end.truncated` says the
 stream stopped early. Read-only: nothing on the device changes.
+
+`list` prints one line per capture (its role: onset = one of trips 1-3 of an
+episode, latest = the episode's rolling latest trip, other, or legacy = written
+by 3.17.0) and then one line per episode from the trip ledger (#449), in the
+device's time zone:
+
+    P06  20 trips, first 16:48, last 17:36, captured 1, 2, 3, 20
 """
 
 from __future__ import annotations
@@ -32,6 +39,8 @@ import io
 import json
 import re
 import sys
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BASE = "/api/heatpump/fault-captures"
@@ -130,6 +139,73 @@ def to_csv(doc: dict, catalog: dict[int, Register] | None = None) -> str:
     return buf.getvalue()
 
 
+def _ordinal(cap: dict):
+    """The capture's first trip number (its trigger), or None (legacy)."""
+    for g in cap.get("groups") or []:
+        if g.get("captured"):
+            return min(g["captured"])
+    return None
+
+
+def episodes(captures: list[dict]) -> list[dict]:
+    """Episode ledgers over every capture: trips counted, the trip numbers
+    stored (`captured`), first/last trip time and trips not recorded.
+    3.17.0 captures carry no ledger and are left out."""
+    eps: dict[tuple, dict] = {}
+    for c in captures:
+        for g in c.get("groups") or []:
+            if g.get("legacy") or g.get("episode_id") is None:
+                continue
+            e = eps.setdefault((g["code"], g["episode_id"]), {
+                "code": g["code"], "episode_id": g["episode_id"], "first_unix": g.get("first_unix") or 0,
+                "last_unix": 0, "trips": 0, "not_recorded": 0, "captured": set(), "kept": []})
+            e["kept"].append(c["id"])
+            e["captured"].update(g.get("captured") or [])
+            led = g.get("ledger") or {}
+            e["trips"] = max(e["trips"], led.get("trips", 0), *(g.get("captured") or [0]))
+            e["not_recorded"] = max(e["not_recorded"], led.get("not_recorded", 0))
+            e["last_unix"] = max(e["last_unix"], led.get("last_unix", 0))
+            if g.get("captured") and max(g["captured"]) == e["trips"] and not led.get("last_unix"):
+                e["last_unix"] = max(e["last_unix"], c.get("trip_unix") or 0)
+    out = sorted(eps.values(), key=lambda e: e["episode_id"])
+    for e in out:
+        e["captured"] = sorted(e["captured"])
+    return out
+
+
+def fmt_time(unix: int, now: int, offset_s: int) -> str:
+    """Device-local 24 h time; with the date when not today; `--` unsynced."""
+    if not unix:
+        return "--"
+    tz = timezone(timedelta(seconds=offset_s))
+    t = datetime.fromtimestamp(unix, tz)
+    if t.date() == datetime.fromtimestamp(now, tz).date():
+        return t.strftime("%H:%M")
+    return f"{t.strftime('%b')} {t.day} {t.strftime('%H:%M')}"
+
+
+def episode_line(e: dict, now: int, offset_s: int) -> str:
+    n = e["trips"]
+    line = (f"{e['code']}  {n} trip{'' if n == 1 else 's'}, first {fmt_time(e['first_unix'], now, offset_s)}, "
+            f"last {fmt_time(e['last_unix'], now, offset_s)}, "
+            f"captured {', '.join(str(o) for o in e['captured']) or '--'}")
+    if e["not_recorded"]:
+        line += f", {e['not_recorded']} not recorded"
+    return line
+
+
+def device_offset(s, base: str) -> tuple[int, int]:
+    """(now, UTC offset in seconds) of the device clock; the host's when the
+    device doesn't say."""
+    try:
+        t = get_json(s, f"{base}/api/time", timeout=10)
+        local = datetime.fromisoformat(t["iso"]).replace(tzinfo=timezone.utc).timestamp()
+        return int(t["epoch"]), int(round((local - t["epoch"]) / 60.0)) * 60
+    except Exception:
+        now = int(time.time())
+        return now, int(datetime.fromtimestamp(now).astimezone().utcoffset().total_seconds())
+
+
 def session(key: str):
     import requests
     import urllib3
@@ -189,10 +265,21 @@ def main() -> int:
         caps = listing.get("captures", [])
         print(f"available={listing.get('available')} reason={listing.get('reason')} "
               f"gate={listing.get('gate')} region={listing.get('region')} captures={len(caps)}")
+        now, offset = device_offset(s, base)
         for c in caps:
-            print(f"  {c.get('id')}: {c.get('code')} at {c.get('trip_unix')} ({c.get('kind')}) "
+            o = _ordinal(c)
+            print(f"  {c.get('id')}: {c.get('code')} {c.get('role', 'legacy'):<6} trip {o if o else '--':<3} "
+                  f"at {fmt_time(c.get('trip_unix') or 0, now, offset)} ({c.get('kind')}) "
                   f"frames={c.get('frames')} bytes={c.get('bytes')} complete={c.get('complete')} "
                   f"open={c.get('open')} close={c.get('close_reason')}")
+        eps = episodes(caps)
+        if eps:
+            print("episodes:")
+            for e in eps:
+                print(f"  {episode_line(e, now, offset)}")
+        for u in listing.get("unstored") or []:
+            print(f"  {u['code']}  {u['trips']} trip{'' if u['trips'] == 1 else 's'} not stored "
+                  f"(no space), last {fmt_time(u.get('last_unix') or 0, now, offset)}")
         return 0
 
     ids = [c["id"] for c in listing.get("captures", [])] if a.all else [a.id]

@@ -85,6 +85,7 @@ idf_component_register(
         "fault_capture.cpp"
         "fault_capture_format.cpp"
         "fault_capture_store.cpp"
+        "fault_capture_triggers.cpp"
         "ota_gate.cpp"
         "system_restart.cpp"
         "daily_energy_store.cpp"
