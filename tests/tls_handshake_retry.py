@@ -122,6 +122,21 @@ def report_handshake_retry(what: str) -> None:
         sys.__stdout__.flush()
 
 
+_summary_written = False
+
+
+def terminal_summary(terminalreporter) -> None:
+    """End-of-run line for pytest_terminal_summary. Each suite's top conftest
+    calls it; written once even if two conftests both load."""
+    global _summary_written
+    if HANDSHAKE_RETRIES and not _summary_written:
+        _summary_written = True
+        terminalreporter.write_line(
+            f"{len(HANDSHAKE_RETRIES)} request(s) retried after a TLS handshake "
+            "timeout (see warnings); the controller log names what stalled it.",
+            yellow=True)
+
+
 if requests is not None:
     _orig_increment = _urllib3_retry.Retry.increment
     _orig_send = requests.adapters.HTTPAdapter.send

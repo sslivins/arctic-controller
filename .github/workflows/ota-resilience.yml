@@ -107,6 +107,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      - name: Take the bench lease
+        id: lease
+        # Same host lease and recovery preflight as device-tests and the USB
+        # migration rehearsal (#429): this job reflashes the bench, so it
+        # must not start while other bench work or hand work holds it, or
+        # while an unfinished USB migration has left its backup behind.
+        run: bash .github/scripts/bench_lease.sh take 3600
+
+      - name: No unrecovered USB migration on the bench
+        id: bench_ok
+        run: python3 .github/scripts/migration_backup.py preflight
+
       - name: Download known-good firmware
         uses: actions/download-artifact@v8
         with:
@@ -390,7 +402,7 @@ jobs:
           exit 1
 
       - name: Stop serial capture
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           if [ -n "${SERIAL_CAPTURE_PID:-}" ]; then
             kill "$SERIAL_CAPTURE_PID" 2>/dev/null || true
@@ -401,7 +413,7 @@ jobs:
         # None of the above should provoke a panic. A crash here would mean a
         # malformed or truncated upload can take down a running controller,
         # which is a remote denial of service against every fielded device.
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           set -euo pipefail
           if [ ! -f resilience-serial.log ]; then
@@ -425,7 +437,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Recover the controller if it is not healthy
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           set -uo pipefail
           PROBE_KEY="${ARCTIC_API_KEY:-$RECOVERY_API_KEY}"
@@ -488,3 +500,7 @@ jobs:
           WIFI_SSID: ${{ secrets.MI_WIFI_SSID }}
           WIFI_PASSWORD: ${{ secrets.MI_WIFI_PASSWORD }}
           RECOVERY_API_KEY: ${{ secrets.ARCTIC_API_KEY }}
+
+      - name: Release the bench lease
+        if: always() && steps.lease.outputs.token != ''
+        run: bash .github/scripts/bench_lease.sh release "${{ steps.lease.outputs.token }}"

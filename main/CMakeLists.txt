@@ -80,6 +80,12 @@ idf_component_register(
         "event_json.cpp"
         "history_storage.cpp"
         "telemetry_history.cpp"
+        "telemetry_feed.cpp"
+        "telemetry_sample.cpp"
+        "fault_capture.cpp"
+        "fault_capture_format.cpp"
+        "fault_capture_store.cpp"
+        "ota_gate.cpp"
         "system_restart.cpp"
         "daily_energy_store.cpp"
         "energy_store.cpp"
@@ -202,6 +208,11 @@ add_dependencies(${COMPONENT_LIB} web_assets)
 # The boot animation does per-pixel compositing every frame; -O2 is ~15%
 # faster than the project-wide -Os there.
 set_source_files_properties(startup_anim.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+# Fault capture runs on the telemetry writer's 4 KiB internal stack: no
+# function there may put more than 1 KiB on it (a by-value Op, ~4 KiB, once
+# overflowed it). Big buffers live in the PSRAM arena.
+set_source_files_properties(fault_capture.cpp fault_capture_format.cpp fault_capture_store.cpp
+    PROPERTIES COMPILE_OPTIONS "-Werror=frame-larger-than=1024")
 
 # Bake a per-build fingerprint into the firmware so CI can verify, after an OTA,
 # that the device is actually running THE BUILD UNDER TEST and did not silently

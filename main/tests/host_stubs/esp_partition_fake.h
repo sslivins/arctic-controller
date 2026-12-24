@@ -32,9 +32,12 @@ namespace flash_fake {
 // (0xff). Replaces any partition already registered under `label`.
 void install(const std::string &label, uint8_t subtype, uint32_t size);
 
-// The production layout: a 2 MB "history" partition, subtype 0x40, matching
-// partitions.csv. Use this unless a test is specifically about sizing.
+// The legacy layout every unit shipped with before 3.17: a 2 MB "history"
+// partition, subtype 0x40 (geometry "legacy_2m": no capture region).
 void install_history_partition();
+// The current partitions.csv layout: a 0x6F0000 "history" partition with the
+// event journal, the telemetry ring and the fault-capture region.
+void install_current_history_partition();
 
 // Drop all partitions and clear every counter and injected fault.
 void reset();

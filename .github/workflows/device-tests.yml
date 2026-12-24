@@ -104,20 +104,42 @@ jobs:
           # same-repo run (head_repository_id == this repo) so a fork PR can never
           # inject a forged "already validated" attestation.
           gh api "repos/${{ github.repository }}/actions/artifacts?name=${ARTIFACT_NAME}&per_page=100" > arts.json
-          SEL=$(jq -c --argjson repo "${REPO_ID}" '
+          RUNS=$(jq -r --argjson repo "${REPO_ID}" '
             [ .artifacts[]
               | select(.expired == false)
               | select(.workflow_run.head_repository_id == $repo) ]
-            | sort_by(.created_at) | last // empty' arts.json)
-          if [ -z "$SEL" ]; then
+            | sort_by(.created_at) | reverse | .[].workflow_run.id' arts.json)
+          if [ -z "$RUNS" ]; then
             echo "dedup=false" >> "$GITHUB_OUTPUT"
             echo "No prior same-repo validation for this tree — running the physical suite."
             exit 0
           fi
-          RUN_ID=$(echo "$SEL" | jq -r '.workflow_run.id')
-          echo "dedup=true" >> "$GITHUB_OUTPUT"
-          echo "source_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
-          echo "Tree already validated by run ${RUN_ID}; reusing its attestation and skipping the physical suite."
+          # A tree match is not enough: the field baseline may have moved since
+          # the evidence was made (a release from the transition's `from` to
+          # `expected`), and the reuse job would then reject it after the
+          # hardware suite was already skipped. Check each candidate, newest
+          # first, against the latest release's table now, and dedup only on one
+          # that reuse will accept. reuse-attestation repeats the check (races).
+          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          rm -rf /tmp/field && mkdir -p /tmp/field
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern partition-table.bin --dir /tmp/field
+          for RUN_ID in $RUNS; do
+            rm -rf prior && mkdir prior
+            if ! gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n "$ARTIFACT_NAME" -D prior; then
+              echo "Run ${RUN_ID}: attestation could not be downloaded; skipping it."
+              continue
+            fi
+            if python3 tools/partition_gate.py check-attestation --attestation prior/release-attestation.json \
+                 --baseline-table /tmp/field/partition-table.bin --tree-sha "$(git rev-parse 'HEAD^{tree}')"; then
+              echo "dedup=true" >> "$GITHUB_OUTPUT"
+              echo "source_run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+              echo "Tree already validated by run ${RUN_ID} for the ${TAG} baseline; reusing its attestation and skipping the physical suite."
+              exit 0
+            fi
+            echo "Run ${RUN_ID}: its attestation does not cover the ${TAG} baseline; not reusable."
+          done
+          echo "dedup=false" >> "$GITHUB_OUTPUT"
+          echo "No prior validation of this tree covers the current field baseline (${TAG}) — running the physical suite."
 
       - name: Normalize the dedup decision
         id: normalize
@@ -155,6 +177,8 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.dedup != 'true'
     runs-on: ubuntu-latest
+    outputs:
+      app_sha: ${{ steps.stage.outputs.app_sha }}
     permissions:
       # contents:write is needed only on the nightly (schedule) run to publish
       # the build-under-test to the ci-nightly prerelease for the /api/ota/update
@@ -212,42 +236,34 @@ jobs:
           fi
           echo "OK: CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y in compiled firmware"
 
-      - name: Partition table must match the field (latest release)
-        # An OTA only replaces the app. The partition table a device shipped
-        # with is the one it keeps for life, so a build that needs a different
-        # table can never reach the fleet, and one that assumes it has it would
-        # misbehave on every fielded unit. That makes any change here an
-        # immediate, unconditional failure, not a reason to fall back to USB.
-        #
-        # Compares the built binary rather than diffing partitions.csv, so a
-        # change made through sdkconfig (flash size, custom table filename) is
-        # caught too. The table's flash offset is not part of the binary, so it
-        # is pinned separately. Future space is already reserved in the
-        # "reserved" partition precisely so this never needs to change.
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Partition table must be the approved one
+        # An OTA only replaces the app; a unit keeps its partition table until
+        # it is migrated over USB. So the table is pinned: the built binary
+        # must be tests/partition_table/manifest.json `expected`, at 0x8000 on
+        # 16MB flash. A change through partitions.csv or sdkconfig (custom
+        # table, flash size) fails here. Changing the table means a new
+        # `expected` plus an approved {from,to} transition (docs/usb-migration.md),
+        # and the device job then proves both paths: OTA onto the old table
+        # (degraded) and the USB migration onto the new one.
         run: |
           set -euo pipefail
-          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
-          rm -rf /tmp/field && mkdir -p /tmp/field
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern partition-table.bin --dir /tmp/field
-          if ! grep -q '^#define CONFIG_PARTITION_TABLE_OFFSET 0x8000$' build/config/sdkconfig.h; then
-            echo "::error::CONFIG_PARTITION_TABLE_OFFSET is no longer 0x8000. Fielded devices have their table at 0x8000 and can never move it."
-            exit 1
-          fi
-          if ! cmp -s build/partition_table/partition-table.bin /tmp/field/partition-table.bin; then
-            echo "::error::The partition table differs from the one in $TAG. Fielded devices can never receive a new partition table over the air, so this build cannot ship."
-            git fetch -q --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null \
-              && git --no-pager diff "$TAG" HEAD -- partitions.csv || true
-            exit 1
-          fi
-          echo "OK: partition table is byte-identical to $TAG"
+          python3 tools/partition_gate.py build \
+            --table build/partition_table/partition-table.bin \
+            --sdkconfig-h build/config/sdkconfig.h
 
       - name: Stage build fingerprint for device job
         # build/ is created by the ESP-IDF Docker container as root, so a plain
         # cp is denied; use sudo (GitHub-hosted runner has passwordless sudo).
-        run: sudo cp build_sha.txt build/build_sha.txt
+        # The app checksum is taken here, on the hosted runner that built it,
+        # so the device job can prove the artifact it downloaded (and hands to
+        # the USB migration) is byte-identical to what was built.
+        id: stage
+        run: |
+          set -euo pipefail
+          sudo cp build_sha.txt build/build_sha.txt
+          APP_SHA=$(sha256sum build/arctic_controller.bin | cut -d' ' -f1)
+          echo "$APP_SHA  arctic_controller.bin" | sudo tee build/arctic_controller.bin.sha256
+          echo "app_sha=$APP_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Upload firmware + flash metadata
         uses: actions/upload-artifact@v7
@@ -257,6 +273,7 @@ jobs:
             build/arctic_controller.bin
             build/arctic_controller.elf
             build/build_sha.txt
+            build/arctic_controller.bin.sha256
             build/bootloader/bootloader.bin
             build/partition_table/partition-table.bin
             build/ota_data_initial.bin
@@ -298,6 +315,9 @@ jobs:
       coredump: ${{ steps.coredump_after.outputs.found == 'true' || steps.coredump_before.outputs.found == 'true' }}
     env:
       ARCTIC_URL: http://arctic-controller-ghr.mi
+      # The build under test, for tests that need the image itself
+      # (tests/device/test_fault_capture.py OTAs it to prove the commit hold).
+      ARCTIC_FIRMWARE_BIN: ${{ github.workspace }}/build/arctic_controller.bin
 
     steps:
       - name: Checkout code
@@ -306,11 +326,39 @@ jobs:
           # Hostside source checks in tests/api read components/tschart.
           submodules: 'recursive'
 
+      - name: Take the bench lease
+        id: lease
+        # One job on the bench at a time, across workflows (device-tests,
+        # usb-migration-rehearsal) and hand work on the runner host. See
+        # .github/scripts/bench_lease.sh for why this is not a shared
+        # concurrency group.
+        run: bash .github/scripts/bench_lease.sh take 3600
+
+      - name: No unrecovered USB migration on the bench
+        id: bench_ok
+        # A failed or cancelled migration keeps its backup on the runner
+        # (.github/scripts/migration_backup.py); nothing destructive runs
+        # until someone has recovered the bench and removed it.
+        run: python3 .github/scripts/migration_backup.py preflight
+
       - name: Download firmware
         uses: actions/download-artifact@v8
         with:
           name: firmware
           path: build/
+
+      - name: The downloaded app is the one that was built
+        env:
+          BUILT_APP_SHA: ${{ needs.device-firmware-build.outputs.app_sha }}
+        run: |
+          set -euo pipefail
+          GOT=$(sha256sum build/arctic_controller.bin | cut -d' ' -f1)
+          if [ -z "$BUILT_APP_SHA" ] || [ "$GOT" != "$BUILT_APP_SHA" ] \
+             || [ "$(cut -d' ' -f1 build/arctic_controller.bin.sha256)" != "$BUILT_APP_SHA" ]; then
+            echo "::error::build/arctic_controller.bin ($GOT) is not the image the build job produced (${BUILT_APP_SHA:-<none>})"
+            exit 1
+          fi
+          echo "OK: app $GOT"
 
       - name: Set up Python environment
         run: |
@@ -348,6 +396,24 @@ jobs:
           fi
         env:
           CONTROLLER_USB_SERIAL: ${{ secrets.CONTROLLER_USB_SERIAL }}
+
+      - name: Resolve the field baseline and the partition-table mode
+        # The latest release is what the field runs. Its table decides the
+        # mode: "same" (it is this tree's table) or "migrate" (it is an
+        # approved transition's `from`: the run proves the OTA onto the old
+        # table, then the USB migration). Any other table fails the run.
+        id: field_baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          rm -rf /tmp/field && mkdir -p /tmp/field
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern partition-table.bin --dir /tmp/field
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          python3 tools/partition_gate.py mode --latest /tmp/field/partition-table.bin
+          echo "target_digest=$(sha256sum build/partition_table/partition-table.bin | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Install the latest release on a wiped device (USB)
         # Field devices update FROM the current release, so that is where every
@@ -397,10 +463,14 @@ jobs:
             exit 1
           fi
 
-          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          TAG="${{ steps.field_baseline.outputs.tag }}"
           VERSION="${TAG#v}"
           rm -rf /tmp/baseline && mkdir -p /tmp/baseline
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.bin' --dir /tmp/baseline
+          if [ "$(sha256sum /tmp/baseline/partition-table.bin | cut -d' ' -f1)" != "${{ steps.field_baseline.outputs.digest }}" ]; then
+            echo "::error::$TAG's partition table changed between steps."
+            exit 1
+          fi
           bash .github/scripts/gen_bench_nvs.sh /tmp/baseline/nvs.bin
           ls -l /tmp/baseline
 
@@ -711,7 +781,7 @@ jobs:
       - name: Stop OTA-window serial capture
         # Must run even when the OTA failed — that is precisely when the log is
         # worth having — and must complete before anything touches the USB port.
-        if: always() && steps.ota_serial.outcome == 'success'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.ota_serial.outcome == 'success'
         run: |
           if [ -n "${OTA_SERIAL_PID:-}" ]; then
             kill "$OTA_SERIAL_PID" 2>/dev/null || true
@@ -1133,6 +1203,131 @@ jobs:
                 f"({'OTA' if ota_ok else 'USB fallback'} path)")
           PY
 
+      - name: Partition-table OTA proof
+        # The OTA'd build must run on the table the field has. In "migrate"
+        # mode that is the old table: the build reports it (partitions match
+        # the release's table, history geometry legacy_2m) and keeps fault
+        # capture off with reason partition_table. In "same" mode it is the
+        # approved table (the partitions the firmware reports must equal the
+        # built table entry for entry). Only an OTA run counts; the USB
+        # fallback writes the new table itself and proves nothing about the
+        # field.
+        id: pt_ota_proof
+        if: steps.ota_flash.outcome == 'success'
+        env:
+          PT_MODE: ${{ steps.field_baseline.outputs.mode }}
+        run: |
+          set -euo pipefail
+          INFO=$(curl -s --connect-timeout 5 --max-time 15 -H "X-API-Key: ${ARCTIC_API_KEY}" "$ARCTIC_URL/api/info")
+          OTA=$(curl -s --connect-timeout 5 --max-time 15 -H "X-API-Key: ${ARCTIC_API_KEY}" "$ARCTIC_URL/api/ota/status")
+          # The baseline install erased the flash and booted ota_0, so a real
+          # OTA runs from ota_1; this build, committed.
+          python3 tools/partition_gate.py ota-proof --mode "$PT_MODE" \
+            --baseline-table /tmp/baseline/partition-table.bin --info-json "$INFO" \
+            --ota-status-json "$OTA" --running ota_1 --build-sha "$(cat build/build_sha.txt)"
+          # The release's own data is still there before the USB step, so the
+          # erase below is observable (events gone, telemetry restarts).
+          EV=$(curl -s --max-time 15 -H "X-API-Key: ${ARCTIC_API_KEY}" "$ARCTIC_URL/api/events?limit=1" \
+               | python3 -c 'import sys,json; print(json.load(sys.stdin)["total"])')
+          TH=$(curl -s --max-time 15 -H "X-API-Key: ${ARCTIC_API_KEY}" "$ARCTIC_URL/api/heatpump/temperature-history" \
+               | python3 -c 'import sys,json; print(len(json.load(sys.stdin).get("samples") or []))')
+          echo "events=$EV telemetry_samples=$TH"
+          if [ "$EV" -lt 1 ] || [ "$TH" -lt 1 ]; then
+            echo "::error::the release's seeded events/telemetry are missing before the migration"
+            exit 1
+          fi
+
+      - name: USB partition-table migration
+        # "migrate" mode only: after the OTA proof, move the bench to the
+        # approved table the way a field unit is moved (tools/usb_migrate.py,
+        # docs/usb-migration.md): verified full backup, history erased, new
+        # table + otadata + this build's app written, NVS and the bootloader
+        # proven unchanged. The backup holds credentials: it stays on the
+        # runner in a 0700 directory keyed to this run and is never uploaded
+        # (only hashes are). It is deleted once the bench is verified; a
+        # failed or cancelled run restores from it or keeps it
+        # (.github/scripts/migration_backup.py finish).
+        id: pt_migration
+        if: steps.field_baseline.outputs.mode == 'migrate' && steps.pt_ota_proof.outcome == 'success'
+        env:
+          CONTROLLER_USB_SERIAL: ${{ secrets.CONTROLLER_USB_SERIAL }}
+          APP_SHA: ${{ needs.device-firmware-build.outputs.app_sha }}
+          MIGRATION_ID: ${{ steps.field_baseline.outputs.migration_id }}
+        run: |
+          set -euo pipefail
+          MIG=$(python3 .github/scripts/migration_backup.py path)
+          echo "MIG_DIR=$MIG" >> "$GITHUB_ENV"
+          mkdir -p partition-migration
+          # NVS fixtures, read through the API before the USB step: a paired
+          # HA client whose token must keep working, the 8443 identity
+          # certificate, TLS status, settings; plus the events the erase must
+          # remove. The token stays in the 0700 directory.
+          python3 tests/upgrade/nvs_fixture.py issue --secret-file "$MIG/ha_token"
+          python3 tests/upgrade/nvs_fixture.py capture --secret-file "$MIG/ha_token" \
+            --out "$MIG/nvs-before.json"
+          if [ -n "${SERIAL_CAPTURE_PID:-}" ] && kill -0 "$SERIAL_CAPTURE_PID" 2>/dev/null; then
+            kill "$SERIAL_CAPTURE_PID"; wait "$SERIAL_CAPTURE_PID" || true
+          fi
+          # Nothing else may hold the port while esptool writes the flash.
+          for _ in $(seq 1 10); do fuser -s "$CONTROLLER_PORT" 2>/dev/null || break; sleep 1; done
+          if fuser -s "$CONTROLLER_PORT" 2>/dev/null; then
+            echo "::error::$CONTROLLER_PORT is still open: $(fuser -v "$CONTROLLER_PORT" 2>&1 | tail -n +2)"
+            exit 1
+          fi
+          MAC=$(esptool.py --port "$CONTROLLER_PORT" --chip esp32p4 --before default_reset --after no_reset read_mac \
+                | grep -oiE 'MAC: *([0-9a-f]{2}:){5}[0-9a-f]{2}' | head -1 | awk '{print $2}')
+          [ -n "$MAC" ] || { echo "::error::could not read the controller MAC"; exit 1; }
+          python3 tools/usb_migrate.py migrate --port "$CONTROLLER_PORT" --expect-mac "$MAC" \
+            --source artifact --dir build --expect-app-sha "$APP_SHA" \
+            --transition "$MIGRATION_ID" --backup-dir "$MIG/backup" \
+            --result partition-migration/result.json
+          # capture_serial.py appends, so the post-migration boot lands in the
+          # same controller-serial.log the crash/heap gates scan.
+          echo "--- usb partition-table migration done $(date -u +%FT%TZ) ---" >> controller-serial.log
+          python .github/scripts/capture_serial.py --usb-serial "$CONTROLLER_USB_SERIAL" \
+            --output controller-serial.log &
+          echo "SERIAL_CAPTURE_PID=$!" >> "$GITHUB_ENV"
+          # Same NVS, so the same Wi-Fi, credentials and API key. Ready only on
+          # positive evidence: this build from ota_0, nothing to commit, the
+          # approved table, and the capture scan finished and recording.
+          BUILD_SHA=$(cat build/build_sha.txt)
+          gate() {
+            python3 tools/partition_gate.py migrated --info-json "$INFO" \
+              --table build/partition_table/partition-table.bin \
+              --ota-status-json "$OTA" --running ota_0 --build-sha "$BUILD_SHA"
+          }
+          deadline=$((SECONDS + 240)); INFO=""; OTA=""
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            INFO=$(curl -s --connect-timeout 2 --max-time 5 -H "X-API-Key: ${ARCTIC_API_KEY}" "$ARCTIC_URL/api/info" 2>/dev/null) || INFO=""
+            OTA=$(curl -s --connect-timeout 2 --max-time 5 -H "X-API-Key: ${ARCTIC_API_KEY}" "$ARCTIC_URL/api/ota/status" 2>/dev/null) || OTA=""
+            gate >/dev/null 2>&1 && break
+            sleep 3
+          done
+          gate | tee partition-migration/after.txt
+          # NVS kept (same HA client and token, certificate, settings),
+          # history erased (no pre-USB event), telemetry recording again.
+          python3 tests/upgrade/nvs_fixture.py check --before "$MIG/nvs-before.json" \
+            --secret-file "$MIG/ha_token" --expect migrated \
+            --out partition-migration/continuity.json
+          python3 tests/upgrade/nvs_fixture.py cleanup --secret-file "$MIG/ha_token"
+          python3 .github/scripts/migration_backup.py done --dir "$MIG"
+
+      - name: Release or keep the migration backup
+        # Deleted only if the migration was verified above, or nothing was
+        # written; an interrupted migration is restored and verified first;
+        # otherwise the backup stays on the runner and this step fails, so
+        # the next run's preflight blocks until the bench is recovered.
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && env.MIG_DIR != ''
+        run: python3 .github/scripts/migration_backup.py finish --dir "$MIG_DIR" --port "$CONTROLLER_PORT"
+
+      - name: Upload migration hashes
+        if: always() && steps.pt_migration.outcome != 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: partition-migration
+          path: partition-migration/
+          retention-days: 30
+
       - name: Collect and clear any core dump from before the tests
         # The baseline install erases the whole flash, so a dump found here was
         # left by a crash during this run, before the suites: in the release
@@ -1281,7 +1476,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
 
       - name: Restore RS-485 bench baseline
-        if: always() && steps.rs485_tests.outcome != 'skipped'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.rs485_tests.outcome != 'skipped'
         # Safety net if the suite died before its own teardown: simulator idle
         # with no faults and no lease, controller back in demo mode.
         run: |
@@ -1314,7 +1509,7 @@ jobs:
 
       - name: Run Wi-Fi recovery tests (UniFi kick / block)
         id: wifi_tests
-        if: always() && steps.ui_tests.outcome != 'skipped'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.ui_tests.outcome != 'skipped'
         # Runs after every other suite: it knocks the bench controller off
         # Wi-Fi through the UniFi controller (one kick, one 75 s block) and
         # checks it reconnects on its own, counts the drops and logs
@@ -1336,11 +1531,11 @@ jobs:
         # if the controller is not in HTTPS mode by then (test_https.py puts
         # the certificate back after its own round trip).
         id: tls_revert
-        if: always() && steps.tls_transition.outcome == 'success'
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success' && steps.tls_transition.outcome == 'success'
         run: python .github/scripts/tls_mode.py to-http
 
       - name: Reset device to baseline TLS/auth state
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           # Safety net for finding F-12 (shared TLS/auth state across suites):
           # regardless of how the steps above exited, force the device back to
@@ -1395,7 +1590,7 @@ jobs:
         # dump before the reboot. The coredump-decode job turns it into a
         # backtrace for every task.
         id: coredump_after
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           set +e -uo pipefail
           mkdir -p coredump
@@ -1414,7 +1609,7 @@ jobs:
           retention-days: 14
 
       - name: Stop controller serial capture
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           if [ -n "${SERIAL_CAPTURE_PID:-}" ] && kill -0 "$SERIAL_CAPTURE_PID" 2>/dev/null; then
             kill "$SERIAL_CAPTURE_PID"
@@ -1433,7 +1628,9 @@ jobs:
           retention-days: 14
 
       - name: Assert serial capture produced usable output
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
+        env:
+          PT_MIGRATION_OUTCOME: ${{ steps.pt_migration.outcome }}
         run: |
           # The crash gate ("Detect firmware crashes on device") and the httpd
           # handler-registration gate below both draw their verdict from
@@ -1469,9 +1666,27 @@ jobs:
             exit 1
           fi
           echo "OK: serial capture produced ${REAL} lines of real device output."
+          # After a USB migration the capture restarts on the migrated unit;
+          # pre-migration output must not satisfy the check for that part.
+          MARK='^--- usb partition-table migration done '
+          # A migration that succeeded must have left its marker; without it the
+          # post-migration boot cannot be told apart from pre-migration output.
+          if [ "${PT_MIGRATION_OUTCOME:-}" = "success" ] && ! grep -qE "$MARK" controller-serial.log; then
+            echo "::error title=No USB migration marker::the USB migration step succeeded but controller-serial.log has no migration marker, so the migrated unit's serial output cannot be identified."
+            exit 1
+          fi
+          if grep -qE "$MARK" controller-serial.log; then
+            POST=$(awk -v m="$MARK" 'found {print} $0 ~ m {found=1}' controller-serial.log \
+                   | grep -vE '^--- .* ---$' | grep -cE '[^[:space:]]' || true)
+            if [ "${POST:-0}" -eq 0 ]; then
+              echo "::error title=No serial output after the USB migration::controller-serial.log has no device output after the migration marker, so the crash/handler gates saw nothing from the migrated unit."
+              exit 1
+            fi
+            echo "OK: ${POST} lines of device output after the USB migration."
+          fi
 
       - name: Assert no httpd handler-registration failures
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         run: |
           # Catch httpd URI-handler table overflow early. When the handler
           # table fills up, httpd_register_uri_handler silently drops the tail
@@ -1493,7 +1708,7 @@ jobs:
           echo "OK: no httpd URI-handler registration failures in serial log."
 
       - name: Check internal heap headroom
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         # Internal (non-PSRAM) RAM is the controller's scarcest resource:
         # steady-state free internal heap is ~30-40 KB, while PSRAM sits at
         # ~23 MB. That asymmetry is what makes this failure mode deceptive -- a
@@ -1531,7 +1746,7 @@ jobs:
           bash .github/scripts/scan_heap_floor.sh controller-serial.log "$HEAP_FLOOR_BYTES"
 
       - name: Report web server stalls
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         # main/httpd_watch.cpp logs "Web server thread stuck" with a task
         # snapshot when the active web server stops answering for 3 s or more
         # (outside OTA uploads). Not a failure on its own -- the tests decide
@@ -1547,7 +1762,7 @@ jobs:
           fi
 
       - name: Report UI thread stalls
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         # main/ui_watch.cpp logs "UI thread stuck" when the LVGL thread stops
         # for 2 s or more, with a task snapshot, the holders of the shared
         # locks and the UI thread's code addresses (decode them with
@@ -1563,7 +1778,7 @@ jobs:
           fi
 
       - name: Detect firmware crashes on device
-        if: always()
+        if: always() && steps.lease.outcome == 'success' && steps.bench_ok.outcome == 'success'
         # Distinguish a *crash* reboot from an *intentional* reboot (OTA /
         # cert-swap / settings tests call esp_restart(), recorded by the
         # bootloader as a clean SW_CPU_RESET). The ONLY trustworthy crash
@@ -1882,6 +2097,8 @@ jobs:
           steps.web_tests.outcome == 'success' &&
           steps.rs485_tests.outcome == 'success' &&
           steps.upgrade_compare.outcome == 'success' &&
+          steps.pt_ota_proof.outcome == 'success' &&
+          (steps.field_baseline.outputs.mode == 'same' || steps.pt_migration.outcome == 'success') &&
           (
             (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
             github.event_name == 'merge_group' ||
@@ -1901,8 +2118,28 @@ jobs:
           WEB_OUTCOME: ${{ steps.web_tests.outcome }}
           RS485_OUTCOME: ${{ steps.rs485_tests.outcome }}
           UPGRADE_OUTCOME: ${{ steps.upgrade_compare.outcome }}
+          PT_MODE: ${{ steps.field_baseline.outputs.mode }}
+          PT_BASELINE_TAG: ${{ steps.field_baseline.outputs.tag }}
+          PT_BASELINE_DIGEST: ${{ steps.field_baseline.outputs.digest }}
+          PT_TARGET_DIGEST: ${{ steps.field_baseline.outputs.target_digest }}
+          PT_MIGRATION_ID: ${{ steps.field_baseline.outputs.migration_id }}
+          PT_OTA_OK: ${{ steps.pt_ota_proof.outcome == 'success' }}
+          PT_MIGRATION_OUTCOME: ${{ steps.pt_migration.outcome }}
+          PT_FALLBACK_USED: ${{ steps.ota_flash.outcome == 'failure' }}
         run: |
           set -euo pipefail
+          # Partition-table block (#429): which table the field had, which one
+          # this build needs and how the bench got there. create-release.yml
+          # and the reuse path re-check it against the manifest.
+          if [ "$PT_MODE" = "migrate" ]; then
+            [ "$PT_MIGRATION_OUTCOME" = "success" ] && PT_MIGRATION_OK=true || PT_MIGRATION_OK=false
+          else
+            PT_MIGRATION_OK=skipped
+          fi
+          python3 tools/partition_gate.py attest --mode "$PT_MODE" --baseline-tag "$PT_BASELINE_TAG" \
+            --baseline-digest "$PT_BASELINE_DIGEST" --target-digest "$PT_TARGET_DIGEST" \
+            --ota-ok "$PT_OTA_OK" --migration-ok "$PT_MIGRATION_OK" --fallback-used "$PT_FALLBACK_USED" \
+            --migration-id "$PT_MIGRATION_ID" > partition-table-block.json
           # Authoritative record that this exact main SHA passed the physical
           # device suite. create-release.yml consumes this instead of re-running
           # the ~40-minute hardware suite.
@@ -1935,6 +2172,7 @@ jobs:
                   "sha256": os.environ["FW_DIGEST"],
                   "test_endpoints_enabled": True,
               },
+              "partition_table": json.load(open("partition-table-block.json", encoding="utf-8")),
               "environment": {
                   "esp_idf_version": os.environ["ESP_IDF_VERSION"],
                   "target": "esp32p4",
@@ -1948,6 +2186,8 @@ jobs:
               json.dump(attestation, fh, indent=2, sort_keys=True)
           print(json.dumps(attestation, indent=2, sort_keys=True))
           PY
+          python3 tools/partition_gate.py check-attestation --attestation release-attestation.json \
+            --baseline-table /tmp/field/partition-table.bin --built-digest "$PT_TARGET_DIGEST"
 
       - name: Upload release validation attestation
         if: steps.attestation.outcome == 'success' && github.event_name == 'push'
@@ -1984,6 +2224,10 @@ jobs:
           fi
           echo "All test suites passed"
 
+      - name: Release the bench lease
+        if: always() && steps.lease.outputs.token != ''
+        run: bash .github/scripts/bench_lease.sh release "${{ steps.lease.outputs.token }}"
+
   # On a dedup hit (push to main whose tree an earlier same-repo run already
   # validated) re-emit that validation attestation under the new commit SHA, so
   # create-release.yml finds a successful push run with release-attestation-<sha>
@@ -1997,6 +2241,8 @@ jobs:
       contents: read
       actions: read
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
       - name: Download prior tree attestation
         uses: actions/download-artifact@v8
         with:
@@ -2010,6 +2256,7 @@ jobs:
           TREE_SHA: ${{ needs.preflight.outputs.tree_sha }}
           SOURCE_RUN_ID: ${{ needs.preflight.outputs.source_run_id }}
           RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -2038,6 +2285,14 @@ jobs:
               json.dump(att, fh, indent=2, sort_keys=True)
           print(json.dumps(att, indent=2, sort_keys=True))
           PY
+          # The same tree has the same manifest, but the field baseline may
+          # have moved since the evidence was made (a release in between), so
+          # the block is checked against the latest release's table as it is
+          # now: migrate evidence does not cover a "same" baseline.
+          TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern partition-table.bin --dir /tmp/field
+          python3 tools/partition_gate.py check-attestation --attestation release-attestation.json \
+            --baseline-table /tmp/field/partition-table.bin --tree-sha "$TREE_SHA"
       - name: Upload release validation attestation
         uses: actions/upload-artifact@v7
         with:

@@ -41,6 +41,9 @@ EXCLUDED_DIR_PARTS = set()
 # never shipped.
 EXCLUDED_FILES = {
     "test_advanced_params.cpp",
+    # Host fixture (#429): feeds the unit's two read windows, as the master
+    # polls them, through a real MaconImage, so it has to name the windows.
+    "test_telemetry_feed.cpp",
 }
 # Generated font / image blobs — huge and never contain protocol knowledge.
 EXCLUDED_DIR_PARTS |= {"fonts"}

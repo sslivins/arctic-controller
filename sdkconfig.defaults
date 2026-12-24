@@ -88,6 +88,12 @@ CONFIG_TEST_ENDPOINTS=n
 # so an sdkconfig regeneration can never fall back to passive LISTEN, which
 # never polls the heat pump (regressed silently in the IDF v6.1 migration).
 CONFIG_ARCTIC_TUYA_MASTER=y
+# Fault capture (#429): 5 min before / 5 min after a trip, one frame per
+# register image refresh (>= 1 s apart), a keyframe every 60 s.
+CONFIG_ARCTIC_FAULT_CAPTURE_PRE_S=300
+CONFIG_ARCTIC_FAULT_CAPTURE_POST_S=300
+CONFIG_ARCTIC_FAULT_CAPTURE_MIN_FRAME_MS=1000
+CONFIG_ARCTIC_FAULT_CAPTURE_KEYFRAME_S=60
 
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_200M=y
@@ -224,7 +230,15 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
 
 # HTTPS server (TLS on port 443)
 CONFIG_ESP_HTTPS_SERVER_ENABLE=y
-
+# No esp_event posts from the web servers (#429 review, blocker 9). With
+# these on, every httpd_ssl_send (and HTTP header/chunk send, recv, connect
+# and close) calls esp_event_post with a 2000 ms wait for a full default
+# event queue: a send could block 2 s outside its socket timeout and the
+# fault-capture download's preemption budget. Nothing registers for
+# ESP_HTTP_SERVER_EVENT or ESP_HTTPS_SERVER_EVENT; api_server.cpp fails the
+# build if either comes back on.
+# CONFIG_HTTPD_ENABLE_EVENTS is not set
+# CONFIG_ESP_HTTPS_SERVER_EVENTS is not set
 # OTA Rollback Protection
 # When enabled, after an OTA update the bootloader marks the new partition as
 # ESP_OTA_IMG_PENDING_VERIFY.  The firmware must call esp_ota_mark_app_valid()

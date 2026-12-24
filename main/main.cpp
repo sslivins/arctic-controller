@@ -57,6 +57,7 @@
 #include "wifi_supervisor.h"
 #include "wifi_roam.h"
 #include "telemetry_history.h"
+#include "fault_capture.h"
 #include "ui_common.h"
 #include "log_buffer.h"
 #include "log_persist.h"
@@ -457,6 +458,10 @@ extern "C" void app_main(void)
         }
 #endif
     }
+
+    // Fault capture (#429): PSRAM ring + store; flash work runs on the
+    // telemetry recorder task started next.
+    fault_capture::init();
 
     esp_err_t telemetry_ret = telemetry_history_init();
     if (telemetry_ret != ESP_OK) {

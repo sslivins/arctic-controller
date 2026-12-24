@@ -27,19 +27,39 @@ static constexpr uint16_t RECORD_KIND_UPSERT = 1;
 static constexpr uint32_t BANK_COMMITTED = 0;
 static constexpr size_t TELEMETRY_REGION_OFFSET = HISTORY_EVENT_REGION_SIZE;
 static constexpr size_t TELEMETRY_SECTOR_HEADER_SIZE = 32;
-// Format 2 (current, the only one written) and format 1 (still read, so the
-// journal survives the upgrade; it ages out as the ring wraps).
-static constexpr size_t TELEMETRY_RECORD_SIZE = 40;
+// Format 3 (current, the only one written), plus formats 2 and 1, still read
+// so the journal survives the upgrade; they age out as the ring wraps.
+static constexpr size_t TELEMETRY_RECORD_SIZE = HISTORY_TELEMETRY_RECORD_SIZE;
 static constexpr size_t TELEMETRY_RECORDS_PER_SECTOR =
     (FLASH_SECTOR_SIZE - TELEMETRY_SECTOR_HEADER_SIZE) / TELEMETRY_RECORD_SIZE;
+static constexpr size_t TELEMETRY_V2_RECORD_SIZE = 40;
+static constexpr size_t TELEMETRY_V2_RECORDS_PER_SECTOR =
+    (FLASH_SECTOR_SIZE - TELEMETRY_SECTOR_HEADER_SIZE) / TELEMETRY_V2_RECORD_SIZE;
 static constexpr size_t TELEMETRY_V1_RECORD_SIZE = 32;
 static constexpr size_t TELEMETRY_V1_RECORDS_PER_SECTOR =
     (FLASH_SECTOR_SIZE - TELEMETRY_SECTOR_HEADER_SIZE) / TELEMETRY_V1_RECORD_SIZE;
 static constexpr uint32_t TELEMETRY_SECTOR_MAGIC = 0x48545331;  // HTS1
 static constexpr uint32_t TELEMETRY_V1_RECORD_MAGIC = 0x48545231;  // HTR1
-static constexpr uint16_t TELEMETRY_FORMAT_VERSION = 2;
+static constexpr uint16_t TELEMETRY_FORMAT_VERSION = 3;
+static constexpr uint16_t TELEMETRY_V2_FORMAT_VERSION = 2;
 static constexpr uint16_t TELEMETRY_V1_FORMAT_VERSION = 1;
 static constexpr uint32_t TELEMETRY_COMMITTED = 0;
+static_assert(TELEMETRY_RECORDS_PER_SECTOR == HISTORY_TELEMETRY_RECORDS_PER_SECTOR,
+              "header and source agree on the record layout");
+static_assert(TELEMETRY_RECORDS_PER_SECTOR == 63, "format 3 holds 63 records per sector");
+static_assert(TELEMETRY_RECORDS_PER_SECTOR * TELEMETRY_RECORD_SIZE +
+                  TELEMETRY_SECTOR_HEADER_SIZE <= FLASH_SECTOR_SIZE,
+              "format 3 records fit a sector");
+static_assert(HISTORY_TELEMETRY_MAX_SECTORS == 688, "telemetry range is 688 sectors");
+static_assert(HISTORY_CAPTURE_REGION_OFFSET + HISTORY_CAPTURE_REGION_SIZE ==
+                  HISTORY_PARTITION_CURRENT_SIZE,
+              "events + telemetry + captures fill the history partition");
+// Retention with one sector always kept free for the next erase.
+static_assert((HISTORY_TELEMETRY_MAX_SECTORS - 1) * 63 == 43281,
+              "current table holds 43281 samples (15.03 days)");
+static_assert(((HISTORY_PARTITION_LEGACY_SIZE - HISTORY_EVENT_REGION_SIZE) / 4096 - 1) * 63 ==
+                  28161,
+              "legacy 2 MiB table holds 28161 samples (9.78 days)");
 
 typedef struct {
     uint32_t magic;
@@ -96,9 +116,8 @@ typedef struct {
     uint32_t crc32;
 } telemetry_record_v1_t;
 
-// Format 2 record. No per-record magic or duplicated sequence: the sector
-// header identifies the format and the CRC covers the record. Spare bytes are
-// left erased so a later field can be added the way tank and power were.
+// Format 2 record (3.5 - 3.16). No per-record magic or duplicated sequence:
+// the sector header identifies the format and the CRC covers the record.
 typedef struct {
     uint32_t sequence;
     uint32_t timestamp;
@@ -116,6 +135,39 @@ typedef struct {
     uint8_t flags2;
     uint8_t spare[7];
     uint32_t crc32;
+} telemetry_record_v2_t;
+
+// Format 3 record (3.17+): format 2's first 29 bytes, then the refrigerant
+// circuit and electrical fields. Invalid fields are left erased (0xFFFF) with
+// their flags3 bit clear. Spare bytes stay erased for a later field.
+typedef struct {
+    uint32_t sequence;             // 0
+    uint32_t timestamp;            // 4
+    int16_t inlet_deci_c;          // 8
+    int16_t outlet_deci_c;         // 10
+    int16_t setpoint_deci_c;       // 12
+    uint8_t mode;                  // 14
+    uint8_t flags;                 // 15
+    int16_t tank_deci_c;           // 16
+    uint16_t average_power_w;      // 18
+    uint16_t average_heat_w;       // 20
+    uint16_t average_cop_x100;     // 22
+    int16_t outdoor_coil_deci_c;   // 24
+    int16_t outdoor_air_deci_c;    // 26
+    uint8_t flags2;                // 28
+    uint8_t reserved;              // 29, 0xFF
+    uint16_t flags3;               // 30
+    int16_t suction_deci_c;        // 32
+    int16_t discharge_deci_c;      // 34
+    int16_t ipm_deci_c;            // 36
+    uint16_t compressor_deci_hz;   // 38, time-weighted average
+    uint16_t fan_rpm;              // 40
+    uint16_t eev_steps;            // 42
+    uint16_t eev_aux_steps;        // 44
+    uint16_t ac_deci_a;            // 46, time-weighted average
+    uint16_t dc_bus_deci_v;        // 48
+    uint8_t spare[10];             // 50
+    uint32_t crc32;                // 60
 } telemetry_record_t;
 
 static_assert(sizeof(event_bank_header_t) == 32, "Unexpected event bank header size");
@@ -127,10 +179,19 @@ static_assert(sizeof(telemetry_sector_header_t) == TELEMETRY_SECTOR_HEADER_SIZE,
               "Unexpected telemetry sector header size");
 static_assert(sizeof(telemetry_record_v1_t) == TELEMETRY_V1_RECORD_SIZE,
               "Format 1 telemetry records are fixed on flash");
+static_assert(sizeof(telemetry_record_v2_t) == TELEMETRY_V2_RECORD_SIZE,
+              "Format 2 telemetry records are fixed on flash");
 static_assert(sizeof(telemetry_record_t) == TELEMETRY_RECORD_SIZE,
               "Telemetry records must remain fixed-size");
+static_assert(offsetof(telemetry_record_t, flags3) == 30 &&
+                  offsetof(telemetry_record_t, suction_deci_c) == 32 &&
+                  offsetof(telemetry_record_t, compressor_deci_hz) == 38 &&
+                  offsetof(telemetry_record_t, dc_bus_deci_v) == 48 &&
+                  offsetof(telemetry_record_t, crc32) == 60,
+              "format 3 layout is pinned");
 
 static const esp_partition_t* s_partition = nullptr;
+static history_geometry_t s_geometry = HISTORY_GEOMETRY_UNKNOWN;
 static int s_active_bank = -1;
 static uint32_t s_generation = 0;
 static uint32_t s_next_journal_sequence = 1;
@@ -264,6 +325,15 @@ esp_err_t history_storage_init(void) {
                  (unsigned long)s_partition->size);
         s_partition = nullptr;
         return ESP_ERR_INVALID_SIZE;
+    }
+    if (s_partition->size == HISTORY_PARTITION_CURRENT_SIZE) {
+        s_geometry = HISTORY_GEOMETRY_CURRENT;
+    } else if (s_partition->size == HISTORY_PARTITION_LEGACY_SIZE) {
+        s_geometry = HISTORY_GEOMETRY_LEGACY_2M;
+    } else {
+        s_geometry = HISTORY_GEOMETRY_UNKNOWN;
+        ESP_LOGW(TAG, "History partition has an unrecognised size %lu: no fault capture",
+                 (unsigned long)s_partition->size);
     }
 
     event_bank_header_t headers[2];
@@ -437,11 +507,19 @@ esp_err_t history_storage_replace_events(const event_entry_t* entries,
     return ESP_OK;
 }
 
+// The ring never reaches the fault-capture region: on the current table it
+// stops at HISTORY_TELEMETRY_REGION_END; on the 2 MiB table it uses the tail.
+static size_t telemetry_sectors_for(size_t partition_size) {
+    if (partition_size <= TELEMETRY_REGION_OFFSET) return 0;
+    size_t sectors = (partition_size - TELEMETRY_REGION_OFFSET) / FLASH_SECTOR_SIZE;
+    return sectors < HISTORY_TELEMETRY_MAX_SECTORS ? sectors : HISTORY_TELEMETRY_MAX_SECTORS;
+}
+
 static size_t telemetry_sector_offset(size_t sector) {
     return TELEMETRY_REGION_OFFSET + sector * FLASH_SECTOR_SIZE;
 }
 
-// Offset of a slot in a format 2 sector (the only format written).
+// Offset of a slot in a format 3 sector (the only format written).
 static size_t telemetry_record_offset(size_t sector, size_t slot) {
     return telemetry_sector_offset(sector) + TELEMETRY_SECTOR_HEADER_SIZE +
            slot * TELEMETRY_RECORD_SIZE;
@@ -455,6 +533,11 @@ static uint32_t telemetry_header_crc(const telemetry_sector_header_t* header) {
 static uint32_t telemetry_record_crc(const telemetry_record_t* record) {
     return esp_crc32_le(0, reinterpret_cast<const uint8_t*>(record),
                         offsetof(telemetry_record_t, crc32));
+}
+
+static uint32_t telemetry_v2_record_crc(const telemetry_record_v2_t* record) {
+    return esp_crc32_le(0, reinterpret_cast<const uint8_t*>(record),
+                        offsetof(telemetry_record_v2_t, crc32));
 }
 
 static uint32_t telemetry_v1_record_crc(const telemetry_record_v1_t* record) {
@@ -477,6 +560,11 @@ static uint16_t telemetry_sector_format(const telemetry_sector_header_t* header)
         header->records_per_sector == TELEMETRY_RECORDS_PER_SECTOR) {
         return TELEMETRY_FORMAT_VERSION;
     }
+    if (header->version == TELEMETRY_V2_FORMAT_VERSION &&
+        header->record_size == TELEMETRY_V2_RECORD_SIZE &&
+        header->records_per_sector == TELEMETRY_V2_RECORDS_PER_SECTOR) {
+        return TELEMETRY_V2_FORMAT_VERSION;
+    }
     if (header->version == TELEMETRY_V1_FORMAT_VERSION &&
         header->record_size == TELEMETRY_V1_RECORD_SIZE &&
         header->records_per_sector == TELEMETRY_V1_RECORDS_PER_SECTOR) {
@@ -486,13 +574,19 @@ static uint16_t telemetry_sector_format(const telemetry_sector_header_t* header)
 }
 
 static size_t telemetry_slots_in(uint16_t format) {
-    return format == TELEMETRY_FORMAT_VERSION ? TELEMETRY_RECORDS_PER_SECTOR
-                                              : TELEMETRY_V1_RECORDS_PER_SECTOR;
+    switch (format) {
+        case TELEMETRY_FORMAT_VERSION: return TELEMETRY_RECORDS_PER_SECTOR;
+        case TELEMETRY_V2_FORMAT_VERSION: return TELEMETRY_V2_RECORDS_PER_SECTOR;
+        default: return TELEMETRY_V1_RECORDS_PER_SECTOR;
+    }
 }
 
 static size_t telemetry_record_size_of(uint16_t format) {
-    return format == TELEMETRY_FORMAT_VERSION ? TELEMETRY_RECORD_SIZE
-                                              : TELEMETRY_V1_RECORD_SIZE;
+    switch (format) {
+        case TELEMETRY_FORMAT_VERSION: return TELEMETRY_RECORD_SIZE;
+        case TELEMETRY_V2_FORMAT_VERSION: return TELEMETRY_V2_RECORD_SIZE;
+        default: return TELEMETRY_V1_RECORD_SIZE;
+    }
 }
 
 static bool generation_newer(uint32_t candidate, uint32_t current) {
@@ -572,6 +666,42 @@ static void pack_telemetry_record(telemetry_record_t* record,
     }
     record->flags = flags;
     record->flags2 = flags2;
+
+    // Format 3 fields: a value is stored only with its flags3 bit, and an
+    // unsigned reading equal to the erased marker drops the bit.
+    uint16_t flags3 = sample->flags3 & HISTORY_TELEMETRY_FLAGS3_ALL;
+    struct Field {
+        uint16_t bit;
+        uint16_t value;
+        bool is_signed;
+        void* dest;
+    };
+    const Field fields[] = {
+        {HISTORY_TELEMETRY_SUCTION_VALID, (uint16_t)sample->suction_deci_c, true,
+         &record->suction_deci_c},
+        {HISTORY_TELEMETRY_DISCHARGE_VALID, (uint16_t)sample->discharge_deci_c, true,
+         &record->discharge_deci_c},
+        {HISTORY_TELEMETRY_IPM_VALID, (uint16_t)sample->ipm_deci_c, true,
+         &record->ipm_deci_c},
+        {HISTORY_TELEMETRY_COMPRESSOR_HZ_VALID, sample->compressor_deci_hz, false,
+         &record->compressor_deci_hz},
+        {HISTORY_TELEMETRY_FAN_VALID, sample->fan_rpm, false, &record->fan_rpm},
+        {HISTORY_TELEMETRY_EEV_VALID, sample->eev_steps, false, &record->eev_steps},
+        {HISTORY_TELEMETRY_EEV_AUX_VALID, sample->eev_aux_steps, false,
+         &record->eev_aux_steps},
+        {HISTORY_TELEMETRY_AC_CURRENT_VALID, sample->ac_deci_a, false, &record->ac_deci_a},
+        {HISTORY_TELEMETRY_DC_BUS_VALID, sample->dc_bus_deci_v, false,
+         &record->dc_bus_deci_v},
+    };
+    for (const Field& f : fields) {
+        if (!(flags3 & f.bit)) continue;
+        if (!f.is_signed && f.value == 0xFFFF) {
+            flags3 &= (uint16_t)~f.bit;
+            continue;
+        }
+        memcpy(f.dest, &f.value, sizeof(f.value));
+    }
+    record->flags3 = flags3;
     record->crc32 = telemetry_record_crc(record);
 }
 
@@ -604,15 +734,10 @@ static bool decode_v1_record(const uint8_t* bytes, history_telemetry_sample_t* o
     return true;
 }
 
-static bool decode_v2_record(const uint8_t* bytes, history_telemetry_sample_t* out) {
-    telemetry_record_t record;
-    memcpy(&record, bytes, sizeof(record));
-    if (record.sequence == 0 || record.sequence == 0xFFFFFFFF ||
-        record.mode > HISTORY_TELEMETRY_MODE_HOT_WATER ||
-        record.crc32 != telemetry_record_crc(&record)) {
-        return false;
-    }
-    history_telemetry_sample_t sample = {};
+// Formats 2 and 3 share their first 29 bytes; decode them through one path.
+template <typename Record>
+static void decode_common_fields(const Record& record, history_telemetry_sample_t* out) {
+    history_telemetry_sample_t& sample = *out;
     sample.timestamp = record.timestamp;
     sample.sequence = record.sequence;
     sample.inlet_deci_c = record.inlet_deci_c;
@@ -645,6 +770,47 @@ static bool decode_v2_record(const uint8_t* bytes, history_telemetry_sample_t* o
     if (sample.flags2 & HISTORY_TELEMETRY_OUTDOOR_AIR_VALID) {
         sample.outdoor_air_deci_c = record.outdoor_air_deci_c;
     }
+}
+
+static bool decode_v2_record(const uint8_t* bytes, history_telemetry_sample_t* out) {
+    telemetry_record_v2_t record;
+    memcpy(&record, bytes, sizeof(record));
+    if (record.sequence == 0 || record.sequence == 0xFFFFFFFF ||
+        record.mode > HISTORY_TELEMETRY_MODE_HOT_WATER ||
+        record.crc32 != telemetry_v2_record_crc(&record)) {
+        return false;
+    }
+    history_telemetry_sample_t sample = {};
+    decode_common_fields(record, &sample);
+    *out = sample;
+    return true;
+}
+
+static bool decode_v3_record(const uint8_t* bytes, history_telemetry_sample_t* out) {
+    telemetry_record_t record;
+    memcpy(&record, bytes, sizeof(record));
+    if (record.sequence == 0 || record.sequence == 0xFFFFFFFF ||
+        record.mode > HISTORY_TELEMETRY_MODE_HOT_WATER ||
+        record.crc32 != telemetry_record_crc(&record)) {
+        return false;
+    }
+    history_telemetry_sample_t sample = {};
+    decode_common_fields(record, &sample);
+    const uint16_t flags3 = record.flags3 & HISTORY_TELEMETRY_FLAGS3_ALL;
+    sample.flags3 = flags3;
+    if (flags3 & HISTORY_TELEMETRY_SUCTION_VALID) sample.suction_deci_c = record.suction_deci_c;
+    if (flags3 & HISTORY_TELEMETRY_DISCHARGE_VALID) {
+        sample.discharge_deci_c = record.discharge_deci_c;
+    }
+    if (flags3 & HISTORY_TELEMETRY_IPM_VALID) sample.ipm_deci_c = record.ipm_deci_c;
+    if (flags3 & HISTORY_TELEMETRY_COMPRESSOR_HZ_VALID) {
+        sample.compressor_deci_hz = record.compressor_deci_hz;
+    }
+    if (flags3 & HISTORY_TELEMETRY_FAN_VALID) sample.fan_rpm = record.fan_rpm;
+    if (flags3 & HISTORY_TELEMETRY_EEV_VALID) sample.eev_steps = record.eev_steps;
+    if (flags3 & HISTORY_TELEMETRY_EEV_AUX_VALID) sample.eev_aux_steps = record.eev_aux_steps;
+    if (flags3 & HISTORY_TELEMETRY_AC_CURRENT_VALID) sample.ac_deci_a = record.ac_deci_a;
+    if (flags3 & HISTORY_TELEMETRY_DC_BUS_VALID) sample.dc_bus_deci_v = record.dc_bus_deci_v;
     *out = sample;
     return true;
 }
@@ -656,8 +822,11 @@ static bool telemetry_decode_slot(uint16_t format, const uint8_t* sector_data,
     const size_t size = telemetry_record_size_of(format);
     const uint8_t* bytes = sector_data + TELEMETRY_SECTOR_HEADER_SIZE + slot * size;
     if (bytes_are_erased(bytes, size)) return false;
-    return format == TELEMETRY_FORMAT_VERSION ? decode_v2_record(bytes, out)
-                                              : decode_v1_record(bytes, out);
+    switch (format) {
+        case TELEMETRY_FORMAT_VERSION: return decode_v3_record(bytes, out);
+        case TELEMETRY_V2_FORMAT_VERSION: return decode_v2_record(bytes, out);
+        default: return decode_v1_record(bytes, out);
+    }
 }
 
 static esp_err_t telemetry_rotate_locked() {
@@ -680,13 +849,8 @@ static esp_err_t telemetry_initialize_locked() {
 
     esp_err_t err = history_storage_init();
     if (err != ESP_OK) return err;
-    if (s_partition->size <= TELEMETRY_REGION_OFFSET) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-
-    s_telemetry_sector_count =
-        (s_partition->size - TELEMETRY_REGION_OFFSET) / FLASH_SECTOR_SIZE;
-    if (s_telemetry_sector_count == 0) return ESP_ERR_INVALID_SIZE;
+    s_telemetry_sector_count = telemetry_sectors_for(s_partition->size);
+    if (s_telemetry_sector_count < 2) return ESP_ERR_INVALID_SIZE;
 
     auto* sector_data = static_cast<uint8_t*>(
         heap_caps_malloc(FLASH_SECTOR_SIZE, MALLOC_CAP_8BIT));
@@ -939,6 +1103,41 @@ esp_err_t history_storage_latest_telemetry_timestamp(uint32_t* timestamp) {
     return err;
 }
 
+history_geometry_t history_storage_geometry(void) { return s_geometry; }
+
+const char* history_storage_geometry_name(history_geometry_t geometry) {
+    switch (geometry) {
+        case HISTORY_GEOMETRY_CURRENT: return "current";
+        case HISTORY_GEOMETRY_LEGACY_2M: return "legacy_2m";
+        default: return "unknown";
+    }
+}
+
+size_t history_storage_telemetry_sectors(void) {
+    return s_partition != nullptr ? telemetry_sectors_for(s_partition->size) : 0;
+}
+
+uint32_t history_storage_telemetry_retention_s(void) {
+    const size_t sectors = history_storage_telemetry_sectors();
+    if (sectors < 2) return 0;
+    return (uint32_t)((sectors - 1) * TELEMETRY_RECORDS_PER_SECTOR *
+                      HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC);
+}
+
+size_t history_storage_partition_size(void) {
+    return s_partition != nullptr ? s_partition->size : 0;
+}
+
+bool history_storage_capture_region(const void** partition, size_t* offset, size_t* size) {
+    const bool ok = s_partition != nullptr && s_geometry == HISTORY_GEOMETRY_CURRENT;
+    if (partition) *partition = ok ? s_partition : nullptr;
+    if (offset) *offset = ok ? HISTORY_CAPTURE_REGION_OFFSET : 0;
+    if (size) *size = ok ? HISTORY_CAPTURE_REGION_SIZE : 0;
+    return ok;
+}
+
+bool history_storage_reboot_pending(void) { return s_reboot_pending.load(); }
+
 void history_storage_prepare_factory_reset(void) {
     if (s_telemetry_mutex == nullptr && history_storage_init() != ESP_OK) {
         ESP_LOGE(TAG, "Could not initialize telemetry lock for factory reset");
@@ -976,15 +1175,16 @@ esp_err_t history_storage_seed_telemetry_for_test(
 
     s_factory_reset_pending = false;
     s_telemetry_initialized = false;
-    esp_err_t err = esp_partition_erase_range(
-        s_partition, TELEMETRY_REGION_OFFSET,
-        s_partition->size - TELEMETRY_REGION_OFFSET);
+    // Only the telemetry range: the capture region is not touched.
+    const size_t sectors = telemetry_sectors_for(s_partition->size);
+    esp_err_t err = sectors < 2 ? ESP_ERR_INVALID_SIZE
+                                : esp_partition_erase_range(s_partition, TELEMETRY_REGION_OFFSET,
+                                                            sectors * FLASH_SECTOR_SIZE);
     if (err == ESP_OK) {
         err = telemetry_commit_sector(0, 1, 1);
     }
     if (err == ESP_OK) {
-        s_telemetry_sector_count =
-            (s_partition->size - TELEMETRY_REGION_OFFSET) / FLASH_SECTOR_SIZE;
+        s_telemetry_sector_count = sectors;
         s_telemetry_active_sector = 0;
         s_telemetry_generation = 1;
         s_telemetry_next_slot = 0;

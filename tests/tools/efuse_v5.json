@@ -1,0 +1,218 @@
+{
+ "CRYPT_DPA_ENABLE": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents whether anti-dpa attack is enabled. 1:enabled. 0: disabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "DIS_DOWNLOAD_MANUAL_ENCRYPT": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents whether flash encrypt function is disabled or enabled(except in SPI boot mode). 1: disabled. 0: enabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "DIS_DOWNLOAD_MODE": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents whether Download mode is disabled or enabled. 1: disabled. 0: enabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "DIS_PAD_JTAG": {
+  "block": 0,
+  "category": "jtag",
+  "description": "Represents whether JTAG is disabled in the hard way(permanently). 1: disabled. 0: enabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "DIS_USB_JTAG": {
+  "block": 0,
+  "category": "usb",
+  "description": "Represents whether the function of usb switch to jtag is disabled or enabled. 1: disabled. 0: enabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "DIS_USB_OTG_DOWNLOAD_MODE": {
+  "block": 0,
+  "category": "usb",
+  "description": "Set this bit to disable download via USB-OTG",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "DIS_USB_SERIAL_JTAG_DOWNLOAD_MODE": {
+  "block": 0,
+  "category": "usb",
+  "description": "Represents whether the USB-Serial-JTAG download function is disabled or enabled. 1: disabled. 0: enabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "DIS_USB_SERIAL_JTAG_ROM_PRINT": {
+  "block": 0,
+  "category": "usb",
+  "description": "Represents whether print from USB-Serial-JTAG is disabled or enabled. 1: disabled. 0: enabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "FORCE_SEND_RESUME": {
+  "block": 0,
+  "category": "flash",
+  "description": "Represents whether ROM code is forced to send a resume command during SPI boot. 1: forced. 0:not forced",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "JTAG_SEL_ENABLE": {
+  "block": 0,
+  "category": "jtag",
+  "description": "Represents whether the selection between usb_to_jtag and pad_to_jtag through strapping gpio34 when both EFUSE_DIS_PAD_JTAG and EFUSE_DIS_USB_JTAG are equal to 0 is enabled or disabled. 1: enabled. 0: disabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "KEY_PURPOSE_0": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents the purpose of Key0",
+  "efuse_type": "uint:4",
+  "readable": true,
+  "value": "USER",
+  "writeable": true
+ },
+ "KEY_PURPOSE_1": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents the purpose of Key1",
+  "efuse_type": "uint:4",
+  "readable": true,
+  "value": "USER",
+  "writeable": true
+ },
+ "KEY_PURPOSE_2": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents the purpose of Key2",
+  "efuse_type": "uint:4",
+  "readable": true,
+  "value": "USER",
+  "writeable": true
+ },
+ "KEY_PURPOSE_3": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents the purpose of Key3",
+  "efuse_type": "uint:4",
+  "readable": true,
+  "value": "USER",
+  "writeable": true
+ },
+ "KEY_PURPOSE_4": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents the purpose of Key4",
+  "efuse_type": "uint:4",
+  "readable": true,
+  "value": "USER",
+  "writeable": true
+ },
+ "KEY_PURPOSE_5": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents the purpose of Key5",
+  "efuse_type": "uint:4",
+  "readable": true,
+  "value": "USER",
+  "writeable": true
+ },
+ "SECURE_BOOT_AGGRESSIVE_REVOKE": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents whether revoking aggressive secure boot is enabled or disabled. 1: enabled. 0: disabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "SECURE_BOOT_DISABLE_FAST_WAKE": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents whether FAST VERIFY ON WAKE is disabled or enabled when Secure Boot is enabled. 1: disabled. 0: enabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "SECURE_BOOT_EN": {
+  "block": 0,
+  "category": "security",
+  "description": "Represents whether secure boot is enabled or disabled. 1: enabled. 0: disabled",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "SECURE_BOOT_KEY_REVOKE0": {
+  "block": 0,
+  "category": "security",
+  "description": "Revoke 1st secure boot key",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "SECURE_BOOT_KEY_REVOKE1": {
+  "block": 0,
+  "category": "security",
+  "description": "Revoke 2nd secure boot key",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "SECURE_BOOT_KEY_REVOKE2": {
+  "block": 0,
+  "category": "security",
+  "description": "Revoke 3rd secure boot key",
+  "efuse_type": "bool",
+  "readable": true,
+  "value": false,
+  "writeable": true
+ },
+ "SOFT_DIS_JTAG": {
+  "block": 0,
+  "category": "jtag",
+  "description": "Represents whether JTAG is disabled in soft way. Odd number: disabled. Even number: enabled",
+  "efuse_type": "uint:3",
+  "readable": true,
+  "value": 0,
+  "writeable": true
+ },
+ "SPI_BOOT_CRYPT_CNT": {
+  "block": 0,
+  "category": "security",
+  "description": "Enables flash encryption when 1 or 3 bits are set and disables otherwise",
+  "efuse_type": "uint:3",
+  "readable": true,
+  "value": "Disable",
+  "writeable": true
+ }
+}

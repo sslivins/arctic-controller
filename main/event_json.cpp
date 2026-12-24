@@ -36,7 +36,8 @@ void add_event_details(cJSON* evt, const event_entry_t& e)
             break;
         }
         case EVENT_ERROR_APPEARED:
-        case EVENT_ERROR_CLEARED: {
+        case EVENT_ERROR_CLEARED:
+        case EVENT_FAULT_CAPTURE_SUPPRESSED: {
             const arctic::MaconFaultBit* fb = arctic::macon_fault_bit_for_site(
                 static_cast<arctic::MaconFaultSiteId>(p));
             if (fb) {

@@ -6,13 +6,38 @@
 #include <stdint.h>
 
 /**
- * The first 256 KB of the history partition is a dual-bank event journal.
- * The rest is reserved for the future telemetry timeline.
+ * History partition layout (partitions.csv: history at 0x910000, 0x6F0000):
+ *   [0, 256K)          dual-bank event journal
+ *   [256K, 3008K)      telemetry ring (688 sectors)
+ *   [3008K, 7104K)     fault-capture region (1024 sectors, fault_capture.cpp)
+ * Units still on the pre-3.17 table have a 2 MiB history partition: the
+ * telemetry ring uses everything after the events and fault capture is
+ * unavailable ("legacy_2m").
  */
 #define HISTORY_EVENT_REGION_SIZE (256 * 1024)
+#define HISTORY_TELEMETRY_REGION_END (3008 * 1024)
+#define HISTORY_TELEMETRY_MAX_SECTORS \
+    ((HISTORY_TELEMETRY_REGION_END - HISTORY_EVENT_REGION_SIZE) / 4096)
+#define HISTORY_CAPTURE_REGION_OFFSET HISTORY_TELEMETRY_REGION_END
+#define HISTORY_CAPTURE_REGION_SIZE (4096 * 1024)
+#define HISTORY_PARTITION_CURRENT_SIZE 0x6F0000
+#define HISTORY_PARTITION_LEGACY_SIZE (2 * 1024 * 1024)
 #define HISTORY_TELEMETRY_SAMPLE_INTERVAL_SEC 30
+// Nominal look-back for the screens and the seed fallback, not the stored
+// span. The 64 B format-3 ring really holds 15.0 days on the current table
+// (687 x 63 samples) and 9.8 days on the legacy 2 MiB one (447 x 63):
+// history_storage_telemetry_retention_s() reports the real figure.
 #define HISTORY_TELEMETRY_RETENTION_DAYS 14
 #define HISTORY_TELEMETRY_PAGE_CAPACITY 1024
+// Format 3: 64 B records after a 32 B sector header.
+#define HISTORY_TELEMETRY_RECORD_SIZE 64
+#define HISTORY_TELEMETRY_RECORDS_PER_SECTOR ((4096 - 32) / HISTORY_TELEMETRY_RECORD_SIZE)
+
+typedef enum {
+    HISTORY_GEOMETRY_UNKNOWN = 0,
+    HISTORY_GEOMETRY_CURRENT = 1,    // 0x6F0000: events + telemetry + captures
+    HISTORY_GEOMETRY_LEGACY_2M = 2,  // pre-3.17 table: no capture region
+} history_geometry_t;
 
 typedef enum {
     HISTORY_TELEMETRY_MODE_UNKNOWN = 0,
@@ -45,6 +70,22 @@ enum {
     HISTORY_TELEMETRY_OUTDOOR_AIR_VALID = 1 << 3,
 };
 
+// Third flags word (journal format 3+): validity of the refrigerant-circuit
+// and electrical fields. Samples recorded in formats 1-2 read back with none
+// set.
+enum {
+    HISTORY_TELEMETRY_SUCTION_VALID = 1 << 0,
+    HISTORY_TELEMETRY_DISCHARGE_VALID = 1 << 1,
+    HISTORY_TELEMETRY_IPM_VALID = 1 << 2,
+    HISTORY_TELEMETRY_COMPRESSOR_HZ_VALID = 1 << 3,
+    HISTORY_TELEMETRY_FAN_VALID = 1 << 4,
+    HISTORY_TELEMETRY_EEV_VALID = 1 << 5,
+    HISTORY_TELEMETRY_EEV_AUX_VALID = 1 << 6,
+    HISTORY_TELEMETRY_AC_CURRENT_VALID = 1 << 7,
+    HISTORY_TELEMETRY_DC_BUS_VALID = 1 << 8,
+    HISTORY_TELEMETRY_FLAGS3_ALL = 0x1FF,
+};
+
 typedef struct {
     uint32_t timestamp;
     uint32_t sequence;
@@ -65,6 +106,20 @@ typedef struct {
     int16_t outdoor_coil_deci_c;
     int16_t outdoor_air_deci_c;
     uint8_t flags2;
+    // Format 3 fields, each meaningful only with its flags3 bit. Compressor
+    // frequency and AC current are time-weighted averages over the sample
+    // interval (valid time only); the rest are the last reading before the
+    // sample boundary.
+    uint16_t flags3;
+    int16_t suction_deci_c;
+    int16_t discharge_deci_c;
+    int16_t ipm_deci_c;
+    uint16_t compressor_deci_hz;
+    uint16_t fan_rpm;
+    uint16_t eev_steps;
+    uint16_t eev_aux_steps;
+    uint16_t ac_deci_a;
+    uint16_t dc_bus_deci_v;
 } history_telemetry_sample_t;
 
 esp_err_t history_storage_init(void);
@@ -105,6 +160,23 @@ esp_err_t history_storage_query_telemetry(
     size_t* count);
 
 esp_err_t history_storage_latest_telemetry_timestamp(uint32_t* timestamp);
+
+/** Partition geometry, detected at init (UNKNOWN before or on failure). */
+history_geometry_t history_storage_geometry(void);
+const char* history_storage_geometry_name(history_geometry_t geometry);
+/** Number of telemetry sectors the ring uses (0 before init). */
+size_t history_storage_telemetry_sectors(void);
+/** Telemetry the ring can hold, in seconds (one sector is always free). */
+uint32_t history_storage_telemetry_retention_s(void);
+/** Size of the history partition in bytes (0 when not found). */
+size_t history_storage_partition_size(void);
+/**
+ * The fault-capture region. Available only on the current geometry; returns
+ * false (and nulls) otherwise.
+ */
+bool history_storage_capture_region(const void** partition, size_t* offset, size_t* size);
+/** True once history_storage_begin_reboot() has been called. */
+bool history_storage_reboot_pending(void);
 
 /**
  * Block new telemetry operations and wait for an in-flight operation before

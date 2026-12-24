@@ -143,6 +143,7 @@ static string_id_t event_type_to_str_id(event_type_t type) {
         case EVENT_EXT_SENSOR_LOST:     return STR_EVENT_EXT_SENSOR_LOST;
         case EVENT_EXT_SENSOR_RESTORED: return STR_EVENT_EXT_SENSOR_RESTORED;
         case EVENT_PARAM_CHANGED:       return STR_EVENT_PARAM_CHANGED;
+        case EVENT_FAULT_CAPTURE_SUPPRESSED: return STR_EVENT_FAULT_CAPTURE_SUPPRESSED;
         default:                    return STR_EVENT_SYSTEM_START;
     }
 }
@@ -199,6 +200,7 @@ static const char* event_type_icon(event_type_t type) {
         case EVENT_EXT_SENSOR_LOST:     return LV_SYMBOL_WARNING;
         case EVENT_EXT_SENSOR_RESTORED: return LV_SYMBOL_OK;
         case EVENT_PARAM_CHANGED:       return LV_SYMBOL_EDIT;
+        case EVENT_FAULT_CAPTURE_SUPPRESSED: return LV_SYMBOL_PAUSE;
         default:                    return LV_SYMBOL_FILE;
     }
 }
@@ -245,6 +247,7 @@ static lv_color_t event_type_color(event_type_t type) {
         case EVENT_FIRMWARE_UPDATED:
             return COLOR_ACCENT;
         
+        case EVENT_FAULT_CAPTURE_SUPPRESSED:
         default:
             return COLOR_TEXT_DIM;
     }
@@ -317,7 +320,8 @@ static void format_event_detail(char* buf, size_t buf_size, const event_entry_t*
             break;
         }
         case EVENT_ERROR_APPEARED:
-        case EVENT_ERROR_CLEARED: {
+        case EVENT_ERROR_CLEARED:
+        case EVENT_FAULT_CAPTURE_SUPPRESSED: {
             // Payload = opaque fault site id, per detectAndLogStateEvents. The
             // library resolves it to a code/label; the screen handles no
             // register or bit position.

@@ -188,6 +188,82 @@ Guards:
   last reason, RSSI).
 * By hand on ghr-mi: `~/test-venv/bin/python tests/rs485/sim_usb_reset.py`
   (same port and busy checks, no opt-in needed).
+
+## The partition table gate
+
+An OTA replaces only the app, so a unit keeps its partition table until it is
+migrated over USB (docs/usb-migration.md). `tests/partition_table/manifest.json`
+pins it: `expected` is the sha256 of the table this tree builds, and each
+`transitions` entry `{id, from, to}` approves one USB migration (`to` is always
+`expected`; entries stay after the release so late units can still migrate).
+`tools/partition_gate.py` enforces it:
+
+- **Build** (device-tests and create-release): the built `partition-table.bin`
+  must be `expected`, at `0x8000`, on 16MB flash. A `partitions.csv` or
+  sdkconfig change fails here until the manifest is updated with an approved
+  transition. `tests/partition_table/test_gate.py` (hostside) pins the CSV
+  digest and every negative case.
+- **Mode**: the latest release's table decides it. `same` = it is `expected`;
+  `migrate` = it is a transition's `from`; anything else fails the run.
+- **OTA proof** (both modes, OTA path only): after the OTA, `/api/info` must
+  show `ota.image_state: valid`, running `ota_1` (the baseline install booted
+  `ota_0`, so this proves the slot flipped), partitions equal to the release's
+  table, and `/api/ota/status` must report this build's `build_sha` and
+  `commit_status: committed`. The release's seeded events and telemetry must
+  still be there, so the erase below is observable.
+  In `migrate` mode also `history.geometry: legacy_2m` and fault capture
+  unavailable with reason `partition_table` (the degraded field state).
+- **USB migration** (`migrate` mode only): `tools/usb_migrate.py --source
+  artifact` moves the bench to the new table (full verified backup in a 0700
+  runner temp dir, deleted afterwards; only hashes are uploaded). The app it
+  writes must match the checksum the hosted build job recorded. Readiness is
+  positive evidence only, polled for up to 240 s: this build running from
+  `ota_0` with nothing to commit and no hold, the new partitions, `geometry:
+  current`, and capture available, `ready` and `recording` with gate `valid`
+  (or `usb_initial`). `tests/upgrade/nvs_fixture.py` then proves NVS survived
+  through the API (a fixture HA client whose token still works, the 8443
+  identity certificate fingerprint, TLS status, settings), the history was
+  erased (no pre-USB event) and telemetry records again. The suites then run
+  on the new table.
+- **Attestation**: a `partition_table` block (mode, baseline tag and digest,
+  target digest, migration id, `ota_ok`, `migration_ok`, `fallback_used`)
+  is validated on write, on reuse and by create-release; the release also
+  requires the production table to equal the attested target.
+
+- **Field baseline at consumption**: reuse and create-release re-read the
+  latest release's table and require the attestation's mode, migration id and
+  baseline digest to match it, so evidence made against the old table does
+  not cover a release once the field baseline is the new table (and the other
+  way round).
+
+`usb-migration-rehearsal.yml` (workflow_dispatch only, `ota-device-hardware`
+group) rehearses migrate -> restore on the bench from `ota_1` with the same
+checks, and `--expect restored` (the pre-USB events are back).
+
+**Bench lease.** Every job that drives the bench (device-tests, the rehearsal,
+the OTA rollback and resilience workflows) first takes a host-side lease,
+`.github/scripts/bench_lease.sh take`, then runs the "No unrecovered USB
+migration" preflight (step ids `lease` and `bench_ok`) before any flash, OTA
+or test step. Every `always()` step that can touch the bench after that
+(TLS/auth reset, core dump collection, recovery reflash, migration restore)
+also requires `steps.lease.outcome == 'success' && steps.bench_ok.outcome ==
+'success'`, so a job that never got the lease, or found an unrecovered
+migration, leaves the bench alone; after any later failure the cleanup still
+runs. `take` prints a token (step output `token`) and the last step,
+`if: always() && steps.lease.outputs.token != ''`, runs `release TOKEN`,
+which frees the lock only if that token is the current owner's; otherwise it
+just stops this job's own waiting process. `tests/test_ci_policy.py` checks the
+order, the gates (for failed, skipped and cancelled lease/preflight outcomes)
+and the token release for every job on the bench runner. The lease is a
+`flock` on `/var/tmp/arctic-bench.lock` held by a background process (the
+owner is in `arctic-bench.lock.owner`); the runner kills a job's leftover
+processes, which also frees it. People working on the bench by hand from
+ghr-mi take the same lease (`bench_lease.sh take`, then `bench_lease.sh
+release <token it printed>`). It is not a shared
+`concurrency` group because GitHub keeps one pending run per group and
+cancels the older pending one, which would drop queued merge-queue and push
+runs.
+
 ## Changing the policy
 
 `tests/test_ci_policy.py` extracts the gate scripts from the workflow YAML and

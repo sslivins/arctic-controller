@@ -38,10 +38,14 @@ INTERVAL = 30
 # history_storage.h, energy_ledger.h, run_ledger.h) and the seed-history
 # event record.
 TELEMETRY = struct.Struct("<IIhhhBBhHHHhhB3x")
+# Format 3 (3.17+): the same prefix, then flags3 and the nine compressor-side
+# fields (history_telemetry_sample_t).
+TELEMETRY3 = struct.Struct("<IIhhhBBhHHHhhBxHhhhHHHHHH2x")
+V3_KEYS = ("suc", "dis", "ipm", "hz", "fan", "eev", "eev2", "amps", "vdc")
 DAY = struct.Struct("<IhBBHH4II3I3IiHHIII4I3I4h")
 RUN = struct.Struct("<7IhBB")
 EVENT = struct.Struct("<4I")
-assert (TELEMETRY.size, DAY.size, RUN.size, EVENT.size) == (32, 112, 32, 16)
+assert (TELEMETRY.size, TELEMETRY3.size, DAY.size, RUN.size, EVENT.size) == (32, 52, 112, 32, 16)
 
 CONNECTED, COMP_VALID, COMP_RUNNING, IN_VALID, OUT_VALID, SET_VALID, TANK_VALID, POWER_VALID = (
     1 << i for i in range(8))
@@ -70,11 +74,14 @@ class Unit:
         r.raise_for_status()
         return r.json()
 
-    def seed(self, kind: str, body: bytes) -> None:
+    def seed(self, kind: str, body: bytes, fmt: int | None = None) -> None:
         if not body:
             print(f"  {kind}: nothing to copy")
             return
-        r = self.s.post(self.url + "/api/test/seed-history", params={"kind": kind}, data=body,
+        params = {"kind": kind}
+        if fmt is not None:
+            params["format"] = str(fmt)
+        r = self.s.post(self.url + "/api/test/seed-history", params=params, data=body,
                         headers={"Content-Type": "application/octet-stream"}, timeout=180)
         if not r.ok:
             sys.exit(f"seed {kind}: HTTP {r.status_code} {r.text}")
@@ -85,7 +92,9 @@ def deci(v) -> int:
     return 0 if v is None else int(v)
 
 
-def copy_telemetry(src: Unit, hours: int, shift: int, latest: int) -> bytes:
+def copy_telemetry(src: Unit, hours: int, shift: int, latest: int) -> tuple[bytes, int]:
+    """Telemetry records and their seed format: 3 when the source reports the
+    3.17 fields (a 3.16 source has none, so format 2 keeps older targets)."""
     samples: dict[int, dict] = {}
     end = latest
     while end > latest - hours * 3600:
@@ -95,6 +104,7 @@ def copy_telemetry(src: Unit, hours: int, shift: int, latest: int) -> bytes:
                 samples[s["t"]] = s
         end = w["start"]
     out = bytearray()
+    v3 = any(k in s for s in samples.values() for k in V3_KEYS)
     for t in sorted(samples):
         s = samples[t]
         flags = (CONNECTED if s["conn"] else 0) | COMP_VALID | (COMP_RUNNING if s["run"] else 0)
@@ -107,10 +117,17 @@ def copy_telemetry(src: Unit, hours: int, shift: int, latest: int) -> bytes:
         flags2 |= COIL_VALID if s.get("coil") is not None else 0
         flags2 |= AIR_VALID if s.get("air") is not None else 0
         cop = 0 if s["cop"] is None else round(float(s["cop"]) * 100)
-        out += TELEMETRY.pack(t + shift, 0, deci(s["in"]), deci(s["out"]), deci(s["set"]),
-                              s["mode"], flags, deci(s["tank"]), deci(s["p"]), deci(s["q"]), cop,
-                              deci(s.get("coil")), deci(s.get("air")), flags2)
-    return bytes(out)
+        head = (t + shift, 0, deci(s["in"]), deci(s["out"]), deci(s["set"]),
+                s["mode"], flags, deci(s["tank"]), deci(s["p"]), deci(s["q"]), cop,
+                deci(s.get("coil")), deci(s.get("air")), flags2)
+        if not v3:
+            out += TELEMETRY.pack(*head)
+            continue
+        flags3 = 0
+        for bit, k in enumerate(V3_KEYS):
+            flags3 |= (1 << bit) if s.get(k) is not None else 0
+        out += TELEMETRY3.pack(*head, flags3, *(deci(s.get(k)) for k in V3_KEYS))
+    return bytes(out), (3 if v3 else 2)
 
 
 def copy_events(src: Unit, since: int, shift: int) -> bytes:
@@ -218,7 +235,8 @@ def main() -> None:
     kinds = args.kinds.split(",")
     since = latest - args.days * 86400
     if "telemetry" in kinds:
-        dst.seed("telemetry", copy_telemetry(src, args.hours, shift, latest))
+        body, fmt = copy_telemetry(src, args.hours, shift, latest)
+        dst.seed("telemetry", body, fmt)
     if "events" in kinds:
         dst.seed("events", copy_events(src, since, shift))
     if "days" in kinds:

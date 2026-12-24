@@ -13,7 +13,7 @@
 namespace {
 
 constexpr size_t SECTOR = 4096;
-constexpr size_t ARENA_DATA_SIZE = 8u * 1024 * 1024;
+constexpr size_t ARENA_DATA_SIZE = 16u * 1024 * 1024;
 constexpr size_t MAX_SLOTS = 4;
 
 // The backing store lives in shared anonymous memory, not the heap.
@@ -275,8 +275,13 @@ void install(const std::string &label, uint8_t subtype, uint32_t size) {
 }
 
 void install_history_partition() {
-    // Matches partitions.csv: history,data,0x40,0x910000,2M
+    // The pre-3.17 table: history,data,0x40,0x910000,2M ("legacy_2m").
     install("history", 0x40, 2 * 1024 * 1024);
+}
+
+void install_current_history_partition() {
+    // Matches partitions.csv: history,data,0x40,0x910000,0x6F0000.
+    install("history", 0x40, 0x6F0000);
 }
 
 void reset() {

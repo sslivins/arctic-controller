@@ -893,6 +893,93 @@ paths:
                   api_version:
                     type: string
                     example: "2.0"
+                  partitions:
+                    type: array
+                    description: >-
+                      The partition table as flashed. A unit upgraded over the
+                      air keeps its old table, so this tells the current layout
+                      (`history` of 0x6F0000 bytes) from the legacy one.
+                    items:
+                      type: object
+                      required: [label, type, subtype, offset, size]
+                      properties:
+                        label:
+                          type: string
+                          example: history
+                        type:
+                          type: integer
+                        subtype:
+                          type: integer
+                        offset:
+                          type: integer
+                          minimum: 0
+                        size:
+                          type: integer
+                          minimum: 0
+                  history:
+                    type: object
+                    description: Flash history geometry detected at boot.
+                    properties:
+                      geometry:
+                        type: string
+                        enum: [current, legacy_2m, unknown]
+                        description: >-
+                          `current`: history partition of 0x6F0000 (telemetry
+                          plus the fault capture region); `legacy_2m`: the older
+                          2 MiB partition (no fault capture); `unknown`: any
+                          other size (events only).
+                      partition_size:
+                        type: integer
+                        minimum: 0
+                      telemetry_sectors:
+                        type: integer
+                        minimum: 0
+                      telemetry_retention_days:
+                        type: number
+                        minimum: 0
+                        description: Telemetry span this partition table holds, in days (one decimal).
+                  fault_capture:
+                    type: object
+                    properties:
+                      available:
+                        type: boolean
+                        description: Capture is supported here (current partition table, memory allocated).
+                      ready:
+                        type: boolean
+                        description: The capture region has been scanned (captures can be listed).
+                      recording:
+                        type: boolean
+                        description: New faults are being written (the write gate is open).
+                      reason:
+                        type: string
+                        nullable: true
+                        description: >-
+                          Why capture is not recording: `partition_table` on a legacy table,
+                          `history_unavailable`, `no_memory`, `not_initialized`, `scanning`,
+                          `scan_incomplete` (unreadable flash: read-only this boot) or `ota_gate`;
+                          null while recording.
+                      gate:
+                        type: string
+                        description: >-
+                          Write gate state. Captures are written to flash only
+                          once the running image is committed (`open`).
+                      region_size:
+                        type: integer
+                        minimum: 0
+                  ota:
+                    type: object
+                    properties:
+                      running_partition:
+                        type: string
+                        example: ota_0
+                      image_state:
+                        type: string
+                        enum: [new, pending_verify, valid, invalid, aborted, undefined, unknown]
+                      hold:
+                        type: boolean
+                        description: >-
+                          True while an OTA commit hold is set (test builds), so
+                          the fault-capture write gate stays closed.
         '401':
           description: API key required (when API auth is enabled)
           content:
@@ -3303,7 +3390,7 @@ paths:
                     description: Seconds between samples (30)
                   retention_days:
                     type: integer
-                    description: Days of history retained (14)
+                    description: Whole days of history this partition table retains (14 legacy, 31 current)
                   samples:
                     type: array
                     description: Samples in ascending time order
@@ -3377,6 +3464,51 @@ paths:
                             Outdoor air temperature (deci-°C; whole-degree
                             resolution). Null when unknown and for samples
                             recorded by older firmware.
+                        suc:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Compressor suction temperature at the end of the interval (deci-°C; whole-degree resolution from the unit). Null when unknown and for samples recorded before 3.17.
+                        dis:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Compressor discharge temperature at the end of the interval (deci-°C; whole-degree resolution). Null when unknown and before 3.17.
+                        ipm:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Inverter module (IPM) temperature at the end of the interval (deci-°C; whole-degree resolution). Null when unknown and before 3.17.
+                        hz:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Compressor frequency, time-weighted average over the interval (deci-Hz). Null when unknown and before 3.17.
+                        fan:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Outdoor fan speed at the end of the interval (rpm). Null when unknown and before 3.17.
+                        eev:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Main expansion valve opening at the end of the interval (steps). Null when unknown and before 3.17.
+                        eev2:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Auxiliary (EVI) expansion valve opening at the end of the interval (steps). Null when unknown and before 3.17.
+                        amps:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            AC input current, time-weighted average over the interval (deci-A; whole-amp resolution). Null when unknown and before 3.17.
+                        vdc:
+                          type: integer
+                          nullable: true
+                          description: >-
+                            Inverter DC bus voltage at the end of the interval (deci-V; whole-volt resolution). Null when unknown and before 3.17.
                   faults:
                     type: array
                     description: >-
@@ -4778,6 +4910,258 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/heatpump/fault-captures:
+    get:
+      tags:
+      - HeatPump
+      summary: List fault captures
+      description: |
+        Fault captures hold every raw heat-pump register, one frame per
+        register-image refresh (at most 1 Hz), from 5 minutes before a fault
+        until 5 minutes after the last fault of the same episode. Lists the
+        captures on flash (newest last) and the capture module's state. On a
+        unit whose partition table predates 3.17 (`history` smaller than
+        0x6F0000) capture is unavailable: `available` is false with a
+        `reason`, and `captures` is empty. Diagnostic data in the unit's wire
+        format; not a stable integration API. Streamed as a chunked response,
+        paged with `offset` and `limit` (`total` is the number of captures;
+        the module state is the same on every page). Read from a RAM snapshot,
+        never from flash. Captured on the bus-master path only: a controller
+        built for passive LISTEN mode (a sniffing aid, not a field mode)
+        records the trips but no register frames, so its captures hold only
+        trip records and gaps. A client too slow to take the whole page
+        within 3 s has its connection closed mid-response. A raw query string
+        of 64 bytes or more returns 400.
+      operationId: listFaultCaptures
+      x-internal: true
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      parameters:
+      - name: offset
+        in: query
+        required: false
+        description: >-
+          First capture to return. At most 256, the most captures the region
+          can list; an offset at or past `total` gives an empty page. Out of
+          range or not a plain decimal: 400.
+        schema: {type: integer, minimum: 0, maximum: 256, default: 0}
+      - name: limit
+        in: query
+        required: false
+        description: 'Captures per page, 1-64. Out of range or not a plain decimal: 400.'
+        schema: {type: integer, minimum: 1, maximum: 64, default: 32}
+      responses:
+        '200':
+          description: Capture list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [available, reason, gate, captures]
+                properties:
+                  available:
+                    type: boolean
+                  ready:
+                    type: boolean
+                    description: The region scan has finished.
+                  recording:
+                    type: boolean
+                    description: New faults are being written.
+                  reason:
+                    type: string
+                    nullable: true
+                    description: Why not recording (see `/api/info` `fault_capture.reason`).
+                  gate:
+                    type: string
+                    description: >-
+                      Write gate state: `unknown` (not evaluated yet); `usb_initial`
+                      or `valid` (open); `pending_verify`, `ota_state`,
+                      `otadata_corrupt`, `otadata_error` or `otadata_mismatch` (closed).
+                  region:
+                    type: object
+                    properties:
+                      size: {type: integer, minimum: 0}
+                      used: {type: integer, minimum: 0}
+                      free: {type: integer, minimum: 0}
+                  capture_count: {type: integer, minimum: 0}
+                  early_evictions: {type: integer, minimum: 0}
+                  expired: {type: integer, minimum: 0}
+                  dropped: {type: integer, minimum: 0}
+                  suppressed: {type: integer, minimum: 0}
+                  gate_dropped: {type: integer, minimum: 0}
+                  producer_drops: {type: integer, minimum: 0}
+                  ring_overruns: {type: integer, minimum: 0}
+                  trip_queue_drops: {type: integer, minimum: 0}
+                  op_errors: {type: integer, minimum: 0}
+                  read_errors: {type: integer, minimum: 0}
+                  region_ops:
+                    type: integer
+                    minimum: 0
+                    description: Flash writes and erases in the capture region since boot.
+                  writer_stack_free: {type: integer, minimum: 0}
+                  config:
+                    type: object
+                    properties:
+                      pre_s: {type: integer, minimum: 0}
+                      post_s: {type: integer, minimum: 0}
+                      frame_ms: {type: integer, minimum: 0}
+                      keyframe_s: {type: integer, minimum: 0}
+                  total:
+                    type: integer
+                    minimum: 0
+                    description: Captures on flash (all pages).
+                  offset: {type: integer, minimum: 0}
+                  limit: {type: integer, minimum: 1}
+                  captures:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/FaultCaptureSummary'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/heatpump/fault-captures/{id}:
+    get:
+      tags:
+      - HeatPump
+      summary: Download one fault capture
+      description: |
+        Decodes one capture into frames in the `/api/heatpump/raw` shape
+        (`base`, `count`, `regs`), each with its time relative to the trip
+        (`t_ms`, negative before it). Marker entries record the trigger and
+        later trips of any code; gap entries record frames that were not
+        captured. Only data whose checksums verify is returned: if the capture
+        is damaged, was evicted mid-download or the download timed out,
+        `end.truncated` is true with a `reason`. An open capture (still
+        recording) returns what is on flash so far. Streamed as a chunked
+        response from the background worker, which it shares with
+        screenshots: once the download has had 5 s of the worker (counted
+        from when the worker picked it up, including waits for flash reads)
+        and another request is queued, it stops. A stop between frames ends
+        the body with `end.truncated` and reason `preempted` (or `aborted`
+        when the web server is stopping); a stop in the middle of a frame,
+        or a client that stops reading for 30 s, closes the connection
+        mid-response: the body then has no `end` and is not valid JSON.
+        Each send waits at most 100 ms for the socket to be writable and
+        passes at most 2 KiB, over HTTP and HTTPS alike (the web servers post
+        no events, so no send waits on the event queue). A queued request
+        therefore waits for the download to yield about 5 s plus one send,
+        the in-flight flash-read wait (50 ms slices) and a 300 ms close
+        grace; a 250 ms socket send timeout per network-stack send is the
+        backstop if the socket's writable report is wrong.
+      operationId: getFaultCapture
+      x-internal: true
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+      responses:
+        '200':
+          description: Capture frames
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, header, frames, end]
+                properties:
+                  id:
+                    type: integer
+                  header:
+                    type: object
+                    properties:
+                      code: {type: string, example: P06}
+                      site: {type: integer}
+                      trip_unix: {type: integer, minimum: 0, description: 'Unix time of the trip, 0 when the clock was not set.'}
+                      synced: {type: boolean}
+                      kind: {type: string, enum: [full, summary]}
+                      fw: {type: string}
+                      pre_s: {type: integer}
+                      post_s: {type: integer}
+                      episode: {type: integer}
+                      complete: {type: boolean}
+                      damaged: {type: boolean}
+                      open: {type: boolean}
+                  frames:
+                    type: array
+                    items:
+                      type: object
+                      required: [t_ms]
+                      properties:
+                        t_ms:
+                          type: integer
+                          description: Milliseconds relative to the trip.
+                        unix:
+                          type: integer
+                          nullable: true
+                        mask:
+                          type: integer
+                          description: Bitmap of the telemetry windows that refreshed in this frame.
+                        connected: {type: boolean}
+                        base: {type: integer, minimum: 0}
+                        count: {type: integer, minimum: 0}
+                        regs:
+                          type: array
+                          items: {type: integer, minimum: 0, maximum: 65535}
+                        gap_ms: {type: integer, minimum: 0}
+                        reason: {type: string}
+                        marker:
+                          type: object
+                          properties:
+                            kind: {type: string}
+                            code: {type: string}
+                            site: {type: integer}
+                  end:
+                    type: object
+                    required: [frames, truncated, reason]
+                    properties:
+                      frames: {type: integer, minimum: 0}
+                      truncated: {type: boolean}
+                      reason:
+                        type: string
+                        nullable: true
+                        enum: [damaged, evicted, timeout, aborted, preempted, read_error, null]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No capture with this id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            Fault capture is unavailable on this unit (legacy partition table:
+            `available` false with a `reason`), or busy (still scanning, or
+            another download is running: `Retry-After` is set, Error body).
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  available: {type: boolean}
+                  reason: {type: string}
+                  error: {type: string}
   /api/heatpump/fault-notice/clear:
     post:
       tags:
@@ -6023,6 +6407,52 @@ components:
               nullable: true
             replaces_existing:
               type: boolean
+    FaultCaptureSummary:
+      type: object
+      required: [id, code, site, kind, frames, open, complete, damaged]
+      properties:
+        id: {type: integer, minimum: 1}
+        code:
+          type: string
+          example: P06
+          description: Fault code that opened the capture.
+        site: {type: integer}
+        trip_unix:
+          type: integer
+          minimum: 0
+          description: Unix time of the trip; 0 when the clock was not set.
+        synced: {type: boolean}
+        episode:
+          type: integer
+          description: >-
+            Episode id: the id of the first capture of this fault code's
+            episode (captures of one code less than 60 minutes apart).
+        newest:
+          type: boolean
+          description: Newest capture of its fault code (protected from eviction).
+        kind:
+          type: string
+          enum: [full, summary]
+          description: '`summary` when the rate limit cut the capture short.'
+        frames: {type: integer, minimum: 0}
+        bytes: {type: integer, minimum: 0}
+        open:
+          type: boolean
+          description: Still recording.
+        complete:
+          type: boolean
+          description: Closed normally after the full post-window, every chunk verified.
+        damaged:
+          type: boolean
+          description: A checksum failed; only the verified prefix can be downloaded.
+        close_reason:
+          type: string
+          nullable: true
+          enum: [post_done, trip_records_full, no_space, sector_cap, reboot, error, null]
+          description: Null while open or when the capture was torn (no close record).
+        pre_s: {type: integer, minimum: 0}
+        post_s: {type: integer, minimum: 0}
+        expiry_unknown: {type: boolean}
     Error:
       type: object
       properties:
@@ -6687,6 +7117,7 @@ components:
           - defrost_end
           - error_appeared
           - error_cleared
+          - fault_capture_suppressed
           - connected
           - disconnected
           - brownout_reset

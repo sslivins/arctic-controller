@@ -40,8 +40,11 @@ def test_daily_includes_open_day_and_stored_days():
 def test_temperature_history_reports_power():
     source = _source()
     body = _handler_body(source, "heatpump_temperature_history_get_handler")
-    assert "HISTORY_TELEMETRY_POWER_VALID" in body
-    assert '\\"p\\"' in body
+    # Each sample's JSON is built by telemetry_sample_json() (#429).
+    assert "telemetry_sample_json(" in body
+    sample = (ROOT / "main" / "telemetry_sample.cpp").read_text(encoding="utf-8")
+    assert "HISTORY_TELEMETRY_POWER_VALID" in sample
+    assert '\\"p\\"' in sample
 
 
 def test_openapi_documents_energy():

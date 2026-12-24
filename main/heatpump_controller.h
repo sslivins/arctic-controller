@@ -13,6 +13,7 @@
 #include "run_ledger.h"
 #include "macon_listener.h"   // MaconObservedWindow, MaconObservedCatalog, MaconListenerStats
 #include "temp_trend.h"
+#include "telemetry_types.h"  // TelemetrySnapshot, TelemetryCut
 
 namespace arctic {
 
@@ -167,36 +168,6 @@ struct HeatPumpState {
     }
 };
 
-enum class TelemetryOperation : uint8_t {
-    UNKNOWN = 0,
-    HEATING = 1,
-    COOLING = 2,
-    HOT_WATER = 3,
-};
-
-struct TelemetrySnapshot {
-    bool connected = false;
-    bool inlet_valid = false;
-    bool outlet_valid = false;
-    bool setpoint_valid = false;
-    bool compressor_valid = false;
-    bool compressor_running = false;
-    bool tank_valid = false;
-    bool outdoor_coil_valid = false;
-    bool outdoor_air_valid = false;
-    int16_t inlet_c = 0;
-    int16_t outlet_c = 0;
-    int16_t tank_c = 0;
-    int16_t outdoor_coil_c = 0;
-    int16_t outdoor_air_c = 0;
-    int16_t active_setpoint_c = 0;
-    TelemetryOperation operation = TelemetryOperation::UNKNOWN;
-    // UNKNOWN whenever the matching reading is invalid or stale.
-    TempTrend inlet_trend = TempTrend::UNKNOWN;
-    TempTrend outlet_trend = TempTrend::UNKNOWN;
-    TempTrend tank_trend = TempTrend::UNKNOWN;
-};
-
 // ============================================================================
 // API Functions
 // ============================================================================
@@ -268,12 +239,14 @@ struct EnergyTotals {
 // False until the ledger has loaded.
 bool getEnergyTotals(EnergyTotals* out);
 
-// Time-weighted average power since the previous call, for the telemetry
-// recorder. False when there was no valid power reading.
-bool takeAveragePower(uint16_t* watts);
-// Heat output (W, magnitude) and COP x100 averaged since the last call, over
-// the time the performance estimate was valid. False if it never was.
-bool takeAveragePerformance(uint16_t* heat_w, uint16_t* cop_x100);
+// Recorder task: cut any due samples (no-op when the ingest side already has).
+void telemetryCutIfDue();
+// Recorder task: oldest pending cut. False when none.
+bool popTelemetryCut(TelemetryCut* out);
+// Milliseconds until the next cut deadline.
+uint32_t telemetryMsUntilCut();
+// Cuts dropped because the recorder fell 4 samples behind.
+uint32_t telemetryCutsDropped();
 
 // ============================================================================
 // Control Functions (write to heat pump)
@@ -417,5 +390,9 @@ void liveIngestBeginCycle();
 // Release the image lock after an active-master poll cycle and, if any response
 // was ingested, re-sync HeatPumpState and update connection bookkeeping.
 void liveIngestEndCycle();
+
+// After both windows of one poll cycle: hands the image to fault capture as
+// one frame. bit 0 = the holding window answered, bit 1 = the telemetry window.
+void liveIngestCycleComplete(uint8_t window_mask);
 
 }  // namespace arctic

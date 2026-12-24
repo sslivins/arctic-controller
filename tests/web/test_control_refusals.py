@@ -8,12 +8,21 @@ status says what the card should show, and PUT /api/heatpump/power refuses.
 import json
 import re
 
+import pytest
 from playwright.sync_api import Page, expect
 
 POWER_FAILED_BODY = ("The heat pump didn't accept the command. Use the shut-off switch "
                      "beside the heat pump, or its circuit breaker.")
 POWER_UNAVAILABLE_NOTE = ("Turning the heat pump on or off isn't available on this unit. "
                           "Use the shut-off switch beside the heat pump, or its circuit breaker.")
+
+
+@pytest.fixture(autouse=True)
+def _drop_routes_on_teardown(page: Page):
+    """Unroute before the page closes: a status poll still inside its
+    route.fetch() must not throw into the next test's setup."""
+    yield
+    page.unroute_all(behavior="ignoreErrors")
 
 
 def _fake_status(page: Page, **fields):

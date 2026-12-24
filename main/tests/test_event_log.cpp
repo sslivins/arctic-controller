@@ -157,6 +157,7 @@ void event_names_are_the_documented_api_strings() {
     CHECK(std::strcmp(event_type_name(EVENT_EXT_SENSOR_LOST), "ext_sensor_lost") == 0);
     CHECK(std::strcmp(event_type_name(EVENT_EXT_SENSOR_RESTORED), "ext_sensor_restored") == 0);
     CHECK(std::strcmp(event_type_name(EVENT_PARAM_CHANGED), "param_changed") == 0);
+    CHECK(std::strcmp(event_type_name(EVENT_FAULT_CAPTURE_SUPPRESSED), "fault_capture_suppressed") == 0);
 }
 
 void event_payloads_decode_to_the_documented_api_keys() {
@@ -265,7 +266,8 @@ void categories_match_the_intended_grouping() {
         CHECK(event_type_category(t) == EVENT_CATEGORY_CHANGES);
     }
 
-    const event_type_t system[] = {EVENT_SYSTEM_START, EVENT_CONNECTED, EVENT_FIRMWARE_UPDATED};
+    const event_type_t system[] = {EVENT_SYSTEM_START, EVENT_CONNECTED, EVENT_FIRMWARE_UPDATED,
+                                   EVENT_FAULT_CAPTURE_SUPPRESSED};
     for (event_type_t t : system) {
         CHECK(event_type_category(t) == EVENT_CATEGORY_SYSTEM);
     }

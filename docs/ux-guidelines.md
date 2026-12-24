@@ -93,6 +93,8 @@ rather than matching the surrounding legacy layout.
 - Canadian spelling ("cancelled", "colour"), but prefer words that read
   naturally in both Canada and the US ("support site", not "support
   centre").
+- Event names describe what the user should know, not the internal
+  mechanism, and must not imply a follow-up event that doesn't exist.
 - Times follow the device time zone and the user's 12/24 h setting.
 - **Short dates add the year when it isn't the current year** ("Dec 5",
   but "Dec 5, 2025"). A date without a year must never be ambiguous.
