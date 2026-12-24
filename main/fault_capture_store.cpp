@@ -412,6 +412,31 @@ void Store::push_kill(uint16_t sector, uint8_t what, uint32_t file_id) {
     kill_count_++;
 }
 
+// A file going away may hold its episode's newest durable ledger (a late
+// append lands on the newest file with a free slot, which need not be
+// protected). If no surviving file of a live episode holds a ledger at
+// least as new, the episode's counts are owed again.
+void Store::reowe_ledgers(const FileInfo& f) {
+    for (uint8_t k = 0; k < f.ngroups; ++k) {
+        const Group& g = f.groups[k];
+        if (!(g.flags & kGrpLedger) || (g.flags & (kGrpLegacy | kGrpUntagged))) continue;
+        const uint8_t c = clamp_code(g.code);
+        CodeState& cs = codes_[c];
+        if (!cs.ep_valid || cs.ep_id != g.ep_id || cs.ledger_dirty) continue;
+        bool held = false;
+        for (size_t i = 0; i < kMaxFiles && !held; ++i) {
+            const FileInfo& o = files_[i];
+            if (!o.used || &o == &f) continue;
+            for (uint8_t j = 0; j < o.ngroups && !held; ++j) {
+                const Group& h = o.groups[j];
+                held = h.code == g.code && h.ep_id == g.ep_id && (h.flags & kGrpLedger) &&
+                       !(h.flags & (kGrpLegacy | kGrpUntagged)) && h.led_trips >= g.led_trips;
+            }
+        }
+        if (!held) cs.ledger_dirty = true;
+    }
+}
+
 void Store::delete_file(FileInfo* f, uint8_t why) {
     // Tomb first, then the head's identity, then every data sector's: an
     // interrupted delete can only leave orphans, never a live-looking file.
@@ -419,6 +444,7 @@ void Store::delete_file(FileInfo* f, uint8_t why) {
     // deletion durable.
     const uint32_t id = f->file_id;
     drop_ops_for(id);
+    reowe_ledgers(*f);
     push_kill(f->head, kKillTomb, id);
     push_kill(f->head, kKillZeroHead, id);
     for (uint32_t s = 0; s < nsectors_; ++s) {
@@ -1258,10 +1284,15 @@ Store::Op* Store::op_push(uint8_t type, uint16_t sector, uint32_t off, const voi
     return &op;
 }
 
+// Cancels a file's queued writes (it is being deleted or abandoned). A
+// cancelled ledger write is a failed one: its counts are owed again, so the
+// episode's next append goes to a surviving file.
 void Store::drop_ops_for(uint32_t file_id) {
     for (size_t i = 0; i < op_count_; ++i) {
         Op& op = ops_[(op_head_ + i) % kOpQueue];
-        if (op.file_id == file_id && op.type != kOpErase) op.type = 0;
+        if (op.file_id != file_id || op.type == kOpErase || !op.type) continue;
+        if (op.done == kDoneLedger) ledger_done(op, nullptr, false);
+        op.type = 0;
     }
 }
 
@@ -2101,7 +2132,10 @@ void Store::close_file(uint16_t reason, uint64_t now_mono) {
         // rather than let the file look complete up to its end.
         const size_t n = o.enc.encode_gap(o.last_frame_t, (uint32_t)(o.post_end - o.last_frame_t),
                                           kGapNoFrames, frame_buf_);
-        o.serving_t = o.last_frame_t;
+        // The GAP stands for time up to post_end: past base_end when the
+        // window was extended, so running out here truncates the extension
+        // (the base window, frames up to the bus loss, is stored).
+        o.serving_t = o.post_end > o.base_end ? o.post_end : o.last_frame_t;
         append_bytes(frame_buf_, n, false, false, kWhatGap, now_mono);
         if (!o.active) return;   // the gap could not be stored: the file was closed on error
     }

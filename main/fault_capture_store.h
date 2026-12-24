@@ -633,6 +633,7 @@ private:
     FileInfo* pick_victim(uint8_t code);
     bool evict_one(uint64_t now_mono);
     void delete_file(FileInfo* f, uint8_t why);
+    void reowe_ledgers(const FileInfo& f);
     bool expire(uint64_t now_mono);
     bool stale_step();
     bool is_stale(const FileInfo& f) const;
