@@ -1657,6 +1657,14 @@ const FileSummary* find(const std::vector<FileSummary>& v, uint32_t id) {
     return nullptr;
 }
 
+// find(rig.files(), id): the list is a temporary, so keep it alive until the
+// next such call instead of returning a pointer into a destroyed vector.
+const FileSummary* find(std::vector<FileSummary>&& v, uint32_t id) {
+    static thread_local std::vector<FileSummary> kept;
+    kept = std::move(v);
+    return find(static_cast<const std::vector<FileSummary>&>(kept), id);
+}
+
 // The file whose `code` group holds ordinal `ord`.
 const FileSummary* file_with_ord(const std::vector<FileSummary>& v, uint8_t code, uint16_t ord) {
     for (const auto& f : v) {
@@ -3097,6 +3105,162 @@ void test_first_extension_append_truncates() {
     CHECK(bad == 0);
 }
 
+// Re-review 2: the bus goes out inside the base window, a second trip extends
+// the window, and the close path's trailing GAP (last frame .. extended
+// post_end) is the append that finds no sector. Both the last frame and the
+// marker are before base_end, but the GAP stands for time past it: the file
+// must commit truncated_no_space (complete, verified, marker kept), never
+// no_space. Deterministic replays sweep where the frames stop: noisy frames
+// claim the whole region, then small frames fill its last sector second by
+// second, so one stop point leaves room for the marker but not the GAP.
+void test_trailing_gap_without_frames_truncates() {
+    int runs = 0, hits = 0, bad_nospace = 0, bad = 0;
+    for (uint32_t n = 2; n <= 4; ++n) {
+        for (uint32_t win = 8; win <= 12; win += 2) {
+            for (uint32_t noisy_ms = 0; noisy_ms < win * 1000; noisy_ms += 1000) {
+                for (uint32_t stop_ms = noisy_ms + 1000; stop_ms + 1000 < win * 1000; stop_ms += 1000) {
+                    NorFlash flash(n);
+                    TestEnv env;
+                    env.unix_s = 1766400000;
+                    Config cfg = small_cfg();
+                    cfg.pre_s = win;
+                    cfg.post_s = win;
+                    cfg.quiet_s = 3600;
+                    cfg.flush_bytes = 64;
+                    Rig rig(&flash, &env, cfg, 1);
+                    rig.noisy = 6;
+                    rig.run(rig.now + (win + 5) * 1000);
+                    rig.st->trip(6, rig.now - 500, env.unix_s);
+                    rig.run(rig.now + noisy_ms);
+                    rig.noisy = 0;
+                    rig.run(rig.now + (stop_ms - noisy_ms));   // the last frame is before base_end
+                    const bool full = rig.st->free_sectors() == 0;
+                    rig.bus = false;
+                    rig.st->trip(6, rig.now - 500, env.unix_s);   // extends the window past base_end
+                    rig.run(rig.now + (2 * win + 5) * 1000);   // past the extended post_end
+                    rig.bus = true;
+                    if (flash.violations) bad++;
+                    if (!full) continue;
+                    const uint32_t id = newest_data_file(flash);
+                    const FileSummary* f = id ? find(rig.files(), id) : nullptr;
+                    if (!f || f->code_idx != 6 || f->open) continue;
+                    runs++;
+                    Download d = download(*rig.st, f->id);
+                    if (d.last != Store::Step::End) bad++;
+                    if (d.markers == 0) continue;            // the marker itself ran out: base incomplete
+                    if (f->close_reason == kCloseNoSpace) bad_nospace++;
+                    if (f->close_reason == kCloseTruncatedNoSpace) {
+                        hits++;
+                        if (!f->complete || !f->verified) bad++;
+                        const GroupSummary* g = group_of(*f, 6);
+                        if (!g || !(g->flags & kGrpLedger) || g->led_trips != 2) bad++;   // both trips
+                    }
+                }
+            }
+        }
+    }
+    std::printf("  %d captures on a full region: %d truncated at the trailing GAP, %d no_space with the marker stored, %d bad\n",
+                runs, hits, bad_nospace, bad);
+    CHECK(runs > 20);
+    CHECK(hits + bad_nospace >= 1);   // the sweep reaches the case at all
+    CHECK(bad_nospace == 0);
+    CHECK(bad == 0);
+}
+
+// Re-review 3: reclaim cancels a queued late ledger append. The episode's
+// latest has a full slot table, so the append goes to its trip-2 onset,
+// which another code's capture evicts before the append runs. The
+// cancelled append must leave the counts owed, so a retry lands on a
+// surviving file of the episode. Replays sweep the region size and the
+// other code's trip time; the sweep must hit the window at least once.
+void test_cancelled_ledger_append_retried() {
+    Config cfg = small_cfg();
+    cfg.pre_s = 8;
+    cfg.post_s = 8;
+    cfg.quiet_s = 3600;
+    cfg.onset_n = 2;
+    cfg.valve_trips_per_h = 3;
+    cfg.valve_window_s = 3600;
+    cfg.valve_gap_s = 100000;
+    cfg.ledger_gap_s = 1;
+    int hits = 0, bad = 0, runs = 0;
+    for (uint32_t n = 6; n <= 24; ++n) {
+        for (uint32_t d = 1; d <= 4; ++d) {
+            NorFlash flash(n);
+            TestEnv env;
+            env.unix_s = 1766400000;
+            Rig rig(&flash, &env, cfg, 1);
+            // Trips 1, 2 (onsets), 3 (latest, complete), then trips the valve
+            // keeps from opening captures, each past the latest's window: one
+            // late ledger append each, until the latest's slot table is full.
+            Trips t = every(20, 2, 30, 6);
+            uint64_t last = 0;
+            for (uint32_t i = 0; i < 200; ++i) {
+                last = (90 + 12 * i) * 1000;
+                t.push_back({last, 6});
+            }
+            uint64_t stop = 0;
+            for (const auto& x : t) {
+                rig.run(x.first - 1000);
+                rig.run(x.first, {x});
+                rig.run(x.first + 1000);
+                auto files = rig.files();
+                const FileSummary* l = file_with_ord(files, 6, 3);
+                if (x.first >= 90 * 1000 && l && !l->open && l->complete && l->nrecords >= kMaxTripRecords) {
+                    stop = x.first;
+                    break;
+                }
+            }
+            if (!stop) continue;
+            // One more suppressed trip: its append goes to the trip-2 onset.
+            auto files = rig.files();
+            const FileSummary* o2 = file_with_ord(files, 6, 2);
+            if (getenv("FC_DBG")) {
+                std::printf("n=%u d=%u stop=%llu free=%u\n", (unsigned)n, (unsigned)d, (unsigned long long)stop,
+                            (unsigned)rig.st->free_sectors());
+                for (const auto& f : files) {
+                    std::printf("  id=%u code=%u role=%u nrec=%u sec=%u open=%d hard=%d pub/ver/cmp=%d%d ng=%u cr=%u\n",
+                                (unsigned)f.id, (unsigned)f.code_idx, (unsigned)f.role, (unsigned)f.nrecords,
+                                (unsigned)f.sectors, (int)f.open, (int)f.hard, (int)f.verified, (int)f.complete,
+                                (unsigned)f.ngroups, (unsigned)f.close_reason);
+                }
+            }
+            if (!o2) continue;
+            const uint32_t o2_id = o2->id;
+            const uint64_t tt = rig.now + 1000;
+            rig.run(tt + 60 * 1000, {{tt, 6}, {tt + d * 1000, 7}});
+            runs++;
+            files = rig.files();
+            const bool hit = !find(files, o2_id) && file_with_ord(files, 7, 1);
+            if (getenv("FC_DBG")) {
+                std::printf(" after: hit=%d trips=%u t7=%u nospace=%u evict=%u susp=%u\n", (int)hit,
+                            (unsigned)rig.st->code_trips(6), (unsigned)rig.st->code_trips(7),
+                            (unsigned)rig.st->counters().unstored_no_space,
+                            (unsigned)rig.st->counters().early_evictions, (unsigned)rig.st->counters().suppressed);
+                for (const auto& f : files) {
+                    std::printf("  id=%u code=%u role=%u nrec=%u sec=%u\n", (unsigned)f.id, (unsigned)f.code_idx,
+                                (unsigned)f.role, (unsigned)f.nrecords, (unsigned)f.sectors);
+                }
+            }
+            if (hit) hits++;
+            uint32_t best = 0;
+            for (const auto& f : files) {
+                const GroupSummary* g = group_of(f, 6);
+                if (g && (g->flags & kGrpLedger) && g->led_trips > best) best = g->led_trips;
+            }
+            if (best != rig.st->code_trips(6)) {
+                if (bad++ < 3) {
+                    std::printf("  n=%u d=%u: ledger %u, trips %u, trip-2 onset %s\n", (unsigned)n, (unsigned)d,
+                                (unsigned)best, (unsigned)rig.st->code_trips(6), hit ? "evicted" : "kept");
+                }
+            }
+        }
+    }
+    std::printf("  %d replays, %d evicted the append's target, %d with the ledger behind\n", runs, hits, bad);
+    CHECK(hits > 0);
+    CHECK(bad == 0);
+}
+
 // Item 5 (a): trips from two producer tasks at once (the bus poll task's
 // pseudo-codes, a fault report from another task) all reach the episode
 // count: none lost, none doubled, the queue consistent.
@@ -3870,6 +4034,8 @@ int main(int argc, char** argv) {
         {"review 2: payer by owned sectors", test_payer_uses_owned_sectors},
         {"review 3: legacy secondary never split", test_legacy_secondary_never_split},
         {"review 4: first extension append truncates", test_first_extension_append_truncates},
+        {"re-review 2: trailing GAP without frames truncates", test_trailing_gap_without_frames_truncates},
+        {"re-review 3: cancelled ledger append retried", test_cancelled_ledger_append_retried},
         {"review 5: concurrent producers", test_concurrent_producers},
         {"review 6: failed ledger append not reported", test_failed_ledger_append_not_reported},
         {"review 6: abandoned capture counts unstored", test_abandoned_capture_counts_unstored},

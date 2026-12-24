@@ -455,25 +455,27 @@ def test_pseudo_codes_log_no_user_event(device: DeviceClient, capture_on):
     raw = r.json()
     reg36 = raw["regs"][36 - raw.get("base", 0)]
     before = {c["id"] for c in _list(device)["captures"]}
+
+    def trips(code):
+        """Trips of `code` this test made: the episode ledger, or the highest
+        trip number held by a capture before the ledger is first written."""
+        n = 0
+        for c in _list(device)["captures"]:
+            if c["id"] in before:
+                continue
+            for g in _groups(c, code):
+                n = max(n, (g.get("ledger") or {}).get("trips", 0), *(g["captured"] or [0]))
+        return n
+
     try:
-        for _ in range(3):
+        for i in range(1, 4):
+            # Each edge must be seen before the register flips back.
             _set_register(device, 36, reg36 | 1)
-            time.sleep(6)
+            device.wait_until(f"lockout_set trip {i}", lambda: trips("lockout_set") >= i, timeout=30.0, poll=0.5)
             _set_register(device, 36, reg36 & ~1)
-            time.sleep(6)
+            device.wait_until(f"lockout_cleared trip {i}", lambda: trips("lockout_cleared") >= i,
+                              timeout=30.0, poll=0.5)
     finally:
         _set_register(device, 36, reg36 & ~1)
-
-    def counted():
-        caps = [c for c in _list(device)["captures"] if c["id"] not in before]
-        if any(c["open"] for c in caps):
-            return False
-        trips = {}
-        for c in caps:
-            for g in c.get("groups", []):
-                led = g.get("ledger") or {}
-                trips[g["code"]] = max(trips.get(g["code"], 0), led.get("trips", 0), max(g["captured"] or [0]))
-        return trips.get("lockout_set", 0) == 3 and trips.get("lockout_cleared", 0) == 3
-
-    device.wait_until("pseudo-code trips counted by the ledger", counted, timeout=60.0, poll=1.0)
+    assert trips("lockout_set") == 3 and trips("lockout_cleared") == 3
     assert _pseudo_events(device) == []
