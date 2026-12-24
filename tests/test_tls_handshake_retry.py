@@ -5,8 +5,12 @@ what a stalled controller looks like to the client -- and serves later ones.
 """
 
 import datetime
+import pathlib
+import re
 import socket
 import ssl
+import subprocess
+import sys
 import threading
 import warnings
 
@@ -190,3 +194,35 @@ def test_opt_out_lets_the_stall_fail(stalling_server):
             requests.get(url, timeout=0.3, verify=False)
     assert len(accepted) == 1
     assert requests.get(url, timeout=2, verify=False).text == "ok"
+
+
+# Suites with their own pytest.ini become the rootdir, so pytest does not load
+# tests/conftest.py for them. The device suite ran without the retry this way
+# and failed on a handshake the controller dropped during a WiFi roam scan.
+_TESTS = pathlib.Path(__file__).resolve().parent
+_OWN_ROOT_SUITES = sorted(p.parent for p in _TESTS.glob("*/pytest.ini"))
+# These suites make no requests calls to the controller, so the shim does nothing there.
+_NO_REQUESTS = {"home_assistant"}
+
+
+def test_every_suite_with_its_own_rootdir_is_listed():
+    assert {p.name for p in _OWN_ROOT_SUITES} >= _NO_REQUESTS
+    for suite in _OWN_ROOT_SUITES:
+        if suite.name in _NO_REQUESTS:
+            assert not any(re.search(r"^\s*(import|from) requests\b", f.read_text(encoding="utf-8"), re.M)
+                           for f in suite.rglob("*.py")), f"{suite.name} now uses requests"
+
+
+@pytest.mark.parametrize("suite", [p.name for p in _OWN_ROOT_SUITES if p.name not in _NO_REQUESTS])
+def test_suite_run_on_its_own_loads_the_retry(suite):
+    # Collect the suite the way CI runs it (pytest tests/<suite>/), skipping
+    # the test modules: only the conftests matter here.
+    code = (
+        "import sys, pytest, io, contextlib\n"
+        "with contextlib.redirect_stdout(io.StringIO()):\n"
+        f"    pytest.main(['tests/{suite}', '--co', '-q', '-p', 'no:cacheprovider',\n"
+        "                 '--ignore-glob=*/test_*.py'])\n"
+        "print('loaded' if 'tls_handshake_retry' in sys.modules else 'missing')\n")
+    out = subprocess.run([sys.executable, "-c", code], cwd=_TESTS.parent,
+                         capture_output=True, text=True, timeout=120)
+    assert out.stdout.strip().splitlines()[-1:] == ["loaded"], out.stdout + out.stderr

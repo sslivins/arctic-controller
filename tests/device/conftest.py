@@ -5,10 +5,18 @@ Example: ARCTIC_URL=http://192.168.1.42 pytest
 """
 
 import os
+import sys
 import time
 import json
 import pytest
 from pathlib import Path
+
+# tests/device/pytest.ini makes this directory the rootdir, so pytest never
+# loads tests/conftest.py here. Load its TLS handshake retry directly, or a
+# handshake the controller drops (WiFi scan, busy server) fails the test.
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import tls_handshake_retry  # noqa: E402  patches requests/urllib3 on import
+
 from device_client import DeviceClient
 from screens import SUB_SCREENS_BY_NAME
 
@@ -330,3 +338,7 @@ def pytest_runtest_makereport(item, call):
             _consecutive_failures += 1
         elif rep.when == "call" and rep.passed:
             _consecutive_failures = 0
+
+
+def pytest_terminal_summary(terminalreporter):
+    tls_handshake_retry.terminal_summary(terminalreporter)
