@@ -5488,14 +5488,14 @@ static void fc_add_code_stats(DiagJsonStream& out)
 static void fc_add_episodes(DiagJsonStream& out, const fc::FileSummary& s)
 {
     EXT_RAM_BSS_ATTR static fc::FileSummary all[fc::kMaxFiles];
-    EXT_RAM_BSS_ATTR static uint16_t ords[fc::kMaxFiles];
+    // Exact union of every surviving ordinal (a bitmap: an episode can keep
+    // more than kMaxFiles or kMaxTripRecords of them across its files).
+    EXT_RAM_BSS_ATTR static fc::OrdinalSet ords;
     const size_t n = fault_capture::list(all, fc::kMaxFiles);
     bool first_ep = true;
     for (uint8_t k = 0; k < s.ngroups && k < fc::kMaxGroups; ++k) {
         const fc::GroupSummary& g = s.groups[k];
         if (g.flags & (fc::kGrpLegacy | fc::kGrpUntagged)) continue;
-        uint32_t trips = 0, last_unix = 0, dropped = 0;
-        size_t no = 0;
         out.add("%s{\"code\":\"%s\",\"episode_id\":%lu,\"first_unix\":%lu,\"kept\":[", first_ep ? "" : ",",
                 fault_capture::code_name_for_idx(g.code), (unsigned long)g.ep_id, (unsigned long)g.ep_first_unix);
         first_ep = false;
@@ -5509,24 +5509,17 @@ static void fc_add_episodes(DiagJsonStream& out, const fc::FileSummary& s)
                 }
                 out.add("%s%lu", first_id ? "" : ",", (unsigned long)f.id);
                 first_id = false;
-                if (h.flags & fc::kGrpLedger) {
-                    if (h.led_trips > trips) trips = h.led_trips;
-                    if (h.led_unix > last_unix) last_unix = h.led_unix;
-                    if (h.led_dropped > dropped) dropped = h.led_dropped;
-                }
-                for (uint32_t r = 0; r < fc::kMaxTripRecords; ++r) {
-                    if (f.rec_grp[r] != j || f.rec_ord[r] == fc::kOrdinalUnknown) continue;
-                    if (f.rec_ord[r] > trips) trips = f.rec_ord[r];
-                    if (no < fc::kMaxFiles) ords[no++] = f.rec_ord[r];
-                }
+                break;
             }
         }
-        std::sort(ords, ords + no);
-        out.add("],\"trips\":%lu,\"last_unix\":%lu,\"not_recorded\":%lu,\"captured\":[", (unsigned long)trips,
-                (unsigned long)last_unix, (unsigned long)dropped);
-        for (size_t i = 0; i < no; ++i) {
-            if (i && ords[i] == ords[i - 1]) continue;
-            out.add("%s%u", i ? "," : "", (unsigned)ords[i]);
+        const fc::EpisodeTotals t = fc::episode_totals(all, n, g.code, g.ep_id, &ords);
+        out.add("],\"trips\":%lu,\"last_unix\":%lu,\"not_recorded\":%lu,\"captured\":[", (unsigned long)t.trips,
+                (unsigned long)t.last_unix, (unsigned long)t.dropped);
+        bool first_ord = true;
+        for (uint32_t o = 1; o < fc::kOrdinalUnknown; ++o) {
+            if (!ords.has((uint16_t)o)) continue;
+            out.add("%s%u", first_ord ? "" : ",", (unsigned)o);
+            first_ord = false;
         }
         out.add("]}");
     }

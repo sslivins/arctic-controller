@@ -83,8 +83,18 @@ private:
     uint32_t base_ = 0;
 };
 
+// trip() callers (bus poll task, demo task, HTTP demo path). A mutex, not a
+// spinlock: the callers run at different priorities on either core.
+SemaphoreHandle_t g_trip_lock = nullptr;
+
 class EnvImpl : public fc::Env {
 public:
+    void producer_lock() override {
+        if (g_trip_lock) xSemaphoreTake(g_trip_lock, portMAX_DELAY);
+    }
+    void producer_unlock() override {
+        if (g_trip_lock) xSemaphoreGive(g_trip_lock);
+    }
     uint32_t unix_now() override {
         if (!time_mgr_is_synced()) return 0;
         const time_t t = time(nullptr);
@@ -114,7 +124,12 @@ public:
         if (!b || b->id >= arctic::MaconFaultId::Count) return fc::kCodeUnknown;
         return (uint8_t)b->id;
     }
-    void on_suppressed(uint16_t site) override { event_log_record(EVENT_FAULT_CAPTURE_SUPPRESSED, site); }
+    // The store never reports a pseudo-code here; the check keeps an
+    // unverified condition out of the user's event log regardless.
+    void on_suppressed(uint16_t site) override {
+        if (fc::pseudo_code_idx(site) != 0xFF) return;
+        event_log_record(EVENT_FAULT_CAPTURE_SUPPRESSED, site);
+    }
     const char* fw_version() override {
         const esp_app_desc_t* d = esp_app_get_description();
         return d ? d->version : "";
@@ -244,6 +259,7 @@ void init() {
     s_lock = xSemaphoreCreateMutex();
     s_dl_done = xSemaphoreCreateBinary();
     s_snap_lock = xSemaphoreCreateMutex();
+    g_trip_lock = xSemaphoreCreateMutex();
     void* sm = tracked_alloc(sizeof(fc::Store));
     void* rm = tracked_alloc(sizeof(fc::FrameRing));
     auto* slots = static_cast<fc::RingSlot*>(tracked_alloc(sizeof(fc::RingSlot) * kRingSlots));
@@ -251,7 +267,7 @@ void init() {
     void* dm = tracked_alloc(sizeof(Download));
     s_snap[0] = static_cast<Snapshot*>(tracked_alloc(sizeof(Snapshot)));
     s_snap[1] = static_cast<Snapshot*>(tracked_alloc(sizeof(Snapshot)));
-    if (!s_lock || !s_dl_done || !s_snap_lock || !sm || !rm || !slots || !s_otadata || !dm || !s_snap[0] ||
+    if (!s_lock || !s_dl_done || !s_snap_lock || !g_trip_lock || !sm || !rm || !slots || !s_otadata || !dm || !s_snap[0] ||
         !s_snap[1]) {
         fail_init("no_memory");
         return;

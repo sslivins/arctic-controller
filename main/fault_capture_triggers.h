@@ -9,9 +9,14 @@
  *   lockout_cleared    @36 bit0   1 -> 0
  *   freeze_protection  @3 == 2    entered (other -> 2)
  *
- * The first observation of a register after boot, or after more than
- * kRebaselineMs without one (bus outage, reconnect), only sets the
- * baseline: a state already active then is not a trip.
+ * The first observation of a register after boot, or the first after a
+ * reconnect, only sets the baseline: a state already active then is not a
+ * trip. A reconnect is the boundary the telemetry "connected" flag uses: no
+ * telemetry-window answer for more than kRebaselineMs (90 s, the telemetry
+ * freshness; heatpump_controller.cpp asserts they match). Observations are
+ * made only on refreshes where that window answered, so a gap between two
+ * of them longer than that is exactly a disconnected spell; any shorter gap
+ * keeps the baseline and an edge across it is a trip.
  *
  * Pure (no ESP-IDF): the native tests drive it directly.
  */
@@ -28,7 +33,7 @@ public:
     static constexpr uint16_t kLockoutMask = 0x0001;
     static constexpr uint16_t kModeReg = 3;
     static constexpr uint16_t kModeFreezeProtection = 2;
-    static constexpr uint32_t kRebaselineMs = 30000;
+    static constexpr uint32_t kRebaselineMs = 90000;
     static constexpr size_t kMaxSites = 3;
 
     // One image refresh. `have_*`: the register was read this refresh.

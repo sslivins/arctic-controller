@@ -2154,7 +2154,7 @@
         case "setpoint_changed":
           return event.setpoint ? `${setpointNames[event.setpoint] || titleCase(event.setpoint)}: ${temp(event.from)} → ${temp(event.to)}` : "";
         case "error_appeared": case "error_cleared": case "fault_capture_suppressed":
-          return event.fault_code ? `(${event.fault_code}) ${event.fault_label || ""}`.trim() : (event.fault_label || "");
+          return event.fault_code ? `(${event.fault_code}) ${event.fault_label || ""}`.trim() : "";
         case "watchdog_reset": return watchdogNames[event.watchdog] || "";
         case "network_recovered": case "web_server_recovered": return recoveryNames[event.recovery] || "";
         case "web_server_down": case "https_fallback": return webServerCauseNames[event.cause] || "";

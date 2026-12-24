@@ -8,7 +8,6 @@
 #include "event_log_screen.h"
 #include "nav_bar.h"
 #include "event_log.h"
-#include "fault_capture_store.h"
 #include "heatpump_errors.h"
 #include "macon_advanced_params.h"
 #include "macon_faults.h"
@@ -329,18 +328,9 @@ static void format_event_detail(char* buf, size_t buf_size, const event_entry_t*
             const arctic::MaconFaultSiteId site =
                 static_cast<arctic::MaconFaultSiteId>(p);
             const arctic::MaconFaultBit* fb = arctic::macon_fault_bit_for_site(site);
-            const fc::PseudoCode* pc = evt->type == EVENT_FAULT_CAPTURE_SUPPRESSED
-                                           ? fc::pseudo_code_for_site((uint16_t)p)
-                                           : nullptr;
             if (fb != nullptr) {
                 snprintf(buf, buf_size, "(%s) %s", fb->code,
                          i18n_get_key(fb->label_msg_id, fb->label));
-            } else if (pc != nullptr) {
-                // Controller-defined condition (#449): label only, no code.
-                string_id_t id = STR_CAPTURE_FREEZE_PROTECTION;
-                if (pc->idx == fc::kCodeLockoutSet) id = STR_CAPTURE_LOCKOUT_SET;
-                else if (pc->idx == fc::kCodeLockoutCleared) id = STR_CAPTURE_LOCKOUT_CLEARED;
-                snprintf(buf, buf_size, "%s", i18n_get(id));
             } else {
                 snprintf(buf, buf_size, "Error %u", (unsigned)site);
             }

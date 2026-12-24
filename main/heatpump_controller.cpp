@@ -81,6 +81,8 @@ static uint64_t s_migrate_ws = 0;
 static SemaphoreHandle_t s_persist_mutex = nullptr;
 static energy::Day s_ledger_day = {};
 static constexpr uint32_t TELEMETRY_FRESHNESS_MS = 90000;
+static_assert(TELEMETRY_FRESHNESS_MS == fc::StateTriggers::kRebaselineMs,
+              "pseudo-code reconnect boundary is the telemetry connected flag's");
 static_assert(TELEMETRY_FRESHNESS_MS == TelemetryFeed::kFreshnessMs,
               "snapshot and per-field freshness must agree");
 // Per-field freshness (each reading ages on the window that carried it) and
@@ -688,7 +690,8 @@ static void pushCaptureFrame(uint8_t mask) {
     // the bus poll task or the demo task, never both, so the tracker needs no
     // lock. @3 and @36 are in the telemetry window (mask bit 1): a refresh
     // where it didn't answer is no observation (the image would hold the old
-    // value, or zero before the first read).
+    // value, or zero before the first read). fault_capture::trip() serialises
+    // these trips with the fault-edge trips of other tasks.
     if (!(mask & 2)) return;
     static fc::StateTriggers s_triggers;
     auto reg = [&](uint16_t addr, uint16_t* v) {

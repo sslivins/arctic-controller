@@ -48,6 +48,37 @@ const char* role_name(uint8_t role) {
     }
 }
 
+void OrdinalSet::clear() { memset(bits, 0, sizeof(bits)); }
+
+size_t OrdinalSet::count() const {
+    size_t n = 0;
+    for (uint32_t w : bits) n += (size_t)__builtin_popcount(w);
+    return n;
+}
+
+EpisodeTotals episode_totals(const FileSummary* files, size_t n, uint8_t code, uint32_t ep_id, OrdinalSet* ords) {
+    EpisodeTotals t{0, 0, 0};
+    ords->clear();
+    for (size_t i = 0; i < n; ++i) {
+        const FileSummary& f = files[i];
+        for (uint8_t j = 0; j < f.ngroups && j < kMaxGroups; ++j) {
+            const GroupSummary& h = f.groups[j];
+            if (h.code != code || h.ep_id != ep_id || (h.flags & (kGrpLegacy | kGrpUntagged))) continue;
+            if (h.flags & kGrpLedger) {
+                if (h.led_trips > t.trips) t.trips = h.led_trips;
+                if (h.led_unix > t.last_unix) t.last_unix = h.led_unix;
+                if (h.led_dropped > t.dropped) t.dropped = h.led_dropped;
+            }
+            for (uint32_t r = 0; r < kMaxTripRecords; ++r) {
+                if (f.rec_grp[r] != j || f.rec_ord[r] == kOrdinalUnknown) continue;
+                if (f.rec_ord[r] > t.trips) t.trips = f.rec_ord[r];
+                ords->add(f.rec_ord[r]);
+            }
+        }
+    }
+    return t;
+}
+
 uint16_t base_sectors(const Config& cfg) {
     const uint64_t window_ms = ((uint64_t)cfg.pre_s + cfg.post_s) * 1000ull;
     const uint64_t spacing = cfg.min_frame_ms > kFrameJitterMs + 1 ? cfg.min_frame_ms - kFrameJitterMs : 1;
@@ -248,6 +279,7 @@ void Store::compute_roles() {
             g.role = kRoleNone;
             g.mid_ok = false;
             g.prot = false;
+            g.edge = false;
             g.lep = f.file_id;
             g.ep_latest = 0;
         }
@@ -338,6 +370,7 @@ void Store::compute_roles() {
                 }
                 g.mid_ok = pv && nx &&
                            within_quiet(pv->f->groups[pv->g].last, nx->f->groups[nx->g].first, cfg_.quiet_s);
+                g.edge = !pv || !nx;
                 for (size_t k = 0; k < n && !g.prot; ++k) g.prot = e[k].ekey == e[i].ekey && e[k].f->hard;
                 continue;
             }
@@ -463,15 +496,17 @@ bool Store::stale_step() {
 }
 
 // Deleting f to make room for code `code`'s episode `ekey`: never a hard,
-// open or overflow file, and never an onset or latest of any other group;
-// a legacy group elsewhere only if its episode stays whole or unprotected.
+// open or overflow file, and never an onset or latest of any other group.
+// A legacy group of another (code, episode) never splits: f must be a file
+// its episode keeps whole without (mid_ok), or, for an unprotected episode,
+// its first or last file (deleting an end only shortens the episode).
 bool Store::evictable(const FileInfo& f, uint8_t code, uint64_t ekey) const {
     if (!f.used || !f.published || f.open || f.hard || f.overflow) return false;
     for (uint8_t k = 0; k < f.ngroups; ++k) {
         const Group& g = f.groups[k];
         if (g.code == code && ekey_of(f, g) == ekey) continue;
         if (g.flags & kGrpLegacy) {
-            if (!g.mid_ok && g.prot) return false;
+            if (!g.mid_ok && (g.prot || !g.edge)) return false;
         } else if (g.role == kRoleOnset || g.role == kRoleLatest) {
             return false;
         }
@@ -538,7 +573,7 @@ bool Store::evict_one(uint64_t now_mono) {
         const FileInfo& f = files_[i];
         if (!f.used || !f.published) continue;
         for (uint8_t c = 0; c < kCodeBuckets; ++c) {
-            if ((f.codes >> c) & 1ull) usage[c] += f.max_sectors;
+            if ((f.codes >> c) & 1ull) usage[c] += owned_sectors(f);
         }
     }
     uint64_t tried = 0;
@@ -582,6 +617,13 @@ int Store::alloc_sector(uint64_t now_mono) {
     return -1;
 }
 
+// Sectors a file holds now: the open file's allocated sectors, else its
+// commit list (or walk) length. Never the open file's walk limit.
+uint32_t Store::owned_sectors(const FileInfo& f) const {
+    if (o_ && o_->active && o_->file_id == f.file_id) return o_->nsec;
+    return f.max_sectors;   // a closing file's is its sector count already
+}
+
 bool Store::sector_available() const {
     for (uint32_t s = 0; s < nsectors_; ++s) {
         if (sec_[s].state == kSecErased || sec_[s].state == kSecDirty) return true;
@@ -600,48 +642,68 @@ uint32_t Store::free_sectors() const {
 // Reclaim for one sector of the open file is spread over writer passes:
 // alloc_sector() never evicts or runs kills itself. False means "wait": the
 // kill queue is draining (one small write per service() pass) and the caller
-// retries on a later pass. At most one file is evicted per call and
-// kMaxReclaimEvictions per allocation. When nothing can be reclaimed it
-// answers true and the allocation fails as "no space".
+// retries on a later pass. At most one file is evicted per call. Evictions
+// are not counted, only those that freed nothing once their kills drained
+// (kMaxReclaimStalls). When nothing can be reclaimed it answers true and the
+// allocation fails as "no space".
 bool Store::reclaim_ready(uint64_t now_mono) {
     if (sector_available()) {
-        reclaim_evictions_ = 0;
+        reclaim_pending_ = false;
+        reclaim_stalls_ = 0;
         return true;
     }
     if (kill_count_) {
         counters_.reclaim_waits++;
         return false;
     }
-    if (reclaim_evictions_ < kMaxReclaimEvictions && evict_one(now_mono)) {
-        reclaim_evictions_++;
-        if (sector_available()) return true;
-        counters_.reclaim_waits++;
-        return false;
+    if (reclaim_pending_) {
+        reclaim_pending_ = false;
+        if (free_sectors() <= reclaim_mark_) reclaim_stalls_++;
     }
+    if (reclaim_stalls_ < kMaxReclaimStalls) {
+        reclaim_mark_ = free_sectors();
+        if (evict_one(now_mono)) {
+            reclaim_pending_ = true;
+            if (sector_available()) return true;
+            counters_.reclaim_waits++;
+            return false;
+        }
+    }
+    reclaim_stalls_ = 0;
     return true;
 }
 
 // Before a capture opens: a free file slot and base_sectors() free sectors,
-// evicting under the retention rules (one file per pass while kills drain,
-// at most kMaxReserveEvictions per reservation). NoSpace when no eligible
-// file is left: the trip is then counted, not captured.
+// evicting under the retention rules (one file per pass while kills drain).
+// Successful evictions are not limited: a rare code's capture is stored
+// whenever deleting eligible files can make the room. NoSpace when no
+// eligible file is left, or after kMaxReserveStalls evictions that freed
+// nothing: the trip is then counted, not captured.
 Store::Reserve Store::reserve(uint64_t now_mono) {
     uint32_t need = base_sectors(cfg_);
     if (need > nsectors_) need = nsectors_;
     for (;;) {
-        if (files_used() < kMaxFiles && free_sectors() >= need) {
-            reserve_evictions_ = 0;
+        const uint32_t free_now = free_sectors();
+        if (files_used() < kMaxFiles && free_now >= need) {
+            reserve_pending_ = false;
+            reserve_stalls_ = 0;
             return Reserve::Ready;
         }
         if (kill_count_) {
             counters_.reclaim_waits++;
             return Reserve::Wait;
         }
-        if (reserve_evictions_ >= kMaxReserveEvictions || !evict_one(now_mono)) {
-            reserve_evictions_ = 0;
+        if (reserve_pending_) {
+            reserve_pending_ = false;
+            if (free_now <= reserve_mark_) reserve_stalls_++;
+        }
+        reserve_mark_ = free_now;
+        if (reserve_stalls_ >= kMaxReserveStalls || !evict_one(now_mono)) {
+            reserve_pending_ = false;
+            reserve_stalls_ = 0;
             return Reserve::NoSpace;
         }
-        reserve_evictions_++;
+        reserve_pending_ = true;
     }
 }
 
@@ -740,6 +802,34 @@ Store::Step Store::walk_step(Walk* w, uint8_t* buf, uint16_t* len, uint8_t* flag
     }
 }
 
+// The committed sector list against flash, shared by the boot scan and the
+// live read-back so both accept exactly the same files: every listed sector
+// carries a live header of this file at its index (read from flash, not the
+// RAM index) and is the only such sector the index knows. Returns the number
+// of leading sectors that check out (== sector_count when the list is whole)
+// or -1 on a read error.
+int Store::check_commit_list(uint32_t file_id, uint16_t head, const CommitRecord& c) {
+    if (c.sector_count == 0 || c.sector_count > kMaxFileSectors || c.sectors[0] != head) return 0;
+    for (uint16_t i = 0; i < c.sector_count; ++i) {
+        const uint16_t at = c.sectors[i];
+        if (at >= nsectors_) return i;
+        SectorHeader h;
+        if (!flash_->read((uint32_t)at * kSectorSize, &h, sizeof(h))) {
+            counters_.read_errors++;
+            return -1;
+        }
+        if (!sector_header_live(h) || h.file_id != file_id || h.index != i ||
+            h.kind != (i == 0 ? kKindHead : kKindData)) {
+            return i;
+        }
+        if (i == 0) continue;
+        bool dup = false;
+        const int idx = sector_of(file_id, i, &dup);
+        if (dup || idx != (int)at) return i;
+    }
+    return c.sector_count;
+}
+
 // Read-back of a committed 3.17.1 file before it may replace anything: the
 // head (descriptor, commit record and word) and then every chunk against the
 // committed length and crc, one chunk per pass. Verified files may become
@@ -764,7 +854,11 @@ void Store::verify_step() {
         f->verify_pending = false;
         roles_dirty_ = true;
         if (ok) {
+            // Complete only now: the read-back is the same check the next
+            // boot's scan makes, so a file is never reported complete (or
+            // allowed to replace a latest) before it would survive a reboot.
             f->verified = true;
+            f->complete = f->close_reason == kClosePostDone || f->close_reason == kCloseTruncatedNoSpace;
             counters_.verified++;
             stale_pending_ = true;
         } else {
@@ -796,6 +890,15 @@ void Store::verify_step() {
         if (!descriptor_valid(d) || d.file_id != f->file_id || word != 0 || !commit_valid(c) ||
             c.payload_bytes != f->payload_bytes || c.payload_crc != f->payload_crc ||
             c.sector_count != f->max_sectors || c.sectors[0] != f->head) {
+            finish(false);
+            return;
+        }
+        const int good = check_commit_list(f->file_id, f->head, c);
+        if (good < 0) {
+            read_error();
+            return;
+        }
+        if (good != c.sector_count) {
             finish(false);
             return;
         }
@@ -936,19 +1039,10 @@ void Store::scan_head(uint16_t s, const SectorHeader& h) {
     Walk* w = scan_walk_;
     bool list_ok = true;
     if (committed) {
-        f->max_sectors = c.sector_count;
-        if (c.sector_count == 0 || c.sector_count > kMaxFileSectors || c.sectors[0] != s) {
-            list_ok = false;
-            f->max_sectors = 0;
-        }
-        for (uint16_t i = 1; i < c.sector_count && list_ok; ++i) {
-            bool dup = false;
-            const int at = sector_of(f->file_id, i, &dup);
-            if (dup || at < 0 || (uint32_t)at >= nsectors_ || (uint16_t)at != c.sectors[i]) {
-                f->max_sectors = i;
-                list_ok = false;
-            }
-        }
+        const int good = check_commit_list(f->file_id, s, c);
+        if (good < 0) scan_ok_ = false;
+        list_ok = good == c.sector_count;
+        f->max_sectors = good < 0 ? 0 : (uint16_t)good;
     }
     walk_init(w, *f);
     if (committed) {
@@ -1230,11 +1324,44 @@ void Store::run_kill(const Kill& k) {
     if (dead && si.state == kSecDying) si = SecInfo{kSecDirty, 0, 0, 0};
 }
 
+// A ledger write (late, or the close's batch) finished. Durable: the file's
+// listed ledger takes the values. Failed: the episode's counts stay pending
+// and are owed again (a later append, to a fresh slot).
+void Store::ledger_done(const Op& op, FileInfo* f, bool ok) {
+    for (uint16_t off = 0; off + kTripRecordSize <= op.len; off += kTripRecordSize) {
+        TripRecord r;
+        memcpy(&r, op.data + off, sizeof(r));
+        const uint8_t code = clamp_code(r.code_idx);
+        if (!ok) {
+            CodeState& cs = codes_[code];
+            if (cs.ep_valid && cs.ep_id == r.mono_offset_ms) cs.ledger_dirty = true;
+            continue;
+        }
+        if (op.slot == 1) counters_.ledger_appends++;
+        if (!f) continue;
+        for (uint8_t i = 0; i < f->ngroups; ++i) {
+            Group& g = f->groups[i];
+            if (g.code != code || g.ep_id != r.mono_offset_ms || (g.flags & (kGrpLegacy | kGrpUntagged))) continue;
+            // A late record never moves the ledger back (an older in-flight
+            // write completing after a newer one).
+            if ((g.flags & kGrpLedger) && g.led_trips > r.site) continue;
+            g.flags |= kGrpLedger;
+            g.led_trips = r.site;
+            g.led_unix = r.unix_s;
+            g.led_dropped = r.ordinal;
+        }
+    }
+}
+
 void Store::op_complete(const Op& op, bool ok) {
     FileInfo* f = op.file_id ? find_file(op.file_id) : nullptr;
+    if (op.done == kDoneLedger) {
+        ledger_done(op, f, ok);
+        if (!ok) counters_.op_errors++;
+        return;   // a failure costs those records only; the slots stay used
+    }
     if (!ok) {
         counters_.op_errors++;
-        if (op.done == kDoneLedger) return;   // costs that record only; the slot stays used
         if (op.done == kDoneSync && f) {
             f->sync_pending = false;
             f->sync_next_slot++;
@@ -1303,7 +1430,9 @@ void Store::op_complete(const Op& op, bool ok) {
             f->payload_crc = op.dur_crc;
             f->prefix_bytes = op.dur_bytes;
             f->prefix_frames = op.dur_frames;
-            f->complete = f->close_reason == kClosePostDone || f->close_reason == kCloseTruncatedNoSpace;
+            // Not complete until the read-back passes (verify_step).
+            f->complete = f->fmt != kFmtEpisodes &&
+                          (f->close_reason == kClosePostDone || f->close_reason == kCloseTruncatedNoSpace);
             f->verify_pending = f->fmt == kFmtEpisodes;
             roles_dirty_ = true;
             break;
@@ -1318,7 +1447,7 @@ void Store::op_complete(const Op& op, bool ok) {
 }
 
 // ---------------------------------------------------------------------------
-// Trips (lock-free single producer)
+// Trips (single producer at a time: Env::producer_lock; lock-free consumer)
 // ---------------------------------------------------------------------------
 // Admission is per code: a code that already has a trip queued is admitted
 // only while fewer than kTripQueueShared trips are queued, so one code's
@@ -1326,6 +1455,12 @@ void Store::op_complete(const Op& op, bool ok) {
 // summarised (count, first and last time) and carried by that code's next
 // admitted trip.
 void Store::trip(uint16_t site, uint64_t t_mono, uint32_t unix_s) {
+    env_->producer_lock();
+    trip_locked(site, t_mono, unix_s);
+    env_->producer_unlock();
+}
+
+void Store::trip_locked(uint16_t site, uint64_t t_mono, uint32_t unix_s) {
     const uint8_t c = clamp_code(env_->code_idx(site));
     const uint32_t h = trip_head_.load(std::memory_order_relaxed);
     const uint32_t t = trip_tail_.load(std::memory_order_acquire);
@@ -1523,16 +1658,16 @@ bool Store::ledger_append(uint8_t code, bool force) {
     if (!op) return false;
     op->file_id = target->file_id;
     op->done = kDoneLedger;
+    op->slot = 1;   // a late append (counted in ledger_appends once durable)
+    // The slot is used from now on, even if the write fails (it may be
+    // torn): a retry takes the next one. The file's ledger, as listed,
+    // changes only when the write is durable (op_complete); until then the
+    // episode's counts stay pending in RAM and a failure re-marks them.
     target->nrecords++;
-    Group& g = target->groups[tg];
-    g.flags |= kGrpLedger;
-    g.led_trips = r.site;
-    g.led_unix = r.unix_s;
-    g.led_dropped = r.ordinal;
+    (void)tg;
     cs.ledger_dirty = false;
     cs.has_ledger_t = true;
     cs.last_ledger = (int64_t)now_mono_;
-    counters_.ledger_appends++;
     return true;
 }
 
@@ -1612,7 +1747,7 @@ void Store::add_trip_record(const TripEvent& t, const Decision& d) {
         seal_slot(&tag);
         write_slot(tag);
         og = o.ngroups++;
-        o.groups[og] = OGroup{t.code, cs.ep_id, cs.count, cs.dropped, cs.last_unix};
+        o.groups[og] = OGroup{t.code, cs.ep_id, cs.count, cs.dropped, cs.last_unix, 0};
         if (f) add_group(f, t.code, cs.ep_id, 0, cs.first_unix);
     }
     TripRecord r{};
@@ -1626,6 +1761,7 @@ void Store::add_trip_record(const TripEvent& t, const Decision& d) {
     const uint8_t slot = o.nrecords;
     write_slot(r);
     o.triggered = true;
+    o.groups[og].in_file++;
     if (f) {
         int fg = -1;
         for (uint8_t k = 0; k < f->ngroups && fg < 0; ++k) {
@@ -1637,6 +1773,7 @@ void Store::add_trip_record(const TripEvent& t, const Decision& d) {
     sync_open_group(t.code);
     if (r.kind != kTripTrigger && o.enc.has_key()) {
         const size_t n = o.enc.encode_trip(t.t_mono, r.kind, t.site, frame_buf_);
+        o.serving_t = t.t_mono;
         append_bytes(frame_buf_, n, false, false, kWhatMark, 0);
     }
 }
@@ -1748,6 +1885,7 @@ bool Store::open_file(const TripEvent& t, const Decision& d, uint64_t now_mono) 
     }
     o.staged_since = now_mono;
     o.last_frame_t = 0;
+    o.serving_t = 0;
     o.gap_reason = 0;
     o.enc.reset(pre_start, cfg_.keyframe_s * 1000);
     ring_->take_pending_gap();
@@ -1812,9 +1950,12 @@ bool Store::new_sector(uint64_t now_mono) {
     const int s = alloc_sector(now_mono);
     if (s < 0) {
         if (o.prew_queued) {
-            if (o.last_frame_t >= o.base_end) {
+            if (o.serving_t >= o.base_end || o.last_frame_t >= o.base_end) {
                 // An extension found no room without breaking protection:
-                // the capture ends here, complete for what it holds.
+                // the capture ends here, complete for what it holds. Judged
+                // by the append being served (a frame, its GAP or a trip
+                // marker), not the last one stored: the first extension
+                // append can be the one that runs out.
                 counters_.truncated_no_space++;
                 codes_[o.code].stats.truncated_no_space++;
                 close_file(kCloseTruncatedNoSpace, now_mono);
@@ -1872,6 +2013,7 @@ bool Store::append_bytes(const uint8_t* data, size_t n, bool pre, bool key, uint
 
 void Store::append_frame(const RegFrame& f, bool pre, uint64_t now_mono) {
     OpenFile& o = *o_;
+    o.serving_t = f.t_ms;   // its GAP and the frame both serve this time
     if (o.enc.has_key() && o.last_frame_t && f.t_ms > o.last_frame_t) {
         const uint64_t dt = f.t_ms - o.last_frame_t;
         // A known loss (ring overrun, producer drop) is recorded whatever the
@@ -1912,15 +2054,36 @@ void Store::end_pre(uint64_t now_mono) {
     o.pre_phase = false;
 }
 
+bool Store::episode_has_file(uint8_t code, uint32_t ep_id) const {
+    for (size_t i = 0; i < kMaxFiles; ++i) {
+        const FileInfo& f = files_[i];
+        if (!f.used || !(f.published || f.open)) continue;
+        for (uint8_t k = 0; k < f.ngroups; ++k) {
+            const Group& g = f.groups[k];
+            if (g.code == code && g.ep_id == ep_id && !(g.flags & (kGrpLegacy | kGrpUntagged))) return true;
+        }
+    }
+    return false;
+}
+
 void Store::abandon_file() {
     OpenFile& o = *o_;
     if (!o.active) return;
     drop_ops_for(o.file_id);
     FileInfo* f = find_file(o.file_id);
     o.active = false;
-    // Its trips are recorded nowhere now.
-    for (uint8_t k = 0; k < o.ngroups; ++k) note_unrecorded(o.groups[k].code);
     if (f) delete_file(f, kDelAbandoned);
+    // Its trips are recorded nowhere now: they are the episode's unrecorded
+    // trips, and an episode this file alone held has no file any more (it is
+    // listed as unstored and, once over, counted as uncaptured).
+    for (uint8_t k = 0; k < o.ngroups; ++k) {
+        const OGroup& g = o.groups[k];
+        CodeState& cs = codes_[g.code];
+        if (!cs.ep_valid || cs.ep_id != g.ep_id) continue;
+        cs.dropped = cs.dropped > UINT32_MAX - g.in_file ? UINT32_MAX : cs.dropped + g.in_file;
+        if (!episode_has_file(g.code, g.ep_id)) cs.has_file = false;
+        note_unrecorded(g.code);
+    }
 }
 
 void Store::close_file(uint16_t reason, uint64_t now_mono) {
@@ -1938,6 +2101,7 @@ void Store::close_file(uint16_t reason, uint64_t now_mono) {
         // rather than let the file look complete up to its end.
         const size_t n = o.enc.encode_gap(o.last_frame_t, (uint32_t)(o.post_end - o.last_frame_t),
                                           kGapNoFrames, frame_buf_);
+        o.serving_t = o.last_frame_t;
         append_bytes(frame_buf_, n, false, false, kWhatGap, now_mono);
         if (!o.active) return;   // the gap could not be stored: the file was closed on error
     }
@@ -1957,17 +2121,6 @@ void Store::close_file(uint16_t reason, uint64_t now_mono) {
             r.mono_offset_ms = g.ep_id;
             r.ordinal = sat16(g.dropped);
             seal_slot(&r);
-            if (f) {
-                for (uint8_t i = 0; i < f->ngroups; ++i) {
-                    Group& fg = f->groups[i];
-                    if (fg.code == g.code && fg.ep_id == g.ep_id && !(fg.flags & (kGrpLegacy | kGrpUntagged))) {
-                        fg.flags |= kGrpLedger;
-                        fg.led_trips = r.site;
-                        fg.led_unix = r.unix_s;
-                        fg.led_dropped = r.ordinal;
-                    }
-                }
-            }
             CodeState& cs = codes_[g.code];
             if (cs.ep_id == g.ep_id && cs.count == g.count && cs.dropped == g.dropped) cs.ledger_dirty = false;
         }
@@ -2116,7 +2269,7 @@ void Store::pump(uint64_t now_mono) {
                 note_unrecorded(t.code);
                 if (!cs.logged_window) {
                     cs.logged_window = true;
-                    env_->on_suppressed(t.site);
+                    if (!is_pseudo_code(t.code)) env_->on_suppressed(t.site);
                 }
                 continue;
             }
@@ -2137,7 +2290,7 @@ void Store::pump(uint64_t now_mono) {
         note_unrecorded(t.code);
         if (!cs.logged_window) {
             cs.logged_window = true;
-            env_->on_suppressed(t.site);
+            if (!is_pseudo_code(t.code)) env_->on_suppressed(t.site);
         }
     }
     OpenFile& o = *o_;
@@ -2314,6 +2467,7 @@ bool Store::summary(uint32_t id, FileSummary* out, Descriptor* desc) {
     FileInfo* f = find_file(id);
     if (!f || !(f->published || f->open)) return false;
     fill_summary(*f, out);
+    out->sectors = (uint16_t)owned_sectors(*f);
     if (desc) {
         if (!flash_->read(f->head * kSectorSize + kHeadDescOff, desc, sizeof(*desc)) ||
             !descriptor_valid(*desc)) {

@@ -5,7 +5,6 @@
 
 #include "event_json.h"
 
-#include "fault_capture_store.h"
 #include "fault_help_links.h"
 #include "heatpump_types.h"
 #include "macon_advanced_params.h"
@@ -45,14 +44,6 @@ void add_event_details(cJSON* evt, const event_entry_t& e)
                 cJSON_AddStringToObject(evt, "fault_code", fb->code);
                 cJSON_AddStringToObject(evt, "fault_label", fb->label);
                 cJSON_AddStringToObject(evt, "help_url", arctic::faultHelpUrl(fb->code));
-            } else if (const fc::PseudoCode* pc = fc::pseudo_code_for_site((uint16_t)p);
-                       pc && e.type == EVENT_FAULT_CAPTURE_SUPPRESSED) {
-                // Controller-defined condition (#449): label only, no unit
-                // code and no troubleshooting link.
-                cJSON_AddNullToObject(evt, "fault_code");
-                cJSON_AddStringToObject(evt, "fault_label", pc->label_en);
-                cJSON_AddNullToObject(evt, "help_url");
-                cJSON_AddStringToObject(evt, "capture_code", pc->code);
             } else {
                 cJSON_AddNullToObject(evt, "fault_code");
                 cJSON_AddNullToObject(evt, "fault_label");
