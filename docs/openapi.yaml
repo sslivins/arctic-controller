@@ -4922,11 +4922,13 @@ paths:
         (trips of one code less than 60 minutes apart) keeps full captures of
         its trips 1-3 (onset) and a rolling capture of its latest trip, which
         replaces the previous latest only after it has been read back whole.
-        When space runs out the code with the most captures pays first, and
-        each code's newest captures are never evicted for another code. Each
+        When space runs out the code using the most flash (bytes, open
+        captures included) pays first, and each code's newest captures are
+        never evicted for another code. Each
         capture carries its episode's trip ledger (`groups`). Lockout set,
         lockout cleared and freeze protection entered are captured as
-        controller-defined codes (provisional registers). Lists the
+        controller-defined codes (provisional registers); they live only in
+        the capture store and never appear in `/api/events`. Lists the
         captures on flash (newest last) and the capture module's state. On a
         unit whose partition table predates 3.17 (`history` smaller than
         0x6F0000) capture is unavailable: `available` is false with a
@@ -5194,7 +5196,10 @@ paths:
                               description: Trips that no capture recorded (queue drops, no space).
                             captured:
                               type: array
-                              description: Trip numbers held by a stored capture.
+                              description: >-
+                                Trip numbers held by the stored captures of this
+                                episode: the exact union over all of them, however
+                                many trips the episode has.
                               items: {type: integer, minimum: 1}
                             kept:
                               type: array
