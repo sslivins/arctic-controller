@@ -100,6 +100,16 @@ rather than matching the surrounding legacy layout.
   but "Dec 5, 2025"). A date without a year must never be ambiguous.
 - **Diagnostic records get plain titles.** Register numbers, raw values
   and protocol results go on the detail line, with the result in words.
+- **Unit fault codes show as `(P06) Label`; anything the controller
+  defines itself shows its label only.** Conditions the controller
+  detects (such as a lockout or freeze protection) are not unit fault
+  codes, so they get no code in brackets and no troubleshooting link.
+  API names (`snake_case`) never appear in either interface.
+- **Don't show users a detection that hasn't been verified on a real
+  unit.** It can feed diagnostics (captures, the API, tools) but must
+  not appear as a state, banner or event of its own until it is
+  verified. Where it already appears in existing text, use a plain
+  label that states the condition, not its cause.
 
 ## Colour, type and icons
 
@@ -153,6 +163,11 @@ part of unrelated work.
 - **Paired clients differ.** The web Integrations list shows when each
   client was paired; the touch screen's list shows only access and last
   use. The device row should gain the paired date.
+- **Fault event wording differs.** The device says "Error" where the web
+  UI says "Problem" ("Repeated Error, Less Detail Saved" vs "Repeated
+  problem, less detail saved"; "Error Cleared" vs "Problem cleared"),
+  and the device's fallback detail for an unknown fault ("Error N") is
+  not translated.
 - **Web icon buttons in dark theme.** Outlined icon buttons (such as the
   paired-client remove button) and neutral badges have almost no visible
   edge or fill on dark cards.
