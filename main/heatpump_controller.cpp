@@ -24,6 +24,7 @@
 #include "time_manager.h"
 #include "task_report.h"
 #include "fault_capture.h"
+#include "fault_capture_triggers.h"
 #include "telemetry_feed.h"
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -80,6 +81,8 @@ static uint64_t s_migrate_ws = 0;
 static SemaphoreHandle_t s_persist_mutex = nullptr;
 static energy::Day s_ledger_day = {};
 static constexpr uint32_t TELEMETRY_FRESHNESS_MS = 90000;
+static_assert(TELEMETRY_FRESHNESS_MS == fc::StateTriggers::kRebaselineMs,
+              "pseudo-code reconnect boundary is the telemetry connected flag's");
 static_assert(TELEMETRY_FRESHNESS_MS == TelemetryFeed::kFreshnessMs,
               "snapshot and per-field freshness must agree");
 // Per-field freshness (each reading ages on the window that carried it) and
@@ -682,6 +685,26 @@ static void pushCaptureFrame(uint8_t mask) {
     const uint16_t n = s_image.raw(&base, regs, kRawRegisterCapacity);
     imageUnlock();
     fault_capture::push_frame(mask, mask != 0, base, n, regs);
+    // State-change pseudo-codes (provisional, #449): one observation per
+    // image refresh, from the same copy the capture frame holds. Callers are
+    // the bus poll task or the demo task, never both, so the tracker needs no
+    // lock. @3 and @36 are in the telemetry window (mask bit 1): a refresh
+    // where it didn't answer is no observation (the image would hold the old
+    // value, or zero before the first read). fault_capture::trip() serialises
+    // these trips with the fault-edge trips of other tasks.
+    if (!(mask & 2)) return;
+    static fc::StateTriggers s_triggers;
+    auto reg = [&](uint16_t addr, uint16_t* v) {
+        if (addr < base || addr >= base + n) return false;
+        *v = regs[addr - base];
+        return true;
+    };
+    uint16_t lock = 0, mode = 0;
+    const bool have_lock = reg(fc::StateTriggers::kLockoutReg, &lock);
+    const bool have_mode = reg(fc::StateTriggers::kModeReg, &mode);
+    uint16_t sites[fc::StateTriggers::kMaxSites];
+    const size_t k = s_triggers.observe(getTimeMs(), have_lock, lock, have_mode, mode, sites);
+    for (size_t i = 0; i < k; ++i) fault_capture::trip(sites[i]);
 }
 
 static TelemetrySnapshot buildTelemetrySnapshotLocked(uint32_t now);
@@ -1791,6 +1814,17 @@ bool setDemoField(const char* field, int32_t value) {
     applyDemoMutationAndLog();
 
     ESP_LOGI(TAG, "[DEMO] Field '%s' set to %ld", field, (long)value);
+    return true;
+}
+
+bool setDemoRegister(uint16_t addr, uint16_t value) {
+    if (!s_demo_mode) return false;
+    imageLock();
+    const bool ok = s_image.set_register(addr, value);
+    imageUnlock();
+    if (!ok) return false;
+    applyDemoMutationAndLog();
+    ESP_LOGI(TAG, "[DEMO] Register @%u set to 0x%04x", (unsigned)addr, (unsigned)value);
     return true;
 }
 

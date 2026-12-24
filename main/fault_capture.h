@@ -99,9 +99,14 @@ fc::Store::Step dl_next(Download* d, const uint8_t** data, uint16_t* len, uint8_
 bool dl_abandoned(const Download* d);
 void dl_end(Download* d);
 
-// Code label for a capture (as the OEM display shows it), "unknown" when
-// not a known site.
+// Code label for a capture (as the OEM display shows it), the pseudo-code
+// name (lockout_set, lockout_cleared, freeze_protection) or "unknown".
 const char* code_name(uint16_t site);
+// The same for a code bucket (fc::kCode*, MaconFaultId).
+const char* code_name_for_idx(uint8_t idx);
+// Per-code counters (kCodeBuckets entries) and the codes whose current
+// episode has no stored file (RAM only), from the published snapshot.
+size_t code_stats(fc::CodeStats* stats, fc::Unstored* uns, size_t max_uns);
 
 #ifdef CONFIG_TEST_ENDPOINTS
 // Test knobs (testfw): override the windows/rates for device tests.

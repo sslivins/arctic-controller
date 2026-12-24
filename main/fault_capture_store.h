@@ -1,17 +1,26 @@
 /*
  * Fault capture store: the capture region's index, allocator, writer state
- * machine, eviction, rate limit and recovery. Pure C++ over two small
- * interfaces (Flash, Env) so every rule runs in the host tests, including
- * power cuts at every flash operation.
+ * machine, retention (onset + rolling latest per episode), eviction and
+ * recovery. Pure C++ over two small interfaces (Flash, Env) so every rule
+ * runs in the host tests, including power cuts at every flash operation.
  *
  * Threading: not thread-safe. fault_capture.cpp serialises service(), the
  * list and each download step under one mutex. The only lock-free entry
  * point is trip(), which the state task calls (single producer at a time,
  * serialised by the heat pump state lock).
  *
- * Flash budget: service() performs at most ONE flash operation per call (an
- * erase, one header/record write, or one chunk write of <= 4 KiB), so the
- * writer task never holds the flash for long.
+ * Flash budget: service() performs at most ONE flash write or erase per call
+ * (an erase, one header/record write, or one chunk write of <= 4 KiB), so the
+ * writer task never holds the flash for long. A pending verification also
+ * reads at most one chunk per call.
+ *
+ * Retention (#449), per code and episode (trips of one code with gaps under
+ * quiet_s): the files holding trips 1..onset_n of the episode ("onset") and
+ * the newest verified-complete other file ("latest") are kept; an older
+ * latest is deleted only after its replacement has been read back from flash
+ * and verified. Each file records, per (code, episode) it holds, an episode
+ * tag, every trip's ordinal and a ledger (trip count, last trip, trips not
+ * recorded). Design: issue #449; API: docs/openapi.yaml (fault captures).
  */
 #pragma once
 
@@ -33,24 +42,98 @@ public:
     virtual bool erase_sector(uint32_t sector) = 0;
 };
 
+// Why a file was deleted (Env::on_delete).
+enum DeleteReason : uint8_t {
+    kDelExpired = 1,     // older than expiry_s
+    kDelEvicted = 2,     // made room for a new capture
+    kDelStale = 3,       // superseded latest (or other) file of an episode
+    kDelAbandoned = 4,   // never published (pre-window not durable)
+};
+
 class Env {
 public:
     virtual ~Env() = default;
     virtual uint32_t unix_now() = 0;                 // 0 while the clock is not synced
     virtual uint32_t load_next_id() = 0;             // NVS fc/next_id, 0 if absent
     virtual bool store_next_id(uint32_t next) = 0;   // durable before returning
-    virtual uint8_t code_idx(uint16_t site) = 0;     // MaconFaultId bucket, < kCodeBuckets
+    // Bucket of a site: < kCodeBuckets. Called from the producer too (pure).
+    virtual uint8_t code_idx(uint16_t site) = 0;
     virtual void on_suppressed(uint16_t site) { (void)site; }
+    virtual void on_delete(uint32_t id, uint8_t why) { (void)id; (void)why; }
     virtual const char* fw_version() { return ""; }
+    // Serialises trip() callers: the trip queue has a single-producer
+    // design, and several tasks report trips (the bus poll task, the demo
+    // task, the HTTP demo path). Held only for trip()'s few stores.
+    virtual void producer_lock() {}
+    virtual void producer_unlock() {}
 };
 
-constexpr uint8_t kCodeBuckets = 33;   // MaconFaultId::Count (32) + Unknown
+// Buckets: one per MaconFaultId (0..31), Unknown, and three state-change
+// pseudo-codes (provisional: their registers are unverified, #449).
+constexpr uint8_t kCodeUnknown = 32;
+constexpr uint8_t kCodeLockoutSet = 33;
+constexpr uint8_t kCodeLockoutCleared = 34;
+constexpr uint8_t kCodeFreezeProtection = 35;
+constexpr uint8_t kCodeBuckets = 36;
+constexpr uint16_t kSiteLockoutSet = 0x8001;
+constexpr uint16_t kSiteLockoutCleared = 0x8002;
+constexpr uint16_t kSiteFreezeProtection = 0x8003;
+// Pseudo-code bucket for a site, or 0xFF when the site is not one.
+inline uint8_t pseudo_code_idx(uint16_t site) {
+    switch (site) {
+        case kSiteLockoutSet: return kCodeLockoutSet;
+        case kSiteLockoutCleared: return kCodeLockoutCleared;
+        case kSiteFreezeProtection: return kCodeFreezeProtection;
+        default: return 0xFF;
+    }
+}
+// Pseudo-codes are capture-store records only: their registers are
+// unverified, so they never produce a user event (no suppressed or no-space
+// event either). They show only in the capture API, its ledger and counters,
+// and tools/fault_capture.py.
+inline bool is_pseudo_code(uint8_t idx) {
+    return idx >= kCodeLockoutSet && idx <= kCodeFreezeProtection;
+}
+// The one site -> name lookup for the pseudo-codes (API / tool `code`).
+struct PseudoCode {
+    uint16_t site;
+    uint8_t idx;
+    const char* code;
+};
+constexpr PseudoCode kPseudoCodes[] = {
+    {kSiteLockoutSet, kCodeLockoutSet, "lockout_set"},
+    {kSiteLockoutCleared, kCodeLockoutCleared, "lockout_cleared"},
+    {kSiteFreezeProtection, kCodeFreezeProtection, "freeze_protection"},
+};
+inline const PseudoCode* pseudo_code_for_site(uint16_t site) {
+    for (const PseudoCode& p : kPseudoCodes)
+        if (p.site == site) return &p;
+    return nullptr;
+}
+inline const PseudoCode* pseudo_code_for_idx(uint8_t idx) {
+    for (const PseudoCode& p : kPseudoCodes)
+        if (p.idx == idx) return &p;
+    return nullptr;
+}
+
 constexpr size_t kMaxFiles = 256;
-constexpr size_t kMaxCodeKeys = 8;
+constexpr size_t kMaxGroups = 8;             // (code, episode) groups per file
 constexpr size_t kOpQueue = 16;
-constexpr size_t kTripQueue = 32;
+// Trip queue: a code with a trip already pending is admitted only while the
+// queue holds fewer than kTripQueueShared, so the rest stays for other codes:
+// 28 + 35 other buckets = 63 < 64, every bucket always gets a slot.
+constexpr size_t kTripQueue = 64;
+constexpr size_t kTripQueueShared = 28;
+static_assert(kTripQueueShared + (kCodeBuckets - 1) <= kTripQueue, "a slot for every code");
 constexpr uint32_t kMinFrameIntervalMs = 1000;
 constexpr uint32_t kFrameJitterMs = 50;
+// Evictions that freed nothing (their kills failed) one reservation or one
+// in-file sector allocation may make before giving up; failing kills would
+// otherwise cascade through the store. Evictions that free space are not
+// limited: each removes a file, so a reservation ends once the eligible
+// files run out.
+constexpr uint8_t kMaxReserveStalls = 4;
+constexpr uint8_t kMaxReclaimStalls = 4;
 
 struct Config {
     uint32_t pre_s = 300;
@@ -58,24 +141,33 @@ struct Config {
     uint32_t keyframe_s = 60;
     uint32_t min_frame_ms = kMinFrameIntervalMs;
     uint32_t extend_cap_s = 1800;        // post window ends <= first trip + this
-    uint32_t rate_window_s = 3600;       // full starts counted over this window
-    uint32_t max_full_starts = 3;        // the next start in the window is a summary
-    uint32_t quiet_s = 3600;             // latch clears after this long with no trip
+    uint32_t quiet_s = 3600;             // an episode ends after this long with no trip
     uint32_t expiry_s = 14 * 86400;
-    uint32_t summary_pre_s = 10;
-    uint32_t summary_post_s = 20;
     uint32_t gap_ms = 3000;              // longer frame spacing is written as a GAP
     uint32_t close_grace_ms = 3000;      // close this long after post_end with no frame
     uint32_t flush_bytes = 1024;
     uint32_t flush_age_ms = 10000;
+    uint32_t onset_n = 3;                // trips 1..onset_n of an episode are kept
+    // Safety valve: past valve_trips_per_h trips of one code in the hour
+    // window, that code opens at most one capture per valve_gap_s.
+    uint32_t valve_trips_per_h = 60;
+    uint32_t valve_gap_s = 3600;
+    uint32_t valve_window_s = 3600;
+    uint32_t ledger_gap_s = 60;          // late ledger appends: at most one per code per this
 };
+
+// Sectors a capture of the base window (pre + post, no extension) can need
+// at worst: every frame a KEY with a GAP, in its own chunks, and one
+// append's worth wasted at the end of each sector. Opening a capture waits
+// (evicting under the retention rules) until this many sectors are free.
+uint16_t base_sectors(const Config& cfg);
 
 struct Counters {
     uint32_t opened = 0;
     uint32_t early_evictions = 0;
     uint32_t expired = 0;
-    uint32_t dropped = 0;                // starts that never published (no space, errors)
-    uint32_t suppressed = 0;
+    uint32_t dropped = 0;                // starts that never published (errors)
+    uint32_t suppressed = 0;             // trips the valve kept from opening a capture
     uint32_t gate_dropped = 0;
     uint32_t ring_overruns = 0;
     uint32_t trip_queue_drops = 0;
@@ -83,6 +175,55 @@ struct Counters {
     uint32_t read_errors = 0;            // flash reads that failed (scan, walk)
     uint32_t region_ops = 0;             // writes + erases issued to the region
     uint32_t reclaim_waits = 0;          // writer passes that waited for reclaimed space
+    uint32_t unstored_no_space = 0;      // trips with no room without breaking protection
+    uint32_t truncated_no_space = 0;     // extensions cut short (closed complete)
+    uint32_t unattributed_drops = 0;     // queue drops in runs spanning >= quiet_s
+    uint32_t episodes_uncaptured = 0;    // episodes that ended with no file
+    uint32_t stale_deleted = 0;          // superseded latest/other files
+    uint32_t ledger_appends = 0;         // late ledger records written
+    uint32_t orphan_ledgers = 0;         // scan: ledgers with no matching tag
+    uint32_t verified = 0;               // closes read back intact
+    uint32_t verify_failures = 0;        // closes that did not read back intact
+};
+
+// Per code (bucket) counters.
+struct CodeStats {
+    uint32_t suppressed;
+    uint32_t unstored_no_space;
+    uint32_t unattributed_drops;
+    uint32_t queue_drops;
+    uint32_t episodes_uncaptured;
+    uint32_t truncated_no_space;
+};
+
+// The newest episode of a code when no file holds it (RAM only, lost at a
+// reboot): its trips are counted nowhere else.
+struct Unstored {
+    uint8_t code;
+    uint32_t trips;
+    uint32_t first_unix;
+    uint32_t last_unix;
+    uint32_t unstored_no_space;
+};
+
+// Per-group role (file-level: the strongest of its groups).
+enum : uint8_t { kRoleNone = 0, kRoleOnset = 1, kRoleLatest = 2, kRoleOther = 3, kRoleLegacy = 4 };
+const char* role_name(uint8_t role);
+// Group flags.
+enum : uint8_t { kGrpLegacy = 1, kGrpUntagged = 2, kGrpLedger = 4 };
+
+struct GroupSummary {
+    uint8_t code;
+    uint8_t role;
+    uint8_t flags;
+    uint8_t nrec;              // records of this group in the file
+    uint16_t ord_min;          // kOrdinalUnknown when none known (legacy)
+    uint16_t ord_max;
+    uint32_t ep_id;            // 0: legacy / untagged
+    uint32_t ep_first_unix;
+    uint32_t led_trips;        // valid with kGrpLedger
+    uint32_t led_unix;
+    uint16_t led_dropped;
 };
 
 struct FileSummary {
@@ -90,7 +231,8 @@ struct FileSummary {
     uint32_t boot_id;
     uint8_t code_idx;
     uint16_t site;
-    uint8_t kind;              // kFileFull / kFileSummary
+    uint8_t kind;              // kFileFull / kFileSummary (3.17.0 only)
+    uint8_t fmt;               // kFmtEpisodes, else legacy
     uint32_t trip_unix;        // 0 = unsynced
     uint32_t first_synced;     // 0 = unknown
     bool expiry_unknown;       // first-synced stamp could not be stored
@@ -99,18 +241,43 @@ struct FileSummary {
     bool open;
     bool complete;
     bool damaged;
+    bool verified;             // read back intact after its commit (or at the scan)
+    bool hard;                 // protected: newest/open/first-of-newest-episode of a code
     uint16_t close_reason;
     uint32_t pre_s;
     uint32_t post_s;
     uint16_t sectors;
-    uint8_t role;              // kEpisodeFirst / kEpisodeLatest in any of its codes' episodes
-    uint32_t episode;          // episode id for the file's own code: the id of its first file
+    uint8_t role;              // kRole*: strongest of its groups
+    uint32_t episode;          // the episode's first file id (own code)
     bool newest;               // newest file of some code
-    uint32_t nrecords;         // trip records (trigger + extend/marker/suppressed)
+    uint32_t nrecords;         // used trip-record slots
     uint64_t base_mono;        // descriptor time base (first frame's dt origin)
     uint64_t trip_mono;        // the trigger's mono time
+    uint8_t ngroups;
+    GroupSummary groups[kMaxGroups];
+    uint16_t rec_ord[kMaxTripRecords];   // per slot: trip ordinal (kOrdinalUnknown: none)
+    uint8_t rec_grp[kMaxTripRecords];    // per slot: group index (0xFF: not a trip record)
 };
-enum : uint8_t { kEpisodeFirst = 1, kEpisodeLatest = 2 };
+
+// The exact set of trip ordinals (1..65534) the stored files hold for one
+// (code, episode), whatever the number of records: one bit per ordinal
+// (8 KiB; the download worker keeps it in PSRAM).
+struct OrdinalSet {
+    uint32_t bits[65536 / 32];
+    void clear();
+    void add(uint16_t ord) { bits[ord >> 5] |= 1u << (ord & 31); }
+    bool has(uint16_t ord) const { return (bits[ord >> 5] >> (ord & 31)) & 1u; }
+    size_t count() const;
+};
+
+// One tagged episode over the listed files: its trip count (ledger or
+// highest ordinal), last trip, unrecorded trips and the captured ordinals.
+struct EpisodeTotals {
+    uint32_t trips;
+    uint32_t last_unix;
+    uint32_t dropped;
+};
+EpisodeTotals episode_totals(const FileSummary* files, size_t n, uint8_t code, uint32_t ep_id, OrdinalSet* ords);
 
 struct Usage {
     uint32_t region_bytes;
@@ -119,21 +286,21 @@ struct Usage {
     uint32_t files;
 };
 
-struct Key {                   // clock-free ordering key for episode gaps
+struct Key {                   // clock-free ordering key for legacy episode gaps
     uint8_t is_unix;           // 1: ms is unix*1000; 0: ms is mono of boot `boot`
     uint32_t boot;
     uint64_t ms;
 };
 
-struct CodeKeys {
-    uint8_t code;
+struct Group : GroupSummary {
     Key first;
     Key last;
-    // computed per code by compute_roles():
-    uint8_t role;              // kEpisodeFirst / kEpisodeLatest within this code's episode
-    bool prot;                 // this code's episode holds its newest file or an open file
-    bool mid_ok;               // deleting the file keeps this code's episode in one piece
-    uint32_t episode;          // id of the first file of this code's episode
+    // computed by compute_roles():
+    bool mid_ok;               // legacy: deleting keeps the code's episode in one piece
+    bool prot;                 // legacy: the episode holds a protected file
+    bool edge;                 // legacy: the first or last file of its episode
+    uint32_t lep;              // legacy: the episode's first file id
+    uint32_t ep_latest;        // tagged: the episode's latest file id (0: none)
 };
 
 struct FileInfo {
@@ -143,15 +310,20 @@ struct FileInfo {
     bool complete;
     bool damaged;
     bool open;                 // the writer's open file (or its commit is pending)
-    bool overflow;             // more than kMaxCodeKeys codes
+    bool overflow;             // more groups than kMaxGroups
     bool sync_ram;             // first_synced held in RAM only (slots torn)
+    bool verified;
+    bool verify_pending;
+    uint8_t verify_tries;
+    uint8_t fmt;
     uint8_t kind;
     uint8_t code_idx;
-    uint8_t nkeys;
-    uint8_t nrecords;
+    uint8_t ngroups;
+    uint8_t nrecords;          // next free trip-record slot
     uint8_t sync_next_slot;    // first slot not known to be used; kSyncSlots = none left
-    uint8_t role;              // computed: OR of the per-code roles
+    uint8_t role;              // computed: strongest group role
     bool newest;               // computed
+    bool hard;                 // computed
     bool sync_pending;
     uint16_t site;
     uint16_t head;
@@ -164,12 +336,15 @@ struct FileInfo {
     uint32_t pre_s;
     uint32_t post_s;
     uint32_t payload_bytes;    // committed length
+    uint32_t payload_crc;      // committed crc (for the read-back)
     uint32_t prefix_bytes;     // verified (or durable) prefix
     uint32_t prefix_frames;
     uint64_t base_mono;
     uint64_t trip_mono;
     uint64_t codes;            // bitmap of codes with any record
-    CodeKeys keys[kMaxCodeKeys];
+    Group groups[kMaxGroups];
+    uint16_t rec_ord[kMaxTripRecords];
+    uint8_t rec_grp[kMaxTripRecords];
 };
 
 class Store {
@@ -180,11 +355,11 @@ public:
     // false on allocation failure; the store is then unusable.
     bool init(Flash* flash, Env* env, FrameRing* ring, const Config& cfg, uint32_t region_sectors,
               uint32_t boot_id, AllocFn alloc);
-    void set_config(const Config& cfg) { cfg_ = cfg; }
+    void set_config(const Config& cfg) { cfg_ = cfg; roles_dirty_ = true; }
     const Config& config() const { return cfg_; }
 
     // Read-only boot scan: index, recovery, next id and (if the clock is
-    // synced) the rate limiter. Must run before the gate can open.
+    // synced) the episode state. Must run before the gate can open.
     void scan(uint64_t now_mono);
     bool scanned() const { return scanned_; }
 
@@ -213,8 +388,12 @@ public:
     bool summary(uint32_t id, FileSummary* out, Descriptor* desc);
     Usage usage() const;
     Counters counters() const;
+    void code_stats(CodeStats* out) const;           // kCodeBuckets entries
+    size_t unstored(Unstored* out, size_t max) const;
     uint32_t next_id() const { return next_id_; }
-    bool busy() const { return op_count_ > 0 || kill_count_ > 0 || (o_ && o_->active); }
+    bool busy() const {
+        return op_count_ > 0 || kill_count_ > 0 || (o_ && o_->active) || verify_active() || stale_pending_;
+    }
     size_t pending_ops() const { return op_count_; }
 
     // --- download / verification walk ------------------------------------
@@ -254,9 +433,10 @@ public:
     // queue head and returns its generation. The writer (service()) first
     // handles every trip queued before the boundary as usual, then cuts an
     // open file's post window to now (it closes through the normal
-    // post-window path) and clears every code's rate-limit starts and latch,
-    // and acknowledges the generation once no file is open and no flash
-    // operation is pending. Trips queued after the boundary are not covered.
+    // post-window path), ends every code's episode and resets its valve, and
+    // acknowledges the generation once no file is open, no flash operation
+    // is pending and the read-back and stale sweep are done. Trips queued
+    // after the boundary are not covered.
     uint32_t request_settle();
     bool settle_acked(uint32_t gen) const { return (int32_t)(settle_done_ - gen) >= 0; }
     uint32_t settle_done() const { return settle_done_; }
@@ -267,13 +447,21 @@ public:
         return trip_head_.load(std::memory_order_acquire) - trip_tail_.load(std::memory_order_acquire);
     }
     uint32_t open_file_id() const { return o_ && o_->active ? o_->file_id : 0; }
-    bool code_latched(uint8_t code) const { return codes_[code].latched; }
-    uint8_t code_starts(uint8_t code) const { return codes_[code].nstarts; }
+    uint32_t code_trips(uint8_t code) const { return codes_[code].ep_valid ? codes_[code].count : 0; }
+    uint32_t code_episode(uint8_t code) const { return codes_[code].ep_valid ? codes_[code].ep_id : 0; }
+    bool code_episode_active(uint8_t code) const { return codes_[code].ep_valid; }
+    uint32_t code_dropped(uint8_t code) const { return codes_[code].dropped; }
+    bool code_valve_over(uint8_t code) const { return codes_[code].over; }
+    uint32_t code_pending(uint8_t code) const { return pending_[code].load(std::memory_order_relaxed); }
     bool sector_dying(uint16_t s) const { return s < nsectors_ && sec_[s].state == kSecDying; }
     bool sector_bad(uint16_t s) const { return s < nsectors_ && sec_[s].state == kSecBad; }
     bool sector_owned_by(uint16_t s, uint32_t id) const {
         return s < nsectors_ && sec_[s].state == kSecOwned && sec_[s].file_id == id;
     }
+    uint32_t free_sectors() const;
+    uint32_t region_sectors() const { return nsectors_; }
+    // Recomputes and returns the roles (tests / oracle).
+    void refresh_roles() { roles_dirty_ = true; compute_roles(); }
 
 private:
     // Dying: deleted in RAM, its identity not yet durably cleared (never
@@ -307,6 +495,7 @@ private:
         kDoneCommit,
         kDoneSync,
         kDoneHead,
+        kDoneLedger,               // a ledger slot: a failure costs only that record
     };
     struct Op {
         uint8_t type;
@@ -324,30 +513,77 @@ private:
         uint16_t dur_nsec;
         uint8_t data[kSectorSize + kChunkHeaderSize];
     };
+    // A queue drop summary: trips of one code the queue refused since the
+    // last admitted one (producer-owned until carried by the next trip).
+    struct DropRun {
+        uint32_t n;
+        uint32_t first_unix;
+        uint32_t last_unix;
+        uint64_t first_mono;
+        uint64_t last_mono;
+    };
     struct TripEvent {
         uint16_t site;
+        uint8_t code;
         uint32_t unix_s;
         uint64_t t_mono;
+        DropRun drops;             // refused trips of this code before this one
     };
     struct CodeState {             // times are mono ms; may be negative after a rebuild
-        int64_t starts[4];
-        int64_t last_trip;
-        uint8_t nstarts;
-        bool has_last;
-        bool latched;
+        // episode
+        bool ep_valid;
+        bool has_file;             // a file holds (held) this episode: ep_id is set
+        bool ledger_dirty;         // trips not in any file's ledger yet
+        bool has_ledger_t;
+        bool uncaptured_counted;
+        uint32_t ep_id;
+        uint32_t count;
+        uint32_t dropped;
+        uint32_t first_unix;
+        uint32_t last_unix;
+        uint32_t unstored_ns;      // this episode's no-space trips
+        int64_t last_mono;
+        int64_t last_ledger;
+        // valve
+        bool over;
+        bool has_win;
+        bool has_open;
+        bool logged_window;
+        uint32_t win_trips;
+        int64_t win_start;
+        int64_t last_open;
+        CodeStats stats;
+    };
+    // The result of counting one trip (with its drop run) into a CodeState.
+    struct Decision {
+        uint8_t code;
+        bool new_ep;
+        bool blocked;              // the valve refuses an open
+        uint16_t ordinal;
+    };
+    struct OGroup {
+        uint8_t code;
+        uint32_t ep_id;
+        uint32_t count;
+        uint32_t dropped;
+        uint32_t last_unix;
+        uint32_t in_file;          // trips of this group recorded in this file
     };
     struct OpenFile {
         bool active;
         bool pre_phase;
         bool prew_queued;
+        bool triggered;            // the trigger record is written
         uint8_t kind;
         uint8_t code;
         uint8_t nrecords;
+        uint8_t ngroups;
         uint8_t staged_flags;
         uint8_t gap_reason;        // forced GAP before the next frame (ring overrun)
         uint16_t site;
         uint16_t nsec;
         uint16_t sectors[kMaxFileSectors];
+        OGroup groups[kMaxGroups];
         uint32_t file_id;
         uint32_t pos;              // next chunk offset in the current sector
         uint32_t staged;
@@ -367,61 +603,95 @@ private:
         uint64_t trip_mono;
         uint64_t first_trip;
         uint64_t base_mono;
+        uint64_t base_end;         // end of the base window (trip + post_s)
         uint64_t post_end;
         uint64_t staged_since;
         uint64_t last_frame_t;
+        uint64_t serving_t;        // time of the frame, gap or marker being appended
         Encoder enc;
         uint8_t staging[kMaxChunkLen];
+    };
+    enum class Reserve { Ready, Wait, NoSpace };
+    // The read-back of a just-committed file, one flash read per pass.
+    struct Verify {
+        bool active;
+        bool head_done;
+        uint32_t file_id;
     };
 
     // index
     FileInfo* find_file(uint32_t id);
     FileInfo* alloc_file();
     void free_file(FileInfo* f);
+    size_t files_used() const;
     int sector_of(uint32_t file_id, uint16_t index, bool* dup) const;
-    void note_record(FileInfo* f, const TripRecord& r);
     Key record_key(const FileInfo& f, const TripRecord& r) const;
+    int add_group(FileInfo* f, uint8_t code, uint32_t ep_id, uint8_t flags, uint32_t first_unix);
+    void note_slot(FileInfo* f, uint8_t slot, const TripRecord& r, int grp);
     void compute_roles();
+    bool evictable(const FileInfo& f, uint8_t code, uint64_t ekey) const;
+    FileInfo* pick_victim(uint8_t code);
     bool evict_one(uint64_t now_mono);
-    void delete_file(FileInfo* f);
+    void delete_file(FileInfo* f, uint8_t why);
+    void reowe_ledgers(const FileInfo& f);
     bool expire(uint64_t now_mono);
+    bool stale_step();
+    bool is_stale(const FileInfo& f) const;
     void push_kill(uint16_t sector, uint8_t what, uint32_t file_id);
     void run_kill(const Kill& k);
     int alloc_sector(uint64_t now_mono);
     bool sector_available() const;
+    uint32_t owned_sectors(const FileInfo& f) const;
+    bool episode_has_file(uint8_t code, uint32_t ep_id) const;
     bool reclaim_ready(uint64_t now_mono);
+    Reserve reserve(uint64_t now_mono);
     bool room_for_frame(uint64_t now_mono);
+    uint8_t clamp_code(uint8_t c) const { return c < kCodeBuckets ? c : kCodeUnknown; }
 
     // scan helpers
     void scan_head(uint16_t s, const SectorHeader& h);
-    void rebuild_limiter(uint64_t now_mono, uint32_t now_unix);
+    void rebuild_episodes(uint64_t now_mono, uint32_t now_unix);
 
     // walk
     void walk_init(Walk* w, const FileInfo& f) const;
     Step walk_step(Walk* w, uint8_t* buf, uint16_t* len, uint8_t* flags);
+    bool verify_active() const { return verify_.active; }
+    void verify_step();
+    int check_commit_list(uint32_t file_id, uint16_t head, const CommitRecord& c);
 
     // ops
     Op* op_push(uint8_t type, uint16_t sector, uint32_t off, const void* data, uint16_t len);
     void run_one_op();
     void op_complete(const Op& op, bool ok);
+    void ledger_done(const Op& op, FileInfo* f, bool ok);
     void drop_ops_for(uint32_t file_id);
+
+    // episodes, valve
+    Decision account(CodeState& cs, const TripEvent& t, bool commit);
+    void episode_step(CodeState& cs, int64_t mono, uint32_t unix_s, uint32_t n, bool commit);
+    void valve_count(CodeState& cs, int64_t mono, uint32_t n) const;
+    void note_unrecorded(uint8_t code);
+    void sync_open_group(uint8_t code);
+    bool ledger_append(uint8_t code, bool force);
+    void ledger_service(uint64_t now_mono);
 
     // writer
     void pump(uint64_t now_mono);
     bool feed_frames(uint64_t now_mono, const TripEvent* next_trip);
-    void handle_trip(const TripEvent& t, uint64_t now_mono);
-    void touch_latch(uint8_t code, uint64_t t);
-    bool open_file(uint8_t kind, const TripEvent& t, uint64_t now_mono);
+    bool fits_as_record(const TripEvent& t, const Decision& d) const;
+    void add_trip_record(const TripEvent& t, const Decision& d);
+    bool open_file(const TripEvent& t, const Decision& d, uint64_t now_mono);
     void append_frame(const RegFrame& f, bool pre, uint64_t now_mono);
     bool append_bytes(const uint8_t* data, size_t n, bool pre, bool key, uint8_t what, uint64_t now_mono);
     void flush_chunk();
     bool new_sector(uint64_t now_mono);
     void end_pre(uint64_t now_mono);
-    bool add_record(uint8_t kind, const TripEvent& t);
+    void write_slot(const TripRecord& r);
     void close_file(uint16_t reason, uint64_t now_mono);
     void abandon_file();
     void housekeeping(uint64_t now_mono);
     bool pop_trip(TripEvent* out);
+    void trip_locked(uint16_t site, uint64_t t_mono, uint32_t unix_s);
     bool peek_trip(TripEvent* out);
 
     Flash* flash_ = nullptr;
@@ -435,14 +705,17 @@ private:
     bool scanned_ = false;
     bool scan_ok_ = true;
     bool gate_open_ = false;
+    bool stale_pending_ = false;
     // Deletion in progress (kills of one file are contiguous).
     uint32_t kill_file_ = 0;
     bool kill_head_dead_ = false;
     uint64_t gate_open_mono_ = 0;
+    uint64_t now_mono_ = 0;        // the current service() pass
     uint64_t last_housekeeping_ = 0;
     uint64_t last_expiry_ = 0;
     uint32_t sync_unix_ram_ = 0;
     bool roles_dirty_ = true;
+    Verify verify_ = {};
 
     SecInfo* sec_ = nullptr;
     FileInfo* files_ = nullptr;
@@ -455,27 +728,32 @@ private:
     uint8_t* frame_buf_ = nullptr;
     uint8_t* scratch_ = nullptr;
     Walk* scan_walk_ = nullptr;
+    Walk* verify_walk_ = nullptr;
     Kill* kills_ = nullptr;
     size_t kill_cap_ = 0;
     size_t kill_head_ = 0;
     size_t kill_count_ = 0;
-    uint8_t reclaim_evictions_ = 0;      // evictions for the allocation being waited on
-    static constexpr uint8_t kMaxReclaimEvictions = 4;
+    // Reclaim progress: free sectors when the last eviction was made, and
+    // the evictions that freed nothing (see kMaxReserveStalls).
+    bool reclaim_pending_ = false;
+    uint8_t reclaim_stalls_ = 0;
+    uint32_t reclaim_mark_ = 0;
+    bool reserve_pending_ = false;
+    uint8_t reserve_stalls_ = 0;
+    uint32_t reserve_mark_ = 0;
     // PSRAM scratch for sorting, so nothing large lands on the task stack.
-    FileInfo** order_ = nullptr;
-    uint32_t* ids_ = nullptr;
-    struct LimRec {
-        uint32_t unix_s;
-        uint8_t code;
-        uint8_t kind;
-        uint8_t file_kind;
-        uint8_t pad;
+    struct Ent {
+        FileInfo* f;
+        uint8_t g;
+        uint64_t ekey;             // episode key within the code
     };
-    // Every trip record the region can hold (256 files x 64), so the
-    // rebuild never depends on scan order. 128 KiB of PSRAM.
-    static constexpr size_t kLimRecs = kMaxFiles * kMaxTripRecords;
-    LimRec* lim_ = nullptr;
+    Ent* ents_ = nullptr;          // kMaxFiles * kMaxGroups
+    FileInfo** order_ = nullptr;
+    // Per code, from compute_roles():
+    uint32_t newest_vc_[kCodeBuckets] = {};      // newest verified-complete file id
+    bool newer_unsettled_[kCodeBuckets] = {};    // a newer file is open or unverified
     CodeState codes_[kCodeBuckets] = {};
+    CodeState peek_state_ = {};    // pump(): the decision copy of the peeked trip's code
     // Test settle boundary (request_settle); writer-owned except the request.
     uint32_t settle_req_ = 0;
     uint32_t settle_done_ = 0;
@@ -488,6 +766,9 @@ private:
     std::atomic<uint32_t> trip_head_{0};
     std::atomic<uint32_t> trip_tail_{0};
     std::atomic<uint32_t> trip_drops_{0};
+    std::atomic<uint8_t> pending_[kCodeBuckets] = {};
+    std::atomic<uint32_t> queue_drops_[kCodeBuckets] = {};
+    DropRun prod_drops_[kCodeBuckets] = {};      // producer-owned
 };
 
 }  // namespace fc

@@ -5421,6 +5421,110 @@ static const char* fc_kind_name(uint8_t kind)
     return kind == fc::kFileSummary ? "summary" : "full";
 }
 
+// One capture's groups: per (code, episode) its role, the trip numbers this
+// file holds (`captured`) and the episode ledger when the file carries one.
+static void fc_add_groups(DiagJsonStream& out, const fc::FileSummary& f)
+{
+    for (uint8_t k = 0; k < f.ngroups && k < fc::kMaxGroups; ++k) {
+        const fc::GroupSummary& g = f.groups[k];
+        out.add("%s{\"code\":\"%s\",\"episode_id\":", k ? "," : "", fault_capture::code_name_for_idx(g.code));
+        if (g.flags & (fc::kGrpLegacy | fc::kGrpUntagged)) out.add("null,\"first_unix\":null,");
+        else out.add("%lu,\"first_unix\":%lu,", (unsigned long)g.ep_id, (unsigned long)g.ep_first_unix);
+        out.add("\"role\":\"%s\",\"legacy\":%s,\"captured\":[", fc::role_name(g.role),
+                (g.flags & fc::kGrpLegacy) ? "true" : "false");
+        bool first = true;
+        for (uint32_t s = 0; s < fc::kMaxTripRecords; ++s) {
+            if (f.rec_grp[s] != k || f.rec_ord[s] == fc::kOrdinalUnknown) continue;
+            out.add("%s%u", first ? "" : ",", (unsigned)f.rec_ord[s]);
+            first = false;
+        }
+        out.add("],\"ledger\":");
+        if (g.flags & fc::kGrpLedger) {
+            out.add("{\"trips\":%u,\"last_unix\":%lu,\"not_recorded\":%u}}", (unsigned)g.led_trips,
+                    (unsigned long)g.led_unix, (unsigned)g.led_dropped);
+        } else {
+            out.add("null}");
+        }
+    }
+}
+
+// Per-code counters (codes with any non-zero value) and the codes whose
+// current episode has no stored file: their trips are only counted in RAM.
+static void fc_add_code_stats(DiagJsonStream& out)
+{
+    EXT_RAM_BSS_ATTR static fc::CodeStats stats[fc::kCodeBuckets];
+    EXT_RAM_BSS_ATTR static fc::Unstored uns[fc::kCodeBuckets];
+    const size_t nu = fault_capture::code_stats(stats, uns, fc::kCodeBuckets);
+    out.add("\"codes\":[");
+    bool first = true;
+    for (uint8_t c = 0; c < fc::kCodeBuckets; ++c) {
+        const fc::CodeStats& s = stats[c];
+        if (!s.suppressed && !s.unstored_no_space && !s.unattributed_drops && !s.queue_drops &&
+            !s.episodes_uncaptured && !s.truncated_no_space) {
+            continue;
+        }
+        out.add("%s{\"code\":\"%s\",\"suppressed\":%lu,\"unstored_no_space\":%lu,\"queue_drops\":%lu,",
+                first ? "" : ",", fault_capture::code_name_for_idx(c), (unsigned long)s.suppressed,
+                (unsigned long)s.unstored_no_space, (unsigned long)s.queue_drops);
+        out.add("\"unattributed_drops\":%lu,\"episodes_uncaptured\":%lu,\"truncated_no_space\":%lu}",
+                (unsigned long)s.unattributed_drops, (unsigned long)s.episodes_uncaptured,
+                (unsigned long)s.truncated_no_space);
+        first = false;
+    }
+    out.add("],\"unstored\":[");
+    for (size_t i = 0; i < nu; ++i) {
+        out.add("%s{\"code\":\"%s\",\"trips\":%lu,\"first_unix\":%lu,\"last_unix\":%lu,\"unstored_no_space\":%lu}",
+                i ? "," : "", fault_capture::code_name_for_idx(uns[i].code), (unsigned long)uns[i].trips,
+                (unsigned long)uns[i].first_unix, (unsigned long)uns[i].last_unix,
+                (unsigned long)uns[i].unstored_no_space);
+    }
+    out.add("],");
+}
+
+// The trip ledger of each tagged episode this capture holds, over every
+// stored capture of that episode: trips counted, the trip numbers kept
+// (`captured`), the captures holding them (`kept`) and the trips no capture
+// recorded. Download worker only (its own PSRAM copy of the list).
+static void fc_add_episodes(DiagJsonStream& out, const fc::FileSummary& s)
+{
+    EXT_RAM_BSS_ATTR static fc::FileSummary all[fc::kMaxFiles];
+    // Exact union of every surviving ordinal (a bitmap: an episode can keep
+    // more than kMaxFiles or kMaxTripRecords of them across its files).
+    EXT_RAM_BSS_ATTR static fc::OrdinalSet ords;
+    const size_t n = fault_capture::list(all, fc::kMaxFiles);
+    bool first_ep = true;
+    for (uint8_t k = 0; k < s.ngroups && k < fc::kMaxGroups; ++k) {
+        const fc::GroupSummary& g = s.groups[k];
+        if (g.flags & (fc::kGrpLegacy | fc::kGrpUntagged)) continue;
+        out.add("%s{\"code\":\"%s\",\"episode_id\":%lu,\"first_unix\":%lu,\"kept\":[", first_ep ? "" : ",",
+                fault_capture::code_name_for_idx(g.code), (unsigned long)g.ep_id, (unsigned long)g.ep_first_unix);
+        first_ep = false;
+        bool first_id = true;
+        for (size_t i = 0; i < n; ++i) {
+            const fc::FileSummary& f = all[i];
+            for (uint8_t j = 0; j < f.ngroups && j < fc::kMaxGroups; ++j) {
+                const fc::GroupSummary& h = f.groups[j];
+                if (h.code != g.code || h.ep_id != g.ep_id || (h.flags & (fc::kGrpLegacy | fc::kGrpUntagged))) {
+                    continue;
+                }
+                out.add("%s%lu", first_id ? "" : ",", (unsigned long)f.id);
+                first_id = false;
+                break;
+            }
+        }
+        const fc::EpisodeTotals t = fc::episode_totals(all, n, g.code, g.ep_id, &ords);
+        out.add("],\"trips\":%lu,\"last_unix\":%lu,\"not_recorded\":%lu,\"captured\":[", (unsigned long)t.trips,
+                (unsigned long)t.last_unix, (unsigned long)t.dropped);
+        bool first_ord = true;
+        for (uint32_t o = 1; o < fc::kOrdinalUnknown; ++o) {
+            if (!ords.has((uint16_t)o)) continue;
+            out.add("%s%u", first_ord ? "" : ",", (unsigned)o);
+            first_ord = false;
+        }
+        out.add("]}");
+    }
+}
+
 static void fc_add_marker(DiagJsonStream& out, bool* first, int64_t t_rel, uint8_t kind, uint16_t site)
 {
     out.add("%s{\"t_ms\":%lld,\"marker\":{\"kind\":\"%s\",\"code\":\"%s\",\"site\":%u}}",
@@ -5643,6 +5747,15 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
     out.add("\"read_errors\":%lu,\"region_ops\":%lu,\"writer_stack_free\":%lu,",
             (unsigned long)st.counters.read_errors, (unsigned long)st.counters.region_ops,
             (unsigned long)st.writer_stack_free);
+    out.add("\"unstored_no_space\":%lu,\"truncated_no_space\":%lu,\"unattributed_drops\":%lu,"
+            "\"episodes_uncaptured\":%lu,\"stale_deleted\":%lu,",
+            (unsigned long)st.counters.unstored_no_space, (unsigned long)st.counters.truncated_no_space,
+            (unsigned long)st.counters.unattributed_drops, (unsigned long)st.counters.episodes_uncaptured,
+            (unsigned long)st.counters.stale_deleted);
+    out.add("\"verified\":%lu,\"verify_failures\":%lu,\"ledger_appends\":%lu,\"orphan_ledgers\":%lu,",
+            (unsigned long)st.counters.verified, (unsigned long)st.counters.verify_failures,
+            (unsigned long)st.counters.ledger_appends, (unsigned long)st.counters.orphan_ledgers);
+    fc_add_code_stats(out);
     out.add("\"config\":{\"pre_s\":%lu,\"post_s\":%lu,\"frame_ms\":%lu,\"keyframe_s\":%lu},",
             (unsigned long)st.pre_s, (unsigned long)st.post_s, (unsigned long)st.frame_ms,
             (unsigned long)st.keyframe_s);
@@ -5660,8 +5773,13 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
                 f.complete ? "true" : "false", f.damaged ? "true" : "false");
         if (f.close_reason == fc::kCloseNone) out.add("null,");
         else out.add("\"%s\",", fc::close_reason_name(f.close_reason));
-        out.add("\"pre_s\":%lu,\"post_s\":%lu,\"expiry_unknown\":%s}", (unsigned long)f.pre_s,
+        out.add("\"pre_s\":%lu,\"post_s\":%lu,\"expiry_unknown\":%s,", (unsigned long)f.pre_s,
                 (unsigned long)f.post_s, f.expiry_unknown ? "true" : "false");
+        out.add("\"format\":%u,\"role\":\"%s\",\"verified\":%s,\"protected\":%s,\"groups\":[",
+                f.fmt == fc::kFmtEpisodes ? 2u : 1u, fc::role_name(f.role), f.verified ? "true" : "false",
+                f.hard ? "true" : "false");
+        fc_add_groups(out, f);
+        out.add("]}");
     }
     out.add("]}");
     if (out.finish() == ESP_OK) return ESP_OK;
@@ -5754,9 +5872,15 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
             (unsigned long)s.id, fault_capture::code_name(s.site), (unsigned)s.site, (unsigned long)s.trip_unix,
             s.trip_unix ? "true" : "false", fc_kind_name(s.kind));
     out.add("\"fw\":\"%s\",\"pre_s\":%lu,\"post_s\":%lu,\"episode\":%lu,\"complete\":%s,\"damaged\":%s,"
-            "\"open\":%s},\"frames\":[",
+            "\"open\":%s,",
             fw, (unsigned long)s.pre_s, (unsigned long)s.post_s, (unsigned long)s.episode,
             s.complete ? "true" : "false", s.damaged ? "true" : "false", s.open ? "true" : "false");
+    out.add("\"format\":%u,\"role\":\"%s\",\"verified\":%s,\"groups\":[", s.fmt == fc::kFmtEpisodes ? 2u : 1u,
+            fc::role_name(s.role), s.verified ? "true" : "false");
+    fc_add_groups(out, s);
+    out.add("],\"episodes\":[");
+    fc_add_episodes(out, s);
+    out.add("]},\"frames\":[");
     ctx.dec.reset(s.base_mono);
     const int64_t trip = (int64_t)s.trip_mono;
     // Clean stops between chunks (and inside a wait on the writer), so the

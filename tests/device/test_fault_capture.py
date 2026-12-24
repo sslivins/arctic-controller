@@ -8,8 +8,8 @@ table (a unit that only took the OTA) the feature reports itself unavailable
 with reason "partition_table" and everything else keeps working.
 
 Windows are shrunk with POST /api/test/fault-capture-config (not persisted)
-so a trip completes in seconds. The format, allocator, eviction, rate limit
-and power-loss behaviour are covered natively in
+so a trip completes in seconds. The format, allocator, eviction, retention
+policy (#449) and power-loss behaviour are covered natively in
 main/tests/test_fault_capture.cpp.
 """
 
@@ -94,11 +94,11 @@ SETTLE_REQUEST_S = 40.0   # the device waits up to 25 s for the writer's ack
 def _settle(device: DeviceClient, **knobs) -> None:
     """End whatever episode earlier tests left behind (an open capture with
     the production post window would absorb this test's trip as a marker, and
-    a latched or rate-limited code would suppress it).
+    an episode in progress would number this test's trips after its own).
 
     The device answers only after the capture writer has handled every trip
-    queued before the request, closed any open capture, cleared the rate
-    limit and latch and published the list; anything but 200 (504: no
+    queued before the request, closed any open capture, ended every code's
+    episode and published the list; anything but 200 (504: no
     acknowledgement) fails the test rather than passing as idle."""
     r = device.session.post(f"{device.base_url}/api/test/fault-capture-config",
                             json={"settle": True, "close_grace_ms": 0, **knobs},
@@ -185,7 +185,7 @@ def test_download_rejects_bad_ids_and_needs_a_key(device: DeviceClient):
 
 
 def test_trip_is_recorded_before_and_after(device: DeviceClient, capture_on):
-    cfg = _config(device, pre_s=5, post_s=8, keyframe_s=4, close_grace_ms=0, max_full_starts=100, quiet_s=1)
+    cfg = _config(device, pre_s=5, post_s=8, keyframe_s=4, close_grace_ms=0, quiet_s=1)
     assert (cfg["pre_s"], cfg["post_s"]) == (5, 8)
     before = {c["id"] for c in _list(device)["captures"]}
     # The pre-window ring fills continuously from the demo's image refreshes.
@@ -217,7 +217,7 @@ def test_trip_is_recorded_before_and_after(device: DeviceClient, capture_on):
 
 
 def test_repeat_trip_within_post_window_extends(device: DeviceClient, capture_on):
-    _config(device, pre_s=3, post_s=10, keyframe_s=4, close_grace_ms=0, max_full_starts=100, quiet_s=1)
+    _config(device, pre_s=3, post_s=10, keyframe_s=4, close_grace_ms=0, quiet_s=1)
     before = {c["id"] for c in _list(device)["captures"]}
     device.inject_fault("P06", True)
     device.wait_until("capture open", lambda: any(
@@ -245,7 +245,7 @@ def test_capture_left_open_by_an_earlier_test_is_settled(device: DeviceClient, c
     device.clear_all_faults()
     leftover = [c["id"] for c in _list(device)["captures"] if c["id"] not in before]
 
-    _settle(device, pre_s=2, post_s=3, keyframe_s=2, max_full_starts=100, quiet_s=1)
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, quiet_s=1)
     caps = {c["id"]: c for c in _list(device)["captures"]}
     assert len(leftover) == 1 and caps[leftover[0]]["code"] == "P02", leftover
     assert caps[leftover[0]]["open"] is False
@@ -279,7 +279,7 @@ def test_trip_pending_at_settle_cannot_reopen_the_capture(device: DeviceClient, 
     # already handled.
     device.inject_fault("P02", True)
     device.wait_until("P02 active again", lambda: "P02" in _active_codes(device), timeout=10.0, poll=0.1)
-    _settle(device, pre_s=2, post_s=3, keyframe_s=2, max_full_starts=100, quiet_s=1)
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, quiet_s=1)
     device.clear_all_faults()
     reopened = device.wait_until("a capture reopens", lambda: any(
         c["open"] for c in _list(device)["captures"]), timeout=6.0, poll=0.5, raise_on_timeout=False)
@@ -318,7 +318,7 @@ def test_capture_waits_for_ota_commit(device: DeviceClient, capture_on):
         listing = _list(device)
         assert listing["recording"] is False
         used, dropped, ops = listing["region"]["used"], listing["gate_dropped"], listing["region_ops"]
-        _config(device, pre_s=2, post_s=3, close_grace_ms=0, max_full_starts=100, quiet_s=1)
+        _config(device, pre_s=2, post_s=3, close_grace_ms=0, quiet_s=1)
         device.inject_fault("P06", True)
         device.wait_until("trip dropped by the gate",
                           lambda: _list(device)["gate_dropped"] > dropped, timeout=20.0, poll=1.0)
@@ -335,7 +335,7 @@ def test_capture_waits_for_ota_commit(device: DeviceClient, capture_on):
                           and i["fault_capture"]["recording"] is True)(_info(device)), timeout=120.0, poll=2.0)
         assert _info(device)["fault_capture"]["gate"] == "valid"
 
-        _config(device, pre_s=2, post_s=3, keyframe_s=2, close_grace_ms=0, max_full_starts=100, quiet_s=1)
+        _config(device, pre_s=2, post_s=3, keyframe_s=2, close_grace_ms=0, quiet_s=1)
         before = {c["id"] for c in _list(device)["captures"]}
         device.inject_fault("P06", True)
         cap = _wait_new_closed(device, before, 45.0)[0]
@@ -344,3 +344,138 @@ def test_capture_waits_for_ota_commit(device: DeviceClient, capture_on):
     finally:
         if not released:
             s.post(f"{device.base_url}/api/test/ota-hold-commit", json={"hold": False}, timeout=device.timeout)
+
+
+def test_removed_knobs_are_refused(device: DeviceClient):
+    """#449: the 3.17.0 rate-limit knobs are gone; a test still sending them
+    must fail loudly rather than run with the defaults."""
+    for knob in ("max_full_starts", "rate_window_s", "summary_pre_s", "summary_post_s"):
+        r = device.session.post(f"{device.base_url}/api/test/fault-capture-config", json={knob: 5},
+                                timeout=device.timeout)
+        assert r.status_code == 400, (knob, r.status_code, r.text)
+        assert knob in r.json()["error"]
+
+
+def _p06_trip(device: DeviceClient, before: set) -> dict:
+    """One P06 trip that gets its own capture: inject, wait for the capture to
+    close, clear and wait for the clear (the edge detector needs it)."""
+    device.inject_fault("P06", True)
+    new = _wait_new_closed(device, before, 45.0)
+    device.clear_all_faults()
+    device.wait_until("P06 cleared", lambda: "P06" not in _active_codes(device), timeout=10.0, poll=0.25)
+    return new[-1]
+
+
+def _groups(cap: dict, code: str) -> list:
+    return [g for g in cap.get("groups", []) if g["code"] == code]
+
+
+def test_p06_flood_keeps_onset_and_latest_with_the_ledger(device: DeviceClient, capture_on):
+    """#449, HP2's Dec 22 P06 lockout shape (6 trips in one episode), shrunk:
+    trips 1-3 keep their onset captures, the rolling latest moves to trip 6
+    once it has been read back, the superseded latests (4, 5) go, and the
+    latest's ledger counts all 6. Every kept capture downloads whole."""
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, quiet_s=900, ledger_gap_s=1)
+    before = {c["id"] for c in _list(device)["captures"]}
+    seen = set(before)
+    for _ in range(6):
+        cap = _p06_trip(device, seen)
+        seen.add(cap["id"])
+
+    def mine():
+        return sorted((c for c in _list(device)["captures"] if c["id"] not in before and c["code"] == "P06"),
+                      key=lambda c: c["id"])
+
+    # The stale sweep runs after the newest latest verifies.
+    device.wait_until("stale latests swept", lambda: (lambda caps: len(caps) == 4 and all(
+        c["verified"] for c in caps))(mine()), timeout=30.0, poll=1.0)
+    caps = mine()
+    ords = [g["captured"] for c in caps for g in _groups(c, "P06")]
+    assert ords == [[1], [2], [3], [6]], ords
+    assert [c["role"] for c in caps] == ["onset", "onset", "onset", "latest"], caps
+    assert len({g["episode_id"] for c in caps for g in _groups(c, "P06")}) == 1
+    latest = _groups(caps[-1], "P06")[0]
+    assert latest["ledger"] and latest["ledger"]["trips"] == 6, latest
+    assert latest["ledger"]["not_recorded"] == 0
+    assert all(c["complete"] and c["format"] == 2 for c in caps), caps
+    body = device.session.get(f"{device.base_url}{BASE}/{caps[-1]['id']}", timeout=120).json()
+    assert body["end"]["truncated"] is False
+    [ep] = [e for e in body["header"]["episodes"] if e["code"] == "P06"]
+    assert ep["trips"] == 6 and ep["captured"] == [1, 2, 3, 6], ep
+    assert sorted(ep["kept"]) == [c["id"] for c in caps]
+
+
+def _set_register(device: DeviceClient, addr: int, value: int) -> None:
+    r = device.session.post(f"{device.base_url}/api/test/set-demo-register",
+                            json={"addr": addr, "value": value}, timeout=device.timeout)
+    assert r.status_code == 200, r.text
+
+
+def test_lockout_pseudo_codes_are_captured(device: DeviceClient, capture_on):
+    """#449 (provisional register @36 bit 0): the lockout latch setting and
+    clearing are captured as `lockout_set` and `lockout_cleared`, with no
+    user-facing event of their own."""
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, quiet_s=1)
+    r = device.session.get(f"{device.base_url}/api/heatpump/raw", timeout=device.timeout)
+    r.raise_for_status()
+    raw = r.json()
+    reg36 = raw["regs"][36 - raw.get("base", 0)]
+    before = {c["id"] for c in _list(device)["captures"]}
+    seen = set(before)
+    try:
+        _set_register(device, 36, reg36 | 1)
+        cap = _wait_new_closed(device, before, 45.0)
+        assert [c["code"] for c in cap] == ["lockout_set"], cap
+        assert _groups(cap[0], "lockout_set")[0]["captured"] == [1]
+        seen |= {c["id"] for c in cap}
+    finally:
+        _set_register(device, 36, reg36 & ~1)
+    cap = _wait_new_closed(device, seen, 45.0)
+    assert [c["code"] for c in cap] == ["lockout_cleared"], cap
+
+
+PSEUDO_SITES = {0x8001, 0x8002, 0x8003}   # lockout_set, lockout_cleared, freeze_protection
+
+
+def _pseudo_events(device: DeviceClient) -> list:
+    r = device.session.get(f"{device.base_url}/api/events", timeout=device.timeout)
+    r.raise_for_status()
+    return [e for e in r.json()["events"] if e.get("payload") in PSEUDO_SITES]
+
+
+def test_pseudo_codes_log_no_user_event(device: DeviceClient, capture_on):
+    """#449 UX ruling: the pseudo-codes live only in the capture store. Firing
+    them repeatedly (the valve suppresses all but the first of each) logs no
+    event of any kind in /api/events, while the ledger still counts them."""
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, quiet_s=900, ledger_gap_s=1,
+            valve_trips_per_h=1, valve_window_s=3600, valve_gap_s=3600)
+    assert _pseudo_events(device) == []
+    r = device.session.get(f"{device.base_url}/api/heatpump/raw", timeout=device.timeout)
+    r.raise_for_status()
+    raw = r.json()
+    reg36 = raw["regs"][36 - raw.get("base", 0)]
+    before = {c["id"] for c in _list(device)["captures"]}
+
+    def trips(code):
+        """Trips of `code` this test made: the episode ledger, or the highest
+        trip number held by a capture before the ledger is first written."""
+        n = 0
+        for c in _list(device)["captures"]:
+            if c["id"] in before:
+                continue
+            for g in _groups(c, code):
+                n = max(n, (g.get("ledger") or {}).get("trips", 0), *(g["captured"] or [0]))
+        return n
+
+    try:
+        for i in range(1, 4):
+            # Each edge must be seen before the register flips back.
+            _set_register(device, 36, reg36 | 1)
+            device.wait_until(f"lockout_set trip {i}", lambda: trips("lockout_set") >= i, timeout=30.0, poll=0.5)
+            _set_register(device, 36, reg36 & ~1)
+            device.wait_until(f"lockout_cleared trip {i}", lambda: trips("lockout_cleared") >= i,
+                              timeout=30.0, poll=0.5)
+    finally:
+        _set_register(device, 36, reg36 & ~1)
+    assert trips("lockout_set") == 3 and trips("lockout_cleared") == 3
+    assert _pseudo_events(device) == []

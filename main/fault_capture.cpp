@@ -83,8 +83,18 @@ private:
     uint32_t base_ = 0;
 };
 
+// trip() callers (bus poll task, demo task, HTTP demo path). A mutex, not a
+// spinlock: the callers run at different priorities on either core.
+SemaphoreHandle_t g_trip_lock = nullptr;
+
 class EnvImpl : public fc::Env {
 public:
+    void producer_lock() override {
+        if (g_trip_lock) xSemaphoreTake(g_trip_lock, portMAX_DELAY);
+    }
+    void producer_unlock() override {
+        if (g_trip_lock) xSemaphoreGive(g_trip_lock);
+    }
     uint32_t unix_now() override {
         if (!time_mgr_is_synced()) return 0;
         const time_t t = time(nullptr);
@@ -108,19 +118,26 @@ public:
         return err == ESP_OK;
     }
     uint8_t code_idx(uint16_t site) override {
+        const uint8_t p = fc::pseudo_code_idx(site);
+        if (p != 0xFF) return p;
         const arctic::MaconFaultBit* b = arctic::macon_fault_bit_for_site(site);
-        if (!b || b->id >= arctic::MaconFaultId::Count) return fc::kCodeBuckets - 1;
+        if (!b || b->id >= arctic::MaconFaultId::Count) return fc::kCodeUnknown;
         return (uint8_t)b->id;
     }
-    void on_suppressed(uint16_t site) override { event_log_record(EVENT_FAULT_CAPTURE_SUPPRESSED, site); }
+    // The store never reports a pseudo-code here; the check keeps an
+    // unverified condition out of the user's event log regardless.
+    void on_suppressed(uint16_t site) override {
+        if (fc::pseudo_code_idx(site) != 0xFF) return;
+        event_log_record(EVENT_FAULT_CAPTURE_SUPPRESSED, site);
+    }
     const char* fw_version() override {
         const esp_app_desc_t* d = esp_app_get_description();
         return d ? d->version : "";
     }
 };
 
-static_assert((uint16_t)arctic::MaconFaultId::Count < fc::kCodeBuckets,
-              "fault id buckets: one per MaconFaultId plus Unknown");
+static_assert((uint16_t)arctic::MaconFaultId::Count <= fc::kCodeUnknown,
+              "fault id buckets: one per MaconFaultId, then Unknown and the pseudo-codes");
 
 }  // namespace
 
@@ -145,6 +162,9 @@ struct Snapshot {
     Status st;
     size_t n;
     fc::FileSummary files[fc::kMaxFiles];
+    fc::CodeStats stats[fc::kCodeBuckets];
+    size_t nuns;
+    fc::Unstored uns[fc::kCodeBuckets];
 };
 
 namespace {
@@ -239,6 +259,7 @@ void init() {
     s_lock = xSemaphoreCreateMutex();
     s_dl_done = xSemaphoreCreateBinary();
     s_snap_lock = xSemaphoreCreateMutex();
+    g_trip_lock = xSemaphoreCreateMutex();
     void* sm = tracked_alloc(sizeof(fc::Store));
     void* rm = tracked_alloc(sizeof(fc::FrameRing));
     auto* slots = static_cast<fc::RingSlot*>(tracked_alloc(sizeof(fc::RingSlot) * kRingSlots));
@@ -246,7 +267,7 @@ void init() {
     void* dm = tracked_alloc(sizeof(Download));
     s_snap[0] = static_cast<Snapshot*>(tracked_alloc(sizeof(Snapshot)));
     s_snap[1] = static_cast<Snapshot*>(tracked_alloc(sizeof(Snapshot)));
-    if (!s_lock || !s_dl_done || !s_snap_lock || !sm || !rm || !slots || !s_otadata || !dm || !s_snap[0] ||
+    if (!s_lock || !s_dl_done || !s_snap_lock || !g_trip_lock || !sm || !rm || !slots || !s_otadata || !dm || !s_snap[0] ||
         !s_snap[1]) {
         fail_init("no_memory");
         return;
@@ -343,6 +364,8 @@ static void publish(uint64_t now) {
     s.keyframe_s = c.keyframe_s;
     s.writer_stack_free = s_stack_free;
     back->n = s.ready ? s_store->list(back->files, fc::kMaxFiles) : 0;
+    s_store->code_stats(back->stats);
+    back->nuns = s_store->unstored(back->uns, fc::kCodeBuckets);
     s_snap_acked = s_store->settle_done();
     xSemaphoreTake(s_snap_lock, portMAX_DELAY);
     s_front = back;
@@ -573,8 +596,29 @@ void dl_end(Download* d) {
 }
 
 const char* code_name(uint16_t site) {
+    if (const fc::PseudoCode* pc = fc::pseudo_code_for_site(site)) return pc->code;
     const arctic::MaconFaultBit* b = arctic::macon_fault_bit_for_site(site);
     return b && b->code ? b->code : "unknown";
+}
+
+const char* code_name_for_idx(uint8_t idx) {
+    if (const fc::PseudoCode* pc = fc::pseudo_code_for_idx(idx)) return pc->code;
+    if (idx >= fc::kCodeUnknown) return "unknown";
+    const char* c = arctic::macon_code_for_fault_id((arctic::MaconFaultId)idx);
+    return c ? c : "unknown";
+}
+
+size_t code_stats(fc::CodeStats* stats, fc::Unstored* uns, size_t max_uns) {
+    if (!s_store) {
+        if (stats) memset(stats, 0, sizeof(fc::CodeStats) * fc::kCodeBuckets);
+        return 0;
+    }
+    xSemaphoreTake(s_snap_lock, portMAX_DELAY);
+    if (stats) memcpy(stats, s_front->stats, sizeof(s_front->stats));
+    const size_t n = s_front->nuns < max_uns ? s_front->nuns : max_uns;
+    if (uns && n) memcpy(uns, s_front->uns, n * sizeof(fc::Unstored));
+    xSemaphoreGive(s_snap_lock);
+    return n;
 }
 
 #ifdef CONFIG_TEST_ENDPOINTS

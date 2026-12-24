@@ -73,7 +73,19 @@ SUMMARY = {
     "id": 3, "code": "P06", "site": 11, "trip_unix": 1766400000, "synced": True, "episode": 2,
     "newest": True, "kind": "full", "frames": 600, "bytes": 81920, "open": False, "complete": True,
     "damaged": False, "close_reason": "post_done", "pre_s": 300, "post_s": 300, "expiry_unknown": False,
+    "format": 2, "role": "latest", "verified": True, "protected": True,
+    "groups": [
+        {"code": "P06", "episode_id": 129, "first_unix": 1766397120, "role": "latest", "legacy": False, "captured": [20],
+         "ledger": {"trips": 20, "last_unix": 1766400000, "not_recorded": 0}},
+        {"code": "lockout_set", "episode_id": 193, "first_unix": 0, "role": "onset", "legacy": False, "captured": [1],
+         "ledger": None},
+    ],
 }
+# A capture written by 3.17.0, read by 3.17.1 (#449).
+LEGACY_SUMMARY = dict(SUMMARY, id=1, kind="summary", format=1, role="legacy", verified=False, protected=False,
+                      close_reason="truncated_no_space",
+                      groups=[{"code": "P06", "episode_id": None, "first_unix": None, "role": "legacy", "legacy": True,
+                               "captured": [], "ledger": None}])
 
 LIST_PAGE = {
     "available": True, "reason": None, "ready": True, "recording": True, "gate": "valid",
@@ -81,8 +93,14 @@ LIST_PAGE = {
     "capture_count": 40, "early_evictions": 0, "expired": 0, "dropped": 0, "suppressed": 1,
     "gate_dropped": 0, "producer_drops": 0, "ring_overruns": 0, "trip_queue_drops": 0, "op_errors": 0,
     "read_errors": 0, "region_ops": 12, "writer_stack_free": 1720,
+    "unstored_no_space": 1, "truncated_no_space": 0, "unattributed_drops": 0, "episodes_uncaptured": 1,
+    "stale_deleted": 17, "verified": 39, "verify_failures": 0, "ledger_appends": 5, "orphan_ledgers": 0,
+    "codes": [{"code": "P06", "suppressed": 0, "unstored_no_space": 1, "queue_drops": 0,
+               "unattributed_drops": 0, "episodes_uncaptured": 1, "truncated_no_space": 0}],
+    "unstored": [{"code": "E49", "trips": 2, "first_unix": 1766400000, "last_unix": 1766400100,
+                  "unstored_no_space": 2}],
     "config": {"pre_s": 300, "post_s": 300, "frame_ms": 1000, "keyframe_s": 60},
-    "total": 40, "offset": 32, "limit": 32, "captures": [SUMMARY] * 8,
+    "total": 40, "offset": 32, "limit": 32, "captures": [SUMMARY] * 7 + [LEGACY_SUMMARY],
 }
 
 LEGACY_LIST = {
@@ -98,7 +116,11 @@ DOWNLOAD = {
     "id": 3,
     "header": {"code": "P06", "site": 11, "trip_unix": 1766400000, "synced": True, "kind": "full",
                "fw": "3.17.0", "pre_s": 300, "post_s": 300, "episode": 2, "complete": True,
-               "damaged": False, "open": False},
+               "damaged": False, "open": False, "format": 2, "role": "latest", "verified": True,
+               "groups": SUMMARY["groups"],
+               "episodes": [{"code": "P06", "episode_id": 129, "first_unix": 1766397120, "kept": [1, 2, 3],
+                             "trips": 20, "last_unix": 1766400000, "not_recorded": 0,
+                             "captured": [1, 2, 3, 20]}]},
     "frames": [
         FRAME,
         {"t_ms": 0, "marker": {"kind": "trigger", "code": "P06", "site": 11}},
@@ -225,3 +247,35 @@ def test_capture_config_route_documented():
         for factor in hi.split("*"):
             product *= int(factor)
         assert props[k]["maximum"] == product
+
+
+def test_retention_fields_documented():
+    """#449: roles, groups with the trip ledger and the per-code counters."""
+    summary = _resolve(SPEC["components"]["schemas"]["FaultCaptureSummary"], SPEC)
+    assert set(summary["properties"]["role"]["enum"]) >= {"onset", "latest", "other", "legacy"}
+    assert "truncated_no_space" in summary["properties"]["close_reason"]["enum"]
+    bad = copy.deepcopy(SUMMARY)
+    bad["groups"][0]["role"] = "first"
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(bad, _strict(summary))
+    props = _schema(LIST, "200")["properties"]
+    for key in ("unstored_no_space", "truncated_no_space", "unattributed_drops", "codes", "unstored"):
+        assert key in props, key
+    # The firmware emits every documented list counter.
+    src = (ROOT / "main" / "api_server.cpp").read_text(encoding="utf-8")
+    for key in ("unstored_no_space", "truncated_no_space", "unattributed_drops", "episodes_uncaptured",
+                "stale_deleted", "ledger_appends", "orphan_ledgers", r'\"codes\"', r'\"unstored\"'):
+        assert key in src, key
+
+
+def test_removed_knobs_and_demo_register_route():
+    props = (TEST_SPEC["paths"]["/api/test/fault-capture-config"]["post"]["requestBody"]["content"]
+             ["application/json"]["schema"]["properties"])
+    for gone in ("rate_window_s", "max_full_starts", "summary_pre_s", "summary_post_s"):
+        assert gone not in props, gone
+    firmware = (ROOT / "main" / "test_endpoints.cpp").read_text(encoding="utf-8")
+    assert '"/api/test/set-demo-register"' in firmware
+    op = TEST_SPEC["paths"]["/api/test/set-demo-register"]["post"]
+    body = op["requestBody"]["content"]["application/json"]["schema"]
+    assert set(body["required"]) == {"addr", "value"}
+    assert {"200", "400", "403"} <= {str(c) for c in op["responses"]}

@@ -4918,7 +4918,17 @@ paths:
       description: |
         Fault captures hold every raw heat-pump register, one frame per
         register-image refresh (at most 1 Hz), from 5 minutes before a fault
-        until 5 minutes after the last fault of the same episode. Lists the
+        until 5 minutes after the last fault of the same episode. Each episode
+        (trips of one code less than 60 minutes apart) keeps full captures of
+        its trips 1-3 (onset) and a rolling capture of its latest trip, which
+        replaces the previous latest only after it has been read back whole.
+        When space runs out the code using the most flash (bytes, open
+        captures included) pays first, and each code's newest captures are
+        never evicted for another code. Each
+        capture carries its episode's trip ledger (`groups`). Lockout set,
+        lockout cleared and freeze protection entered are captured as
+        controller-defined codes (provisional registers); they live only in
+        the capture store and never appear in `/api/events`. Lists the
         captures on flash (newest last) and the capture module's state. On a
         unit whose partition table predates 3.17 (`history` smaller than
         0x6F0000) capture is unavailable: `available` is false with a
@@ -5000,6 +5010,70 @@ paths:
                     minimum: 0
                     description: Flash writes and erases in the capture region since boot.
                   writer_stack_free: {type: integer, minimum: 0}
+                  unstored_no_space:
+                    type: integer
+                    minimum: 0
+                    description: >-
+                      Trips whose capture was not stored because the region was
+                      full of protected captures (each code's newest captures
+                      and the first capture of its newest episode). The trip is
+                      still counted in its episode's ledger.
+                  truncated_no_space:
+                    type: integer
+                    minimum: 0
+                    description: >-
+                      Captures closed early (complete, close reason
+                      `truncated_no_space`) because an extension found no space.
+                  unattributed_drops:
+                    type: integer
+                    minimum: 0
+                    description: >-
+                      Trip-queue drops in a run lasting at least the episode quiet
+                      time, which cannot be placed in one episode.
+                  episodes_uncaptured:
+                    type: integer
+                    minimum: 0
+                    description: Episodes whose trips were counted but none was stored.
+                  stale_deleted:
+                    type: integer
+                    minimum: 0
+                    description: Previous latest captures deleted after their replacement verified.
+                  verified: {type: integer, minimum: 0, description: Captures read back whole after closing.}
+                  verify_failures: {type: integer, minimum: 0}
+                  ledger_appends: {type: integer, minimum: 0}
+                  orphan_ledgers:
+                    type: integer
+                    minimum: 0
+                    description: Ledger records whose episode tag was not found (ignored).
+                  codes:
+                    type: array
+                    description: Per-code counters since boot; only codes with a non-zero counter.
+                    items:
+                      type: object
+                      required: [code]
+                      properties:
+                        code: {type: string, example: P06}
+                        suppressed: {type: integer, minimum: 0}
+                        unstored_no_space: {type: integer, minimum: 0}
+                        queue_drops: {type: integer, minimum: 0}
+                        unattributed_drops: {type: integer, minimum: 0}
+                        episodes_uncaptured: {type: integer, minimum: 0}
+                        truncated_no_space: {type: integer, minimum: 0}
+                  unstored:
+                    type: array
+                    description: >-
+                      Codes whose current episode has trips but no stored
+                      capture: these trips are counted in RAM only and are lost
+                      at a reboot.
+                    items:
+                      type: object
+                      required: [code, trips]
+                      properties:
+                        code: {type: string}
+                        trips: {type: integer, minimum: 0}
+                        first_unix: {type: integer, minimum: 0}
+                        last_unix: {type: integer, minimum: 0}
+                        unstored_no_space: {type: integer, minimum: 0}
                   config:
                     type: object
                     properties:
@@ -5093,6 +5167,44 @@ paths:
                       complete: {type: boolean}
                       damaged: {type: boolean}
                       open: {type: boolean}
+                      format: {type: integer, enum: [1, 2], description: '1 = written by 3.17.0, 2 = 3.17.1+.'}
+                      role:
+                        type: string
+                        enum: [onset, latest, other, legacy, none]
+                      verified: {type: boolean}
+                      groups:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/FaultCaptureGroup'
+                      episodes:
+                        type: array
+                        description: >-
+                          The trip ledger of each episode this capture holds,
+                          over every stored capture of that episode.
+                        items:
+                          type: object
+                          required: [code, episode_id, trips, captured, kept]
+                          properties:
+                            code: {type: string}
+                            episode_id: {type: integer, minimum: 0}
+                            first_unix: {type: integer, minimum: 0}
+                            trips: {type: integer, minimum: 0, description: Trips counted in the episode.}
+                            last_unix: {type: integer, minimum: 0}
+                            not_recorded:
+                              type: integer
+                              minimum: 0
+                              description: Trips that no capture recorded (queue drops, no space).
+                            captured:
+                              type: array
+                              description: >-
+                                Trip numbers held by the stored captures of this
+                                episode: the exact union over all of them, however
+                                many trips the episode has.
+                              items: {type: integer, minimum: 1}
+                            kept:
+                              type: array
+                              description: Ids of the captures holding this episode.
+                              items: {type: integer, minimum: 1}
                   frames:
                     type: array
                     items:
@@ -6415,7 +6527,10 @@ components:
         code:
           type: string
           example: P06
-          description: Fault code that opened the capture.
+          description: >-
+            Fault code that opened the capture, or a controller-defined
+            condition: `lockout_set`, `lockout_cleared`, `freeze_protection`
+            (provisional detection).
         site: {type: integer}
         trip_unix:
           type: integer
@@ -6429,11 +6544,13 @@ components:
             episode (captures of one code less than 60 minutes apart).
         newest:
           type: boolean
-          description: Newest capture of its fault code (protected from eviction).
+          description: Newest capture of its fault code (one of the protected captures).
         kind:
           type: string
           enum: [full, summary]
-          description: '`summary` when the rate limit cut the capture short.'
+          description: >-
+            `summary` when 3.17.0's rate limit cut the capture short; 3.17.1
+            and later write only `full`.
         frames: {type: integer, minimum: 0}
         bytes: {type: integer, minimum: 0}
         open:
@@ -6448,11 +6565,75 @@ components:
         close_reason:
           type: string
           nullable: true
-          enum: [post_done, trip_records_full, no_space, sector_cap, reboot, error, null]
-          description: Null while open or when the capture was torn (no close record).
+          enum: [post_done, trip_records_full, no_space, sector_cap, reboot, error, truncated_no_space, null]
+          description: >-
+            Null while open or when the capture was torn (no close record).
+            `truncated_no_space`: an extension found no space, so the capture
+            closed complete at its current length.
         pre_s: {type: integer, minimum: 0}
         post_s: {type: integer, minimum: 0}
         expiry_unknown: {type: boolean}
+        format: {type: integer, enum: [1, 2], description: '1 = written by 3.17.0, 2 = 3.17.1+.'}
+        role:
+          type: string
+          enum: [onset, latest, other, legacy, none]
+          description: >-
+            The capture's main role. `onset`: holds one of trips 1-3 of an
+            episode. `latest`: the rolling capture of the episode's latest
+            trip. `other`: neither (kept until space is needed). `legacy`:
+            written by 3.17.0.
+        verified:
+          type: boolean
+          description: Read back whole after closing.
+        protected:
+          type: boolean
+          description: >-
+            Not evictable now: an open capture, a code's newest capture, its
+            newest verified complete capture, or the first capture of its
+            newest episode.
+        groups:
+          type: array
+          description: One entry per (code, episode) the capture holds.
+          items:
+            $ref: '#/components/schemas/FaultCaptureGroup'
+    FaultCaptureGroup:
+      type: object
+      required: [code, episode_id, first_unix, role, legacy, captured, ledger]
+      properties:
+        code:
+          type: string
+          example: P06
+          description: >-
+            Fault code, or a controller-defined condition: `lockout_set`,
+            `lockout_cleared`, `freeze_protection` (provisional registers).
+        episode_id:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: Null for 3.17.0 captures (episodes come from quiet gaps).
+        first_unix:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: >-
+            Unix time of the episode's first trip; 0 when the clock was not
+            set, null for 3.17.0 captures.
+        role:
+          type: string
+          enum: [onset, latest, other, legacy, none]
+        legacy: {type: boolean}
+        captured:
+          type: array
+          description: Trip numbers of the episode recorded in this capture.
+          items: {type: integer, minimum: 1}
+        ledger:
+          type: object
+          nullable: true
+          description: The episode's trip ledger as of this capture, when it carries one.
+          properties:
+            trips: {type: integer, minimum: 0}
+            last_unix: {type: integer, minimum: 0}
+            not_recorded: {type: integer, minimum: 0}
     Error:
       type: object
       properties:

@@ -110,3 +110,52 @@ def test_decode_cli_offline(tmp_path):
     assert r.returncode == 0, r.stderr
     rows = _rows(out.read_text(encoding="utf-8"))
     assert rows[0]["@48 A14 Compressor frequency"] == "60"
+
+
+# --- #449: episode ledger lines -------------------------------------------
+
+DAY = 1766448000          # 2025-12-23 00:00 UTC
+PT = -7 * 3600             # the device's UTC-7
+
+
+def _cap(cid, code, ep, role, captured, trip_unix, ledger=None, first=DAY + 16 * 3600 + 48 * 60 - PT):
+    return {"id": cid, "code": code, "role": role, "trip_unix": trip_unix,
+            "groups": [{"code": code, "episode_id": ep, "first_unix": first, "role": role, "legacy": False,
+                        "captured": captured, "ledger": ledger}]}
+
+
+def _at(h, m, day=DAY):
+    return day + h * 3600 + m * 60 - PT
+
+
+def test_episode_line_matches_the_ux_format():
+    caps = [_cap(1, "P06", 64, "onset", [1], _at(16, 48)),
+            _cap(2, "P06", 64, "onset", [2], _at(16, 57)),
+            _cap(3, "P06", 64, "onset", [3], _at(17, 5)),
+            _cap(9, "P06", 64, "latest", [20], _at(17, 36),
+                 ledger={"trips": 20, "last_unix": _at(17, 36), "not_recorded": 0})]
+    [e] = fc.episodes(caps)
+    assert e["kept"] == [1, 2, 3, 9]
+    assert fc.episode_line(e, _at(20, 0), PT) == "P06  20 trips, first 16:48, last 17:36, captured 1, 2, 3, 20"
+
+
+def test_episode_line_singular_dropped_date_and_unsynced():
+    one = fc.episodes([_cap(4, "lockout_set", 128, "onset", [1], _at(3, 59), first=_at(3, 59))])[0]
+    assert fc.episode_line(one, _at(9, 0), PT) == "lockout_set  1 trip, first 03:59, last 03:59, captured 1"
+    # Not today: the date; trips no capture recorded: the count.
+    led = {"trips": 7, "last_unix": _at(17, 36, DAY - 86400), "not_recorded": 4}
+    e = fc.episodes([_cap(5, "P06", 64, "latest", [3], _at(16, 50, DAY - 86400), ledger=led,
+                          first=_at(16, 48, DAY - 86400))])[0]
+    assert fc.episode_line(e, _at(9, 0), PT) == (
+        "P06  7 trips, first Dec 22 16:48, last Dec 22 17:36, captured 3, 4 not recorded")
+    # Unsynced clock: --.
+    e = fc.episodes([_cap(6, "E49", 192, "onset", [1], 0, first=0)])[0]
+    assert fc.episode_line(e, _at(9, 0), PT) == "E49  1 trip, first --, last --, captured 1"
+
+
+def test_legacy_captures_have_no_episode_line():
+    legacy = {"id": 1, "code": "P06", "role": "legacy", "trip_unix": _at(1, 0),
+              "groups": [{"code": "P06", "episode_id": None, "first_unix": None, "role": "legacy",
+                          "legacy": True, "captured": [], "ledger": None}]}
+    assert fc.episodes([legacy]) == []
+    assert fc._ordinal(legacy) is None
