@@ -432,3 +432,48 @@ def test_lockout_pseudo_codes_are_captured(device: DeviceClient, capture_on):
         _set_register(device, 36, reg36 & ~1)
     cap = _wait_new_closed(device, seen, 45.0)
     assert [c["code"] for c in cap] == ["lockout_cleared"], cap
+
+
+PSEUDO_SITES = {0x8001, 0x8002, 0x8003}   # lockout_set, lockout_cleared, freeze_protection
+
+
+def _pseudo_events(device: DeviceClient) -> list:
+    r = device.session.get(f"{device.base_url}/api/events", timeout=device.timeout)
+    r.raise_for_status()
+    return [e for e in r.json()["events"] if e.get("payload") in PSEUDO_SITES]
+
+
+def test_pseudo_codes_log_no_user_event(device: DeviceClient, capture_on):
+    """#449 UX ruling: the pseudo-codes live only in the capture store. Firing
+    them repeatedly (the valve suppresses all but the first of each) logs no
+    event of any kind in /api/events, while the ledger still counts them."""
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, quiet_s=900, ledger_gap_s=1,
+            valve_trips_per_h=1, valve_window_s=3600, valve_gap_s=3600)
+    assert _pseudo_events(device) == []
+    r = device.session.get(f"{device.base_url}/api/heatpump/raw", timeout=device.timeout)
+    r.raise_for_status()
+    raw = r.json()
+    reg36 = raw["regs"][36 - raw.get("base", 0)]
+    before = {c["id"] for c in _list(device)["captures"]}
+    try:
+        for _ in range(3):
+            _set_register(device, 36, reg36 | 1)
+            time.sleep(6)
+            _set_register(device, 36, reg36 & ~1)
+            time.sleep(6)
+    finally:
+        _set_register(device, 36, reg36 & ~1)
+
+    def counted():
+        caps = [c for c in _list(device)["captures"] if c["id"] not in before]
+        if any(c["open"] for c in caps):
+            return False
+        trips = {}
+        for c in caps:
+            for g in c.get("groups", []):
+                led = g.get("ledger") or {}
+                trips[g["code"]] = max(trips.get(g["code"], 0), led.get("trips", 0), max(g["captured"] or [0]))
+        return trips.get("lockout_set", 0) == 3 and trips.get("lockout_cleared", 0) == 3
+
+    device.wait_until("pseudo-code trips counted by the ledger", counted, timeout=60.0, poll=1.0)
+    assert _pseudo_events(device) == []

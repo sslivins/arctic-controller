@@ -36,6 +36,7 @@
 #include <set>
 #include <string>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -69,6 +70,10 @@ struct NorFlash : Flash {
     bool writes_fail = false;     // every write/erase returns false (nothing lands)
     long failed_writes = 0;
     bool fail_kills = false;      // invalidation writes (zeroed header, tombstone) fail
+    // Called for each write that reaches the medium, before it lands
+    // (false: the write fails, nothing lands), and after it landed.
+    std::function<bool(uint32_t off, const void* src, size_t n)> pre_write;
+    std::function<void(uint32_t off, size_t n)> post_write;
 
     explicit NorFlash(uint32_t sectors) : mem((size_t)sectors * kSectorSize, 0xFF) {}
 
@@ -103,6 +108,10 @@ struct NorFlash : Flash {
         }
         const long me = ops++;
         if (me == fail_write_at) return false;
+        if (pre_write && !pre_write(off, src, n)) {
+            failed_writes++;
+            return false;
+        }
         const uint8_t* s = static_cast<const uint8_t*>(src);
         size_t len = n;
         if (me == cut_at) {
@@ -114,6 +123,7 @@ struct NorFlash : Flash {
             if ((c & s[i]) != s[i]) violations++;
             c &= s[i];
         }
+        if (post_write) post_write(off, len);
         return true;
     }
     bool erase_sector(uint32_t sector) override {
@@ -138,6 +148,12 @@ struct TestEnv : Env {
     uint32_t unix_s = 0;
     uint32_t nvs_next = 0;
     int suppressed_calls = 0;
+    std::vector<uint16_t> suppressed_sites;   // every on_suppressed() site
+#ifndef FC_OLD
+    std::mutex producer;
+    void producer_lock() override { producer.lock(); }
+    void producer_unlock() override { producer.unlock(); }
+#endif
     uint32_t unix_now() override { return unix_s; }
     uint32_t load_next_id() override { return nvs_next; }
     bool store_next_id(uint32_t next) override {
@@ -151,7 +167,10 @@ struct TestEnv : Env {
         if (p != 0xFF) return p;
         return site < kCodeUnknown ? (uint8_t)site : kCodeUnknown;
     }
-    void on_suppressed(uint16_t) override { suppressed_calls++; }
+    void on_suppressed(uint16_t site) override {
+        suppressed_calls++;
+        suppressed_sites.push_back(site);
+    }
     void on_delete(uint32_t id, uint8_t why) override {
         deletes.push_back({id, why});
         if (delete_hook) delete_hook(id, why);
@@ -2454,6 +2473,11 @@ void test_state_triggers() {
     CHECK(tr.observe(8000 + StateTriggers::kRebaselineMs + 20000, true, 0x0000, true, 1, s) == 1);
     tr.reset();
     CHECK(tr.observe(100000, true, 0x0000, true, 2, s) == 0);
+    // Review item 5: the re-baseline is the reconnect boundary (telemetry
+    // freshness), not a slow poll. A 60 s gap between reads still edges.
+    CHECK(tr.observe(160000, true, 0x0001, true, 2, s) == 1 && s[0] == kSiteLockoutSet);
+    CHECK(tr.observe(250000, true, 0x0000, true, 2, s) == 1 && s[0] == kSiteLockoutCleared);   // 90 s
+    CHECK(tr.observe(250000 + StateTriggers::kRebaselineMs + 1, true, 0x0001, true, 2, s) == 0);
 }
 
 // Review ruling 1: victims are ordered by file id whatever the format; a
@@ -2729,6 +2753,625 @@ void test_swap_cut_sweep(bool recovery) {
 }
 
 // ---------------------------------------------------------------------------
+// #449 code review fixes: one regression test per item
+// ---------------------------------------------------------------------------
+// The newest file id among live data-sector headers on flash.
+uint32_t newest_data_file(const NorFlash& fl) {
+    uint32_t best = 0;
+    for (size_t s = 0; s < fl.mem.size() / kSectorSize; ++s) {
+        SectorHeader h;
+        std::memcpy(&h, fl.mem.data() + s * kSectorSize, sizeof h);
+        if (sector_header_live(h) && h.kind == kKindData && h.file_id > best) best = h.file_id;
+    }
+    return best;
+}
+
+// Item 1 (a): a 3.17.1 file is never listed complete before its read-back
+// passed, checked after every writer pass of an onset + latest episode.
+void test_never_complete_before_readback() {
+    NorFlash flash(64);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Rig rig(&flash, &env, swap_cfg(), 1);
+    rig.noisy = 1;
+    const Trips trips = every(40, 4, 50, 6);
+    std::vector<FileSummary> v(kMaxFiles);
+    int early = 0, window = 0;
+    auto check = [&] {
+        const size_t n = rig.st->list(v.data(), v.size());
+        for (size_t i = 0; i < n; ++i) {
+            if (v[i].fmt != kFmtEpisodes || v[i].open) continue;
+            if (v[i].complete && !v[i].verified) early++;
+            if (v[i].close_reason == kClosePostDone && !v[i].verified) window++;
+        }
+    };
+    while (rig.now < 300 * 1000) {
+        rig.now += 1000;
+        rig.push(rig.now);
+        for (const auto& t : trips) {
+            if (t.first == rig.now) rig.st->trip(t.second, rig.now, env.unix_s);
+        }
+        for (int i = 0; i < 50; ++i) {
+            const uint32_t w = rig.st->service(rig.now + (uint64_t)i * 20);
+            check();
+            if (w >= 1000) break;
+        }
+        env.unix_s++;
+    }
+    std::printf("  %d passes between commit and read-back, %d listed complete early\n", window, early);
+    CHECK(window > 0);   // the window exists...
+    CHECK(early == 0);   // ...and nothing is reported complete inside it
+    CHECK(rig.files().size() == 4);
+    for (const auto& f : rig.files()) CHECK(f.complete && f.verified);
+}
+
+// Item 1 (b): the live read-back checks the committed sector list against
+// the sector headers on flash, as the boot scan does. A data sector whose
+// header no longer checks out (here: a flipped file_id bit, found after the
+// data was written and before the commit) fails the read-back, so the file
+// never replaces the latest and the latest is never stale-deleted for it.
+void test_readback_checks_sector_headers() {
+    NorFlash flash(64);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    const Config cfg = swap_cfg();
+    uint32_t old_latest = 0;
+    std::set<uint16_t> heads;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.noisy = 1;
+        rig.run(260 * 1000, every(40, 4, 50, 6));
+        drain(rig);
+        auto files = rig.files();
+        CHECK(files.size() == 4);
+        if (files.size() != 4) return;
+        old_latest = files[3].id;
+        CHECK(files[3].role == kRoleLatest);
+        for (const auto& f : files) heads.insert(rig.st->file_by_id(f.id)->head);
+    }
+    uint32_t hit = 0;
+    flash.pre_write = [&](uint32_t off, const void*, size_t) {
+        if (hit || off % kSectorSize != kHeadCommitWordOff || heads.count((uint16_t)(off / kSectorSize))) return true;
+        const uint32_t id = newest_data_file(flash);
+        for (size_t s = 0; s < flash.mem.size() / kSectorSize && !hit; ++s) {
+            SectorHeader h;
+            std::memcpy(&h, flash.mem.data() + s * kSectorSize, sizeof h);
+            if (sector_header_live(h) && h.kind == kKindData && h.file_id == id && id > old_latest) {
+                flash.mem[s * kSectorSize + 8] ^= 0x01;   // the header's file_id
+                hit = id;
+            }
+        }
+        return true;
+    };
+    {
+        Rig rig(&flash, &env, cfg, 2, true, 50);
+        rig.noisy = 1;
+        rig.run(rig.now + 25 * 1000);
+        rig.st->trip(6, rig.now, env.unix_s);
+        drain(rig, 60);
+        flash.pre_write = nullptr;
+        CHECK(hit != 0);
+        auto files = rig.files();
+        const FileSummary* nf = find(files, hit);
+        CHECK(nf && !nf->complete && !nf->verified);
+        const FileSummary* ol = find(files, old_latest);
+        CHECK(ol && ol->role == kRoleLatest && ol->complete && ol->verified);
+        for (const auto& d : env.deletes) CHECK(d.first != old_latest);
+        CHECK(swap_latests(rig) == 1);
+    }
+    Rig rig(&flash, &env, cfg, 3, true, 50);
+    drain(rig, 10);
+    const FileSummary* ol = find(rig.files(), old_latest);
+    CHECK(ol && ol->role == kRoleLatest && ol->complete && ol->verified);
+    CHECK(swap_latests(rig) == 1);
+}
+
+// Item 2 (a): a reservation is not capped by an eviction count. A rare
+// code needs more than 32 evictions of eligible (unprotected) files to open
+// its capture; it gets them.
+void test_reserve_evicts_until_room() {
+    Config cfg = small_cfg();
+    cfg.pre_s = 8;
+    cfg.post_s = 8;
+    cfg.quiet_s = 300;
+    auto setup = [&](NorFlash& flash, TestEnv& env, std::unique_ptr<Rig>* out) {
+        env.unix_s = 1766400000;
+        out->reset(new Rig(&flash, &env, cfg, 1));
+        Rig& rig = **out;
+        for (int e = 0; e < 11; ++e) {
+            for (uint16_t c = 1; c <= 4; ++c) {
+                rig.run(rig.now + 700 * 1000, {{rig.now + 350 * 1000, c}});
+            }
+        }
+        drain(rig);
+        uint32_t used = 0;
+        for (const auto& f : rig.files()) used += f.sectors;
+        return used;
+    };
+    uint32_t used = 0;
+    {
+        NorFlash probe(256);
+        TestEnv env;
+        std::unique_ptr<Rig> rig;
+        used = setup(probe, env, &rig);
+        CHECK(rig->files().size() == 44);
+    }
+    NorFlash flash(used + base_sectors(cfg));
+    TestEnv env;
+    std::unique_ptr<Rig> rigp;
+    setup(flash, env, &rigp);
+    Rig& rig = *rigp;
+    CHECK(rig.st->counters().early_evictions == 0);
+    const uint32_t free0 = rig.st->free_sectors();
+    Config big = cfg;
+    while (base_sectors(big) < free0 + 36) big.post_s++;
+    const uint32_t need = base_sectors(big) - free0;
+    rig.st->set_config(big);
+    const Counters before = rig.st->counters();
+    rig.run(rig.now + (big.post_s + 60) * 1000ull, {{rig.now + 20 * 1000, 20}});
+    drain(rig);
+    const Counters after = rig.st->counters();
+    std::printf("  rare code needed %u sectors: %u evictions, unstored %u\n", (unsigned)need,
+                (unsigned)(after.early_evictions - before.early_evictions), (unsigned)after.unstored_no_space);
+    CHECK(need > 32);
+    CHECK(after.unstored_no_space == before.unstored_no_space);
+    CHECK(after.early_evictions - before.early_evictions > 32);
+    CHECK(after.opened == before.opened + 1);
+    bool have = false;
+    for (const auto& f : rig.files()) have = have || (f.code_idx == 20 && f.complete);
+    CHECK(have);
+}
+
+// Item 2 (b): the payer is chosen by the sectors a code's files hold now.
+// Code 6's open, extending capture counts its allocated sectors, not its
+// walk limit (kMaxFileSectors), so code 7 (more old files) pays while code
+// 6 records, although code 6 has an old file it could give up.
+void test_payer_uses_owned_sectors() {
+    Config cfg = small_cfg();
+    cfg.pre_s = 8;
+    cfg.post_s = 8;
+    cfg.quiet_s = 300;
+    std::vector<uint32_t> b_ids;
+    auto setup = [&](NorFlash& flash, TestEnv& env, std::unique_ptr<Rig>* out) {
+        env.unix_s = 1766400000;
+        out->reset(new Rig(&flash, &env, cfg, 1));
+        Rig& rig = **out;
+        for (int e = 0; e < 20; ++e) rig.run(rig.now + 700 * 1000, {{rig.now + 350 * 1000, 7}});
+        // Two old episodes of code 6: the first one's file is a legal victim.
+        rig.run(rig.now + 700 * 1000, {{rig.now + 350 * 1000, 6}});
+        rig.run(rig.now + 700 * 1000, {{rig.now + 350 * 1000, 6}});
+        drain(rig);
+        b_ids.clear();
+        uint32_t used = 0;
+        for (const auto& f : rig.files()) {
+            used += f.sectors;
+            if (f.code_idx == 7) b_ids.push_back(f.id);
+        }
+        return used;
+    };
+    uint32_t used = 0;
+    {
+        NorFlash probe(256);
+        TestEnv env;
+        std::unique_ptr<Rig> rig;
+        used = setup(probe, env, &rig);
+    }
+    NorFlash flash(used + base_sectors(cfg) + 2);
+    TestEnv env;
+    std::unique_ptr<Rig> rigp;
+    setup(flash, env, &rigp);
+    Rig& rig = *rigp;
+    CHECK(b_ids.size() == 20);
+    std::vector<uint32_t> during;   // evictions while code 6's capture is open
+    env.delete_hook = [&](uint32_t id, uint8_t why) {
+        if (why == kDelEvicted && rig.st->open_active()) during.push_back(id);
+    };
+    rig.noisy = 5;
+    rig.run(rig.now + 400 * 1000, every(rig.now / 1000 + 10, 60, 5, 6));
+    rig.noisy = 0;
+    drain(rig);
+    env.delete_hook = nullptr;
+    CHECK(!during.empty());
+    if (!during.empty()) {
+        CHECK(std::find(b_ids.begin(), b_ids.end(), during[0]) != b_ids.end());
+    }
+}
+
+// Item 3: a file a paying code may take must not split another code's
+// unprotected legacy episode. Y (code 3) has a legacy episode F1-F2-F3
+// whose ends are more than quiet_s apart (F2 is no mid_ok file); X (code
+// 4) shares F2 and is the top user. X pays with its own tagged files and
+// F2 stays.
+void test_legacy_secondary_never_split() {
+    Config cfg = small_cfg();
+    cfg.pre_s = 8;
+    cfg.post_s = 8;
+    cfg.quiet_s = 600;
+    const Trips trips = {{100000, 3}, {600000, 3}, {605000, 4}, {1100000, 3}, {2000000, 3},
+                         {2700000, 4}, {3400000, 4}, {4100000, 4}, {4800000, 4}, {5500000, 4}};
+    std::vector<uint32_t> ids;
+    auto setup = [&](NorFlash& flash, TestEnv& env) {
+        env.unix_s = 1766400000;
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(5600 * 1000, trips);
+        drain(rig);
+        auto files = rig.files();
+        ids.clear();
+        uint32_t used = 0;
+        for (const auto& f : files) {
+            ids.push_back(f.id);
+            used += f.sectors;
+        }
+        if (files.size() == 9) {
+            for (int i = 0; i < 3; ++i) make_legacy(flash, rig.st->file_by_id(files[i].id)->head);
+        }
+        return used;
+    };
+    uint32_t used = 0;
+    {
+        NorFlash probe(256);
+        TestEnv env;
+        used = setup(probe, env);
+    }
+    NorFlash flash(used + base_sectors(cfg));
+    TestEnv env;
+    setup(flash, env);
+    CHECK(ids.size() == 9);
+    if (ids.size() != 9) return;
+    const uint32_t f2 = ids[1];
+    Rig rig(&flash, &env, cfg, 2, true, 50);
+    {
+        const FileSummary* s = find(rig.files(), f2);
+        CHECK(s && s->ngroups == 2 && s->fmt != kFmtEpisodes);
+    }
+    std::vector<uint32_t> evicted;
+    pressure_with_codes(rig, 20, [&] {
+        evicted.clear();
+        for (const auto& d : env.deletes) {
+            if (d.second == kDelEvicted) evicted.push_back(d.first);
+        }
+        return !evicted.empty();
+    });
+    CHECK(!evicted.empty());
+    if (!evicted.empty()) CHECK(evicted[0] == ids[4]);   // X's oldest tagged file
+    CHECK(find(rig.files(), f2) != nullptr);
+}
+
+// Item 4: an extension whose very first append (frame, GAP or marker) finds
+// no sector closes truncated_no_space, complete, never no_space. With the
+// reservation's slack this needs a region no larger than base_sectors (the
+// reservation then asks for the whole region, which the base window can
+// fill exactly). Trips at half seconds put the last base frame before
+// base_end; region size, window and frame noise are swept so the region
+// runs out on that first extension append.
+void test_first_extension_append_truncates() {
+    int runs = 0, hits = 0, nospace_full_base = 0, bad = 0;
+    for (uint32_t n = 2; n <= 6; ++n) {
+        for (uint32_t win = 6; win <= 16; ++win) {
+            for (uint32_t noisy = 1; noisy <= 6; ++noisy) {
+                NorFlash flash(n);
+                TestEnv env;
+                env.unix_s = 1766400000;
+                Config cfg = small_cfg();
+                cfg.pre_s = win;
+                cfg.post_s = win;
+                cfg.quiet_s = 3600;
+                cfg.flush_bytes = 64 + 32 * noisy;
+                uint32_t id = 0;
+                {
+                    Rig rig(&flash, &env, cfg, 1);
+                    rig.noisy = noisy;
+                    rig.run(rig.now + (win + 5) * 1000);
+                    for (int k = 0; k < 40 && !rig.st->counters().truncated_no_space && !flash.violations; ++k) {
+                        rig.st->trip(6, rig.now - 500, env.unix_s);
+                        rig.run(rig.now + 3000);
+                    }
+                    rig.noisy = 0;
+                    drain(rig);
+                    for (const auto& f : rig.files()) {
+                        if (f.code_idx != 6) continue;
+                        runs++;
+                        id = f.id;
+                        const uint64_t base_end = f.trip_mono + (uint64_t)f.post_s * 1000;
+                        Download d = download(*rig.st, f.id);
+                        if (d.last != Store::Step::End || d.frames != f.frames) bad++;
+                        if (f.close_reason == kCloseNoSpace && d.last_t + 1000 >= base_end) nospace_full_base++;
+                        if (f.close_reason != kCloseTruncatedNoSpace) continue;
+                        if (!f.complete || !f.verified) bad++;
+                        if (d.last_t < base_end) hits++;
+                    }
+                    if (flash.violations) bad++;
+                }
+                if (!id) continue;
+                Rig rig(&flash, &env, cfg, 2, true, 50);
+                const FileSummary* f = find(rig.files(), id);
+                if (!f || (f->close_reason == kCloseTruncatedNoSpace && !(f->complete && f->verified))) bad++;
+            }
+        }
+    }
+    std::printf("  %d captures: %d closed at the first extension append, %d no_space with the whole base, %d bad\n",
+                runs, hits, nospace_full_base, bad);
+    CHECK(runs > 50);
+    CHECK(hits >= 1);
+    CHECK(nospace_full_base == 0);
+    CHECK(bad == 0);
+}
+
+// Item 5 (a): trips from two producer tasks at once (the bus poll task's
+// pseudo-codes, a fault report from another task) all reach the episode
+// count: none lost, none doubled, the queue consistent.
+void test_concurrent_producers() {
+    NorFlash flash(256);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.quiet_s = 1000000;
+    Rig rig(&flash, &env, cfg, 1);
+    rig.run(30 * 1000);
+    const int kN = 20000;
+    std::atomic<bool> stop{false};
+    const uint64_t now = rig.now;
+    auto prod = [&](uint16_t site) {
+        for (int i = 0; i < kN; ++i) rig.st->trip(site, now, env.unix_s);
+    };
+    std::thread cons([&] {
+        while (!stop.load()) rig.st->service(now);
+    });
+    std::thread a(prod, (uint16_t)6), b(prod, (uint16_t)kSiteLockoutSet);
+    a.join();
+    b.join();
+    stop = true;
+    cons.join();
+    for (int i = 0; i < 1000 && rig.st->trips_queued(); ++i) rig.st->service(now);
+    rig.run(rig.now + 2000);
+    // One more each carries any drop run still held by the producer side.
+    rig.st->trip(6, rig.now, env.unix_s);
+    rig.st->trip(kSiteLockoutSet, rig.now, env.unix_s);
+    drain(rig, 30);
+    std::printf("  code 6: %u trips, lockout_set: %u trips (want %d each), %u queue drops\n",
+                (unsigned)rig.st->code_trips(6), (unsigned)rig.st->code_trips(kCodeLockoutSet), kN + 1,
+                (unsigned)rig.st->counters().trip_queue_drops);
+    CHECK(rig.st->code_trips(6) == (uint32_t)kN + 1);
+    CHECK(rig.st->code_trips(kCodeLockoutSet) == (uint32_t)kN + 1);
+    CHECK(rig.st->trips_queued() == 0);
+    for (uint8_t c = 0; c < kCodeBuckets; ++c) CHECK(rig.st->code_pending(c) == 0);
+}
+
+// Item 6 (a): a late ledger append that fails is not reported: the listed
+// ledger and ledger_appends stay, the counts stay owed, and the retry goes
+// to a fresh slot.
+void test_failed_ledger_append_not_reported() {
+    NorFlash flash(64);
+    TestEnv env;
+    env.unix_s = 1766400000;
+    Config cfg = small_cfg();
+    cfg.pre_s = 8;
+    cfg.post_s = 8;
+    cfg.quiet_s = 3600;
+    cfg.valve_trips_per_h = 4;
+    cfg.valve_window_s = 3000;
+    cfg.valve_gap_s = 100000;
+    cfg.ledger_gap_s = 60;
+    uint32_t latest = 0;
+    {
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(200 * 1000, every(40, 4, 30, 6));   // 40, 70, 100 onset; 130 latest
+        drain(rig, 10);
+        const FileSummary* l = file_with_ord(rig.files(), 6, 4);
+        CHECK(l && l->role == kRoleLatest);
+        if (!l) return;
+        latest = l->id;
+        const uint16_t head = rig.st->file_by_id(latest)->head;
+        const uint32_t lo = head * kSectorSize + kHeadTripOff, hi = lo + kMaxTripRecords * kTripRecordSize;
+        int failed = 0;
+        std::vector<uint32_t> landed;
+        flash.pre_write = [&](uint32_t off, const void*, size_t) {
+            if (off < lo || off >= hi) return true;
+            if (!failed) {
+                failed++;
+                return false;
+            }
+            landed.push_back(off);
+            return true;
+        };
+        const Counters c0 = rig.st->counters();
+        rig.run(rig.now + 30 * 1000, {{rig.now + 5 * 1000, 6}, {rig.now + 10 * 1000, 6}});   // valve: 5, 6
+        auto files = rig.files();
+        const FileSummary* f = find(files, latest);
+        const GroupSummary* g = f ? group_of(*f, 6) : nullptr;
+        CHECK(failed == 1);
+        CHECK(g && g->led_trips == 4);   // the failed append is not listed
+        CHECK(rig.st->counters().ledger_appends == c0.ledger_appends);
+        CHECK(rig.st->counters().op_errors == c0.op_errors + 1);
+        rig.run(rig.now + 90 * 1000);   // past ledger_gap_s: the retry
+        files = rig.files();
+        f = find(files, latest);
+        g = f ? group_of(*f, 6) : nullptr;
+        CHECK(g && g->led_trips == 6 && g->led_dropped == 2);
+        CHECK(rig.st->counters().ledger_appends == c0.ledger_appends + 1);
+        CHECK(landed.size() == 1);
+        if (landed.size() == 1) CHECK(landed[0] > lo);   // not the failed slot
+        flash.pre_write = nullptr;
+    }
+    Rig rig(&flash, &env, cfg, 2, true, 50);
+    CHECK(rig.st->code_trips(6) == 6);
+    const FileSummary* f = find(rig.files(), latest);
+    const GroupSummary* g = f ? group_of(*f, 6) : nullptr;
+    CHECK(g && g->led_trips == 6 && g->led_dropped == 2);
+}
+
+// Item 6 (b): an abandoned capture (its head write failed) leaves its
+// trips unrecorded. The episode's only file: the code is listed unstored and
+// the episode counts as uncaptured once over. A replacement: the episode's
+// ledger counts its trip as not recorded.
+void test_abandoned_capture_counts_unstored() {
+    Config cfg = small_cfg();
+    cfg.pre_s = 8;
+    cfg.post_s = 8;
+    cfg.quiet_s = 300;
+    auto fail_next_head = [](NorFlash& fl, int* n) {
+        fl.pre_write = [&fl, n](uint32_t off, const void* src, size_t len) {
+            (void)fl;
+            if (*n || off % kSectorSize || len < sizeof(SectorHeader)) return true;
+            SectorHeader h;
+            std::memcpy(&h, src, sizeof h);
+            if (!sector_header_live(h) || h.kind != kKindHead) return true;
+            (*n)++;
+            return false;
+        };
+    };
+    {
+        NorFlash flash(64);
+        TestEnv env;
+        env.unix_s = 1766400000;
+        Rig rig(&flash, &env, cfg, 1);
+        int n = 0;
+        fail_next_head(flash, &n);
+        rig.run(100 * 1000, {{40 * 1000, 6}});
+        drain(rig, 10);
+        flash.pre_write = nullptr;
+        CHECK(n == 1);
+        CHECK(rig.files().empty());
+        CHECK(count_deletes(env, kDelAbandoned) == 1);
+        Unstored u[kCodeBuckets];
+        const size_t nu = rig.st->unstored(u, kCodeBuckets);
+        CHECK(nu == 1 && u[0].code == 6 && u[0].trips == 1);
+        rig.run(rig.now + 400 * 1000);
+        CHECK(rig.st->counters().episodes_uncaptured == 1);
+    }
+    {
+        NorFlash flash(64);
+        TestEnv env;
+        env.unix_s = 1766400000;
+        Rig rig(&flash, &env, cfg, 1);
+        rig.run(260 * 1000, every(40, 4, 50, 6));
+        drain(rig, 10);
+        const FileSummary* l = file_with_ord(rig.files(), 6, 4);
+        CHECK(l && l->role == kRoleLatest);
+        if (!l) return;
+        const uint32_t latest = l->id;
+        int n = 0;
+        fail_next_head(flash, &n);
+        rig.run(rig.now + 30 * 1000, {{rig.now + 10 * 1000, 6}});   // trip 5: abandoned
+        flash.pre_write = nullptr;
+        drain(rig, 120);
+        CHECK(n == 1);
+        CHECK(count_deletes(env, kDelAbandoned) == 1);
+        Unstored u[kCodeBuckets];
+        CHECK(rig.st->unstored(u, kCodeBuckets) == 0);   // the episode still has files
+        const FileSummary* f = find(rig.files(), latest);
+        const GroupSummary* g = f ? group_of(*f, 6) : nullptr;
+        CHECK(f && f->role == kRoleLatest);
+        CHECK(g && g->led_trips == 5 && g->led_dropped == 1);
+    }
+}
+
+#ifndef FC_OLD
+// Item 7: the download's captured list is the exact union of an episode's
+// ordinals, whatever the number of records (more than 256 here).
+void test_episode_totals_exact_union() {
+    std::vector<FileSummary> v(6);
+    std::set<uint16_t> want;
+    for (size_t i = 0; i < v.size(); ++i) {
+        FileSummary& f = v[i];
+        f = FileSummary{};
+        f.id = (uint32_t)(i + 1);
+        f.ngroups = 2;
+        f.groups[0] = GroupSummary{};
+        f.groups[0].code = 6;
+        f.groups[0].ep_id = 1234;
+        f.groups[1] = GroupSummary{};
+        f.groups[1].code = 6;
+        f.groups[1].ep_id = 999;   // another episode: not counted
+        std::memset(f.rec_grp, 0xFF, sizeof f.rec_grp);
+        for (uint32_t s = 0; s < kMaxTripRecords; ++s) {
+            f.rec_grp[s] = s == 63 ? 1 : 0;
+            f.rec_ord[s] = (uint16_t)(1 + i * 60 + s);   // overlaps the next file by 3
+            if (f.rec_grp[s] == 0) want.insert(f.rec_ord[s]);
+        }
+    }
+    v[5].groups[0].flags = kGrpLedger;
+    v[5].groups[0].led_trips = 500;
+    v[5].groups[0].led_dropped = 7;
+    v[5].groups[0].led_unix = 1766400000;
+    std::unique_ptr<OrdinalSet> ords(new OrdinalSet());
+    const EpisodeTotals t = episode_totals(v.data(), v.size(), 6, 1234, ords.get());
+    CHECK(want.size() > 256);
+    CHECK(ords->count() == want.size());
+    for (uint16_t o : want) CHECK(ords->has(o));
+    CHECK(!ords->has(0) && !ords->has(364));   // 364 is only in episode 999
+    CHECK(t.trips == 500 && t.dropped == 7 && t.last_unix == 1766400000);
+    ords->clear();
+    CHECK(ords->count() == 0);
+}
+#endif
+
+// UX ruling: the pseudo-codes never produce a user event, also when the
+// valve suppresses them or there is no space. A real code still does.
+void test_pseudo_codes_log_no_user_event() {
+    const uint16_t pseudo[] = {kSiteLockoutSet, kSiteLockoutCleared, kSiteFreezeProtection};
+    auto any_pseudo = [&](const TestEnv& env) {
+        for (uint16_t s : env.suppressed_sites) {
+            for (uint16_t p : pseudo) {
+                if (s == p) return true;
+            }
+        }
+        return false;
+    };
+    {
+        NorFlash flash(256);
+        TestEnv env;
+        env.unix_s = 1766400000;
+        Config cfg = small_cfg();
+        cfg.quiet_s = 5000;
+        cfg.valve_trips_per_h = 2;
+        cfg.valve_window_s = 400;
+        cfg.valve_gap_s = 1000;
+        Rig rig(&flash, &env, cfg, 1);
+        // One code at a time, 30 s apart (no file of one holds another's
+        // trip as a marker): trips 3-5 of each are over the valve.
+        Trips t;
+        uint64_t at = 40;
+        for (uint16_t p : pseudo) {
+            t = merge(t, every(at, 5, 30, p));
+            at += 600;
+        }
+        t = merge(t, every(at, 5, 30, 6));
+        rig.run((at + 300) * 1000, t);
+        drain(rig);
+        CodeStats cs[kCodeBuckets];
+        rig.st->code_stats(cs);
+        for (uint8_t c = kCodeLockoutSet; c <= kCodeFreezeProtection; ++c) {
+            CHECK(cs[c].suppressed > 0);
+        }
+        CHECK(!any_pseudo(env));
+        CHECK(std::count(env.suppressed_sites.begin(), env.suppressed_sites.end(), (uint16_t)6) == 1);
+    }
+    {
+        NorFlash flash(14);
+        TestEnv env;
+        env.unix_s = 1766400000;
+        Config cfg = small_cfg();
+        cfg.pre_s = 8;
+        cfg.post_s = 8;
+        cfg.quiet_s = 3600;
+        Rig rig(&flash, &env, cfg, 1);
+        auto used = fill_with_codes(rig, 10, 31, 40);
+        const uint32_t ns = rig.st->counters().unstored_no_space;
+        CHECK(ns >= 1);
+        const size_t before = env.suppressed_sites.size();
+        for (uint16_t p : pseudo) {
+            rig.run(rig.now + 40 * 1000, {{rig.now + 10 * 1000, p}});
+            drain(rig, 5);
+        }
+        CHECK(rig.st->counters().unstored_no_space == ns + 3);
+        CHECK(!any_pseudo(env));
+        CHECK(env.suppressed_sites.size() == before);
+        (void)used;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // #449 randomized soak: seeded and reproducible, invariants after every step
 // FC_SOAK_SEED (default 449), FC_SOAK_STEPS (default 5000).
 // ---------------------------------------------------------------------------
@@ -2926,6 +3569,9 @@ void test_randomized_soak() {
             }
             for (uint8_t k = 0; k < f.ngroups; ++k) latests[{f.groups[k].code, f.groups[k].ep_id}] += f.groups[k].role == kRoleLatest;
             if (f.open) continue;
+            // Review item 1: complete only after the read-back, which is the
+            // boot scan's own check (a reboot would agree).
+            if (f.fmt == kFmtEpisodes) CHECK(!f.complete || f.verified);
             Download d = download(*rig->st, f.id);
             CHECK(d.last == Store::Step::End && d.mismatches == 0 && d.frames == f.frames);
         }
@@ -3218,6 +3864,19 @@ int main(int argc, char** argv) {
         {"six buckets fit at the default config", test_six_bucket_default_workload_fits},
         {"latest swap: cut at every op", [] { test_swap_cut_sweep(false); }},
         {"latest swap recovery: cut at every op", [] { test_swap_cut_sweep(true); }},
+        {"review 1: never complete before read-back", test_never_complete_before_readback},
+        {"review 1: read-back checks sector headers", test_readback_checks_sector_headers},
+        {"review 2: reserve evicts until room", test_reserve_evicts_until_room},
+        {"review 2: payer by owned sectors", test_payer_uses_owned_sectors},
+        {"review 3: legacy secondary never split", test_legacy_secondary_never_split},
+        {"review 4: first extension append truncates", test_first_extension_append_truncates},
+        {"review 5: concurrent producers", test_concurrent_producers},
+        {"review 6: failed ledger append not reported", test_failed_ledger_append_not_reported},
+        {"review 6: abandoned capture counts unstored", test_abandoned_capture_counts_unstored},
+#ifndef FC_OLD
+        {"review 7: episode totals exact union", test_episode_totals_exact_union},
+#endif
+        {"pseudo-codes log no user event", test_pseudo_codes_log_no_user_event},
         {"randomized soak", test_randomized_soak},
     };
     int failed = 0;
