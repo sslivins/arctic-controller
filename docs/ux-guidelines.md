@@ -108,8 +108,14 @@ rather than matching the surrounding legacy layout.
 - **Don't show users a detection that hasn't been verified on a real
   unit.** It can feed diagnostics (captures, the API, tools) but must
   not appear as a state, banner or event of its own until it is
-  verified. Where it already appears in existing text, use a plain
-  label that states the condition, not its cause.
+  verified. That includes showing up as the detail line of another
+  event (such as a capture or bookkeeping record). Where it already
+  appears in existing text, use a plain label that states the
+  condition, not its cause.
+- **An event's title must fit every detail it can carry.** A title
+  that says "problem" or "error" is only used for unit faults; a
+  normal operating condition (such as freeze protection) or the end of
+  one never appears under it.
 
 ## Colour, type and icons
 
