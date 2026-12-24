@@ -60,6 +60,7 @@ set(MAIN_HOST_SRCS
   ${MAIN_DIR}/run_store.cpp
   ${MAIN_DIR}/fault_capture_format.cpp
   ${MAIN_DIR}/fault_capture_store.cpp
+  ${MAIN_DIR}/fault_capture_triggers.cpp
   ${MAIN_DIR}/ota_gate.cpp
   ${MAIN_DIR}/telemetry_feed.cpp
   ${MAIN_DIR}/telemetry_sample.cpp
@@ -288,6 +289,33 @@ add_test(NAME raw_write_diag COMMAND test_raw_write_diag)
 add_executable(test_fault_capture test_fault_capture.cpp)
 target_link_libraries(test_fault_capture PRIVATE arctic_main_host Threads::Threads)
 add_test(NAME fault_capture COMMAND test_fault_capture)
+
+# Rollback compatibility (#449): the 3.17.0 store, vendored unchanged in
+# compat_v3170/ (its own binary and include path, so its fc:: never meets
+# 3.17.1's), reads a region 3.17.1 wrote and writes a capture into it; then
+# 3.17.1 reads the result. The image passes between the steps as a file.
+add_executable(test_fc_compat_v3170
+  test_fc_compat_v3170.cpp
+  compat_v3170/fault_capture_format.cpp
+  compat_v3170/fault_capture_store.cpp
+  host_stubs/esp_rom_crc.cpp
+  host_stubs/esp_crc.cpp
+)
+target_include_directories(test_fc_compat_v3170 PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/compat_v3170
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/host_stubs
+)
+set(FC_COMPAT ${CMAKE_CURRENT_BINARY_DIR}/fc_compat)
+add_test(NAME fc_compat_write
+  COMMAND test_fault_capture --write-image ${FC_COMPAT}_v2.img ${FC_COMPAT}.manifest)
+add_test(NAME fc_compat_3170
+  COMMAND test_fc_compat_v3170 ${FC_COMPAT}_v2.img ${FC_COMPAT}.manifest ${FC_COMPAT}_legacy.img)
+add_test(NAME fc_compat_legacy_read
+  COMMAND test_fault_capture --legacy-read ${FC_COMPAT}_legacy.img ${FC_COMPAT}.manifest)
+set_tests_properties(fc_compat_write PROPERTIES FIXTURES_SETUP fc_v2_image)
+set_tests_properties(fc_compat_3170 PROPERTIES FIXTURES_REQUIRED fc_v2_image FIXTURES_SETUP fc_legacy_image)
+set_tests_properties(fc_compat_legacy_read PROPERTIES FIXTURES_REQUIRED fc_legacy_image)
 
 # Telemetry v3 ingest-to-API fixture: real MaconImage windows through the
 # per-field freshness, the 30 s averages, the stored sample and its JSON.
