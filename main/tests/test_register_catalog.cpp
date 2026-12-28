@@ -200,6 +200,26 @@ bool to_writer(void* ctx, const char* buf, size_t len)
     return static_cast<Writer*>(ctx)->chunk(buf, len);
 }
 
+// As the firmware's DiagJsonStream: pieces gather in a buffer that goes out
+// as one chunk when the next piece doesn't fit.
+struct Buffered {
+    Writer* w;
+    std::string buf;
+    static bool emit(void* ctx, const char* b, size_t n)
+    {
+        auto* self = static_cast<Buffered*>(ctx);
+        if (self->buf.size() + n > 1024 && !self->flush()) return false;
+        self->buf.append(b, n);
+        return true;
+    }
+    bool flush()
+    {
+        const bool ok = buf.empty() || w->chunk(buf.data(), buf.size());
+        buf.clear();
+        return ok;
+    }
+};
+
 // A client that trickles one byte per 90 ms, or takes nothing at all: the
 // response stops on the deadline, not when the client lets it.
 void test_deadline()
@@ -219,7 +239,9 @@ void test_deadline()
     SimIo io;
     io.budget = {0, false, fct::kListBudgetUs};
     Writer w(io);
-    CHECK(w.begin("200 OK", "application/json") && regcat::write_json(to_writer, &w) && w.chunk(nullptr, 0));
+    Buffered bw{&w, {}};
+    CHECK(w.begin("200 OK", "application/json") && regcat::write_json(Buffered::emit, &bw) && bw.flush() &&
+          w.chunk(nullptr, 0));
     CHECK(io.t < fct::kListBudgetUs / 10);
     CHECK(io.got.find("\"windows\":") != std::string::npos);
 }
