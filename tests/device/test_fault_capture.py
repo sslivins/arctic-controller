@@ -434,7 +434,52 @@ def test_lockout_pseudo_codes_are_captured(device: DeviceClient, capture_on):
     assert [c["code"] for c in cap] == ["lockout_cleared"], cap
 
 
-PSEUDO_SITES = {0x8001, 0x8002, 0x8003}   # lockout_set, lockout_cleared, freeze_protection
+def test_freeze_protection_is_not_captured(device: DeviceClient, capture_on):
+    """#454: entering freeze protection (@3 = 2) no longer opens a capture.
+    A lockout_set trip afterwards is the sentinel: once its capture closes,
+    any freeze_protection capture would already be listed."""
+    _settle(device, pre_s=2, post_s=3, keyframe_s=2, quiet_s=1)
+    r = device.session.get(f"{device.base_url}/api/heatpump/raw", timeout=device.timeout)
+    r.raise_for_status()
+    raw = r.json()
+    reg3 = raw["regs"][3 - raw.get("base", 0)]
+    reg36 = raw["regs"][36 - raw.get("base", 0)]
+    before = {c["id"] for c in _list(device)["captures"]}
+    try:
+        _set_register(device, 3, 2)
+        _set_register(device, 36, reg36 | 1)
+        cap = _wait_new_closed(device, before, 45.0)
+    finally:
+        _set_register(device, 36, reg36 & ~1)
+        _set_register(device, 3, reg3)
+    assert [c["code"] for c in cap] == ["lockout_set"], cap
+    assert all(c["code"] != "freeze_protection" for c in _list(device)["captures"] if c["id"] not in before)
+
+
+PSEUDO_SITES = {0x8001, 0x8002, 0x8003}   # lockout_set, lockout_cleared, freeze_protection (no longer fired)
+
+
+def test_catalog_names_capture_registers(device: DeviceClient):
+    """#454: the catalog keeps `fields` and adds the register, bit and poll
+    window tables the fault report labels captures with."""
+    r = device.session.get(f"{device.base_url}/api/heatpump/catalog", timeout=device.timeout)
+    assert r.status_code == 200, r.text
+    assert r.elapsed.total_seconds() < 3.0
+    cat = r.json()
+    assert cat["fields"], "the field catalog is still there"
+    windows = cat["windows"]
+    assert {w["bit"] for w in windows} == {0, 1}
+
+    def polled(addr):
+        return any(w["base"] <= addr < w["base"] + w["count"] for w in windows)
+
+    addrs = [x["addr"] for x in cat["registers"]]
+    assert len(addrs) == len(set(addrs)), "each register once"
+    assert all(polled(a) for a in addrs)
+    assert any(x.get("name") for x in cat["registers"])
+    bits = [(b["addr"], b["bit"]) for b in cat["bits"]]
+    assert len(bits) == len(set(bits)), "each bit once"
+    assert all(polled(a) and 0 <= b < 16 and n for (a, b), n in zip(bits, (x["name"] for x in cat["bits"])))
 
 
 def _pseudo_events(device: DeviceClient) -> list:

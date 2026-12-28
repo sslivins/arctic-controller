@@ -5438,6 +5438,7 @@
             if (state.route === "history") await loadHistory();
             if (state.route === "energy") await loadEnergy();
             if (state.route === "events") await loadEvents(true);
+            if (state.route === "faults") frRefresh(true);
             if (state.route === "settings") await ensureSettings();
           }
         }
