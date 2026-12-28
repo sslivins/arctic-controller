@@ -69,7 +69,9 @@ public:
 };
 
 // Buckets: one per MaconFaultId (0..31), Unknown, and three state-change
-// pseudo-codes (provisional: their registers are unverified, #449).
+// pseudo-codes (provisional: their registers are unverified, #449). Freeze
+// protection is no longer triggered (#454) but stays defined so 3.17.x
+// captures on flash still list, decode and expire.
 constexpr uint8_t kCodeUnknown = 32;
 constexpr uint8_t kCodeLockoutSet = 33;
 constexpr uint8_t kCodeLockoutCleared = 34;

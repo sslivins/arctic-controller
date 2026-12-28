@@ -50,6 +50,7 @@
 #include "event_log.h"
 #include "event_json.h"
 #include "raw_write_diag.h"
+#include "register_catalog.h"
 #include "fault_help_links.h"
 #include "factory_reset.h"
 #include "boot_stats.h"
@@ -5220,54 +5221,7 @@ static esp_err_t heatpump_status_handler(httpd_req_t* req)
 // for each /api/heatpump/status key, the OEM display code, unit and range from
 // the arctic-macon field catalog. Fetched once by clients (never part of the
 // 5 s status poll); clients own the localized labels.
-static esp_err_t heatpump_catalog_handler(httpd_req_t* req)
-{
-    if (!check_api_auth(req)) {
-        send_json_error(req, "401 Unauthorized", "API key required");
-        return ESP_OK;
-    }
-    set_json_content_type(req);
-
-    static const struct { const char* key; const char* field; } kMap[] = {
-        {"temperatures.tank",          "water_tank_temp"},
-        {"temperatures.outlet",        "outlet_water_temp"},
-        {"temperatures.inlet",         "inlet_water_temp"},
-        {"temperatures.outdoor",       "outdoor_ambient_temp"},
-        {"temperatures.discharge",     "discharge_temp"},
-        {"temperatures.suction",       "suction_temp"},
-        {"temperatures.outdoor_coil",  "outdoor_coil_temp"},
-        {"temperatures.indoor_coil",   "indoor_coil_temp"},
-        {"temperatures.ipm",           "ipm_temp"},
-        {"readings.compressor_freq",   "compressor_freq"},
-        {"readings.fan_rpm",           "fan_speed"},
-        {"readings.ac_voltage",        "ac_voltage"},
-        {"readings.ac_current",        "ac_current"},
-        {"readings.dc_voltage",        "dc_voltage"},
-        {"readings.primary_eev",       "primary_eev"},
-        {"readings.aux_eev",           "aux_eev"},
-        {"readings.power_consumption", "realtime_power"},
-    };
-
-    cJSON* root = cJSON_CreateObject();
-    cJSON* fields = cJSON_AddObjectToObject(root, "fields");
-    for (const auto& m : kMap) {
-        const arctic::MaconFieldDesc* d = arctic::macon_field_find(m.field);
-        if (d == nullptr) continue;
-        cJSON* o = cJSON_AddObjectToObject(fields, m.key);
-        if (d->oem_code) cJSON_AddStringToObject(o, "code", d->oem_code);
-        else cJSON_AddNullToObject(o, "code");
-        if (d->unit) cJSON_AddStringToObject(o, "unit", d->unit);
-        else cJSON_AddNullToObject(o, "unit");
-        cJSON_AddNumberToObject(o, "min", d->min);
-        cJSON_AddNumberToObject(o, "max", d->max);
-    }
-
-    char* json_str = cJSON_PrintUnformatted(root);
-    httpd_resp_sendstr(req, json_str);
-    free(json_str);
-    cJSON_Delete(root);
-    return ESP_OK;
-}
+// (Defined after the fault-capture transport, which bounds it.)
 
 // ---- Raw register diagnostics (production, read-only, API key/session) ----
 //
@@ -5522,6 +5476,27 @@ static void fc_add_episodes(DiagJsonStream& out, const fc::FileSummary& s)
             first_ord = false;
         }
         out.add("]}");
+    }
+}
+
+// Best effort (#454): the trip ordinal of each of this file's trip records,
+// in record order, from the RAM snapshot (no flash read). Only records bound
+// to a tagged group with a known ordinal are listed, so the list need not
+// line up 1:1 with the file's trip markers; the report shows "Trip n of N"
+// only when it does.
+static void fc_add_trips(DiagJsonStream& out, const fc::FileSummary& s)
+{
+    bool first = true;
+    const uint32_t nrec = s.nrecords < fc::kMaxTripRecords ? s.nrecords : fc::kMaxTripRecords;
+    for (uint32_t r = 0; r < nrec; ++r) {
+        const uint8_t k = s.rec_grp[r];
+        if (k >= s.ngroups || k >= fc::kMaxGroups || s.rec_ord[r] == fc::kOrdinalUnknown) continue;
+        const fc::GroupSummary& g = s.groups[k];
+        if (g.flags & (fc::kGrpLegacy | fc::kGrpUntagged)) continue;
+        out.add("%s{\"record\":%lu,\"code\":\"%s\",\"episode_id\":%lu,\"ordinal\":%u}", first ? "" : ",",
+                (unsigned long)r, fault_capture::code_name_for_idx(g.code), (unsigned long)g.ep_id,
+                (unsigned)s.rec_ord[r]);
+        first = false;
     }
 }
 
@@ -5787,6 +5762,37 @@ static esp_err_t fault_captures_list_handler(httpd_req_t* req)
     return ESP_FAIL;
 }
 
+// GET /api/heatpump/catalog body: see register_catalog.h. Streamed through
+// the fault-capture transport on the server thread, so the whole response,
+// headers included, is bounded by kListBudgetUs whatever the client does
+// (#454 review: the register table made it larger than one TCP window).
+static esp_err_t heatpump_catalog_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    const int64_t t0 = esp_timer_get_time();
+    FcIo io = {req, httpd_req_to_sockfd(req), false, {t0, false, t0 + fct::kListBudgetUs}};
+    FcSendTimeout send_timeout(io.fd);
+    if (!send_timeout.ok()) {
+        ESP_LOGW(TAG, "catalog refused: no send timeout on fd %d", io.fd);
+        return ESP_FAIL;   // closes the connection
+    }
+    FcWriter wr(io);
+    DiagJsonStream out(req, FcWriter::sink, &wr);
+    if (!wr.begin("200 OK", "application/json", kFcCors)) return ESP_FAIL;
+    regcat::write_json(
+        [](void* ctx, const char* buf, size_t len) {
+            auto* o = static_cast<DiagJsonStream*>(ctx);
+            o->add("%.*s", (int)len, buf);
+            return o->ok();
+        },
+        &out);
+    if (out.finish() == ESP_OK) return ESP_OK;
+    ESP_LOGW(TAG, "catalog cut: %s", wr.reason() ? wr.reason() : "send_error");
+    return ESP_FAIL;
+}
 static esp_err_t fault_capture_download_handler(httpd_req_t* req);
 
 // Server thread: auth, validate, look the file up (its descriptor read needs
@@ -5880,6 +5886,8 @@ static esp_err_t fault_capture_download_handler(httpd_req_t* req)
     fc_add_groups(out, s);
     out.add("],\"episodes\":[");
     fc_add_episodes(out, s);
+    out.add("],\"trips\":[");
+    fc_add_trips(out, s);
     out.add("]},\"frames\":[");
     ctx.dec.reset(s.base_mono);
     const int64_t trip = (int64_t)s.trip_mono;

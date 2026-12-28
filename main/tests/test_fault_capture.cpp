@@ -2414,20 +2414,24 @@ void test_pseudo_codes_survive_p06_flood() {
     Rig rig(&flash, &env, cfg, 1);
     StateTriggers tr;
     const Trips p06 = every(30, 40, 30, 6);
-    uint16_t lock = 0, mode = 1;
+    uint16_t lock = 0;
     std::set<uint16_t> fired;
     while (rig.now < 1400 * 1000) {
         const uint64_t s = rig.now / 1000 + 1;
         if (s == 300) lock = 1;     // lockout set
-        if (s == 900) lock = 0;     // cleared...
-        if (s == 900) mode = 2;     // ...by freeze protection
-        if (s == 960) mode = 1;
+        if (s == 900) lock = 0;     // cleared (by freeze protection on HP2)
         uint16_t sites[StateTriggers::kMaxSites];
-        const size_t n = tr.observe((uint32_t)(s * 1000), true, lock, true, mode, sites);
+        const size_t n = tr.observe((uint32_t)(s * 1000), true, lock, sites);
         Trips now;
         for (size_t i = 0; i < n; ++i) {
             now.push_back({s * 1000, sites[i]});
             fired.insert(sites[i]);
+        }
+        // Freeze protection is no longer a trigger (#454); a 3.17.x unit
+        // wrote these trips, and the store still records and lists them.
+        if (s == 900) {
+            now.push_back({s * 1000, kSiteFreezeProtection});
+            fired.insert(kSiteFreezeProtection);
         }
         for (const auto& t : p06) {
             if (t.first == s * 1000) now.push_back(t);
@@ -2462,30 +2466,48 @@ void test_pseudo_codes_survive_p06_flood() {
 void test_state_triggers() {
     StateTriggers tr;
     uint16_t s[StateTriggers::kMaxSites];
-    // Baseline: a lockout and freeze protection already active at boot.
-    CHECK(tr.observe(1000, true, 0x0001, true, 2, s) == 0);
-    CHECK(tr.observe(2000, true, 0x0001, true, 2, s) == 0);   // 2 -> 2: no repeat
-    CHECK(tr.observe(3000, true, 0x0000, true, 1, s) == 1 && s[0] == kSiteLockoutCleared);
-    CHECK(tr.observe(4000, true, 0x0081, true, 1, s) == 1 && s[0] == kSiteLockoutSet);   // bit 7 ignored
-    CHECK(tr.observe(5000, true, 0x0080, true, 2, s) == 2);
-    CHECK((s[0] == kSiteLockoutCleared && s[1] == kSiteFreezeProtection) ||
-          (s[1] == kSiteLockoutCleared && s[0] == kSiteFreezeProtection));
-    CHECK(tr.observe(6000, true, 0x0080, true, 4, s) == 0);   // left freeze protection: no trip
+    // Baseline: a lockout already active at boot.
+    CHECK(tr.observe(1000, true, 0x0001, s) == 0);
+    CHECK(tr.observe(2000, true, 0x0001, s) == 0);   // 1 -> 1: no repeat
+    CHECK(tr.observe(3000, true, 0x0000, s) == 1 && s[0] == kSiteLockoutCleared);
+    CHECK(tr.observe(4000, true, 0x0081, s) == 1 && s[0] == kSiteLockoutSet);   // bit 7 ignored
+    CHECK(tr.observe(5000, true, 0x0080, s) == 1 && s[0] == kSiteLockoutCleared);
+    CHECK(tr.observe(6000, true, 0x0080, s) == 0);
     // Not read this refresh: no edge, and the old state stays.
-    CHECK(tr.observe(7000, false, 0x0001, false, 2, s) == 0);
-    CHECK(tr.observe(8000, true, 0x0001, true, 2, s) == 2);
+    CHECK(tr.observe(7000, false, 0x0001, s) == 0);
+    CHECK(tr.observe(8000, true, 0x0001, s) == 1 && s[0] == kSiteLockoutSet);
     // A gap longer than kRebaselineMs (bus out, reconnect) only re-baselines.
-    CHECK(tr.observe(8000 + StateTriggers::kRebaselineMs + 1000, true, 0x0000, true, 1, s) == 0);
-    CHECK(tr.observe(8000 + StateTriggers::kRebaselineMs + 2000, true, 0x0001, true, 1, s) == 1);
+    CHECK(tr.observe(8000 + StateTriggers::kRebaselineMs + 1000, true, 0x0000, s) == 0);
+    CHECK(tr.observe(8000 + StateTriggers::kRebaselineMs + 2000, true, 0x0001, s) == 1);
     // A short gap still sees the edge.
-    CHECK(tr.observe(8000 + StateTriggers::kRebaselineMs + 20000, true, 0x0000, true, 1, s) == 1);
+    CHECK(tr.observe(8000 + StateTriggers::kRebaselineMs + 20000, true, 0x0000, s) == 1);
     tr.reset();
-    CHECK(tr.observe(100000, true, 0x0000, true, 2, s) == 0);
+    CHECK(tr.observe(100000, true, 0x0000, s) == 0);
     // Review item 5: the re-baseline is the reconnect boundary (telemetry
     // freshness), not a slow poll. A 60 s gap between reads still edges.
-    CHECK(tr.observe(160000, true, 0x0001, true, 2, s) == 1 && s[0] == kSiteLockoutSet);
-    CHECK(tr.observe(250000, true, 0x0000, true, 2, s) == 1 && s[0] == kSiteLockoutCleared);   // 90 s
-    CHECK(tr.observe(250000 + StateTriggers::kRebaselineMs + 1, true, 0x0001, true, 2, s) == 0);
+    CHECK(tr.observe(160000, true, 0x0001, s) == 1 && s[0] == kSiteLockoutSet);
+    CHECK(tr.observe(250000, true, 0x0000, s) == 1 && s[0] == kSiteLockoutCleared);   // 90 s
+    CHECK(tr.observe(250000 + StateTriggers::kRebaselineMs + 1, true, 0x0001, s) == 0);
+}
+
+// #454: freeze protection (@3 == 2) no longer opens a capture. The tracker
+// sees only @36, so entering and leaving freeze protection trips nothing;
+// only the lockout edges do.
+void test_freeze_protection_is_not_a_trigger() {
+    static_assert(StateTriggers::kMaxSites == 1, "only the lockout register is watched");
+    StateTriggers tr;
+    uint16_t s[StateTriggers::kMaxSites];
+    CHECK(tr.observe(1000, true, 0x0000, s) == 0);   // baseline, @3 = 1
+    CHECK(tr.observe(2000, true, 0x0000, s) == 0);   // @3 -> 2 (freeze protection)
+    CHECK(tr.observe(3000, true, 0x0000, s) == 0);   // still in it
+    CHECK(tr.observe(4000, true, 0x0000, s) == 0);   // @3 -> 1 (left it)
+    CHECK(tr.observe(5000, true, 0x0001, s) == 1 && s[0] == kSiteLockoutSet);
+    CHECK(tr.observe(6000, true, 0x0000, s) == 1 && s[0] == kSiteLockoutCleared);   // cleared by freeze
+    // The pseudo-code itself stays known, so 3.17.x files still list.
+    CHECK(pseudo_code_idx(kSiteFreezeProtection) == kCodeFreezeProtection);
+    CHECK(is_pseudo_code(kCodeFreezeProtection));
+    const PseudoCode* p = pseudo_code_for_site(kSiteFreezeProtection);
+    CHECK(p && std::string(p->code) == "freeze_protection");
 }
 
 // Review ruling 1: victims are ordered by file id whatever the format; a
@@ -4023,6 +4045,7 @@ int main(int argc, char** argv) {
         {"expiry with the hard exception", test_expiry_with_hard_exception},
         {"pseudo-codes survive a p06 flood", test_pseudo_codes_survive_p06_flood},
         {"state triggers", test_state_triggers},
+        {"freeze protection is not a trigger", test_freeze_protection_is_not_a_trigger},
         {"mixed format rollback order", test_mixed_format_rollback_order},
         {"base_sectors bounds the packer", test_base_sectors_bounds_packer},
         {"six buckets fit at the default config", test_six_bucket_default_workload_fits},
