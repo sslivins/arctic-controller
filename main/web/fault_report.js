@@ -109,14 +109,22 @@ th.sp, td.sp { width:110px; text-align:center }
   .ev td.det { min-width:90px }
 }
 @media (pointer:coarse) { .save, .units button, .seg button { min-height:44px } }
+.print-only { display:none }
 @media print {
   @page { margin:12mm 10mm 14mm }
   body { background:#fff } .page { box-shadow:none; margin:0; width:auto; padding:0 }
   .brk { break-before:page } .rtools, .screen-only, .save { display:none }
   .units { border:0 } .units button:not(.on) { display:none } .units button.on { background:none; color:inherit; padding:0 }
-  .chart.fine { height:600px } .cov a { color:inherit }
+  .chart.fine { height:320px } .cov a { color:inherit }
   [data-tschart-chip] { pointer-events:none }
-}`;
+  .tschart-card, .tschart-cursor, .tschart-dot { display:none }
+  /* Chrome leaves buttons blank in a table header repeated on later pages. */
+  th.sortable button { display:none } .print-only { display:inline }
+}
+/* Set just before printing so the charts are drawn at the paper's width:
+   190 mm fits A4 and Letter inside the @page margins. */
+body.printing .page { width:190mm; max-width:190mm; padding:0; margin:0; box-shadow:none }
+body.printing .chart.fine { height:320px }`;
 document.head.appendChild(css);
 
 // ---- units and formatting ----
@@ -361,7 +369,8 @@ function regsSection() {
     seg.replaceChildren(...[['all', `All ${rows.length}`], ['named', `Named ${named}`], ['raw', `Undocumented ${rows.length - named}`]].map(([k, l]) =>
       h('button', { type: 'button', class: regState.filter === k ? 'on' : null, 'aria-pressed': String(regState.filter === k), onclick: () => { regState.filter = k; draw(); } }, l)));
     const th = (k, label, cls = '') => h('th', { class: `${cls} sortable${regState.sort === k ? ' on' : ''}`, 'aria-sort': regState.sort === k ? (regState.dir > 0 ? 'ascending' : 'descending') : 'none' },
-      h('button', { type: 'button', onclick: () => { regState.dir = regState.sort === k ? -regState.dir : 1; regState.sort = k; draw(); } }, label + (regState.sort === k ? (regState.dir > 0 ? ' ▲' : ' ▼') : '')));
+      h('button', { type: 'button', onclick: () => { regState.dir = regState.sort === k ? -regState.dir : 1; regState.sort = k; draw(); } }, label + (regState.sort === k ? (regState.dir > 0 ? ' ▲' : ' ▼') : '')),
+      h('span', { class: 'print-only', 'aria-hidden': 'true' }, label));
     thead.replaceChildren(h('tr', {}, th('addr', 'Reg', 'reg'), th('name', 'Name'), h('th', { class: 'n' }, '10 s before'), h('th', { class: 'n' }, 'At trip'),
       h('th', { class: 'n' }, '5 min after'), th('near', 'Change nearest trip', 'n'), th('changes', 'Changes', 'n'), h('th', { class: 'sp' }, '−5 min … +5 min')));
     tbody.replaceChildren(...(list.length ? list.map(r => h('tr', { class: r.before !== r.at || (r.near != null && Math.abs(r.near) <= 2) ? 'chg' : null },
@@ -414,6 +423,8 @@ function save() {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-window.addEventListener('beforeprint', () => charts.forEach(c => { try { c.flush(); } catch (e) { /* ignore */ } }));
+const redraw = () => charts.forEach(c => { try { c.flush(); } catch (e) { /* ignore */ } });
+window.addEventListener('beforeprint', () => { document.body.classList.add('printing'); redraw(); });
+window.addEventListener('afterprint', () => { document.body.classList.remove('printing'); redraw(); });
 render();
 })();

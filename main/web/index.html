@@ -776,6 +776,7 @@
     .toast.good { border-color: var(--cp-success); }
     .toast.bad { border-color: var(--cp-danger); }
     .toast.dismissable { cursor: pointer; }
+    .toast-detail { display: block; margin-top: 2px; font-size: 12px; color: var(--cp-text-muted); overflow-wrap: anywhere; }
     .login {
       min-height: 100vh; display: grid; place-items: center; padding: 20px;
       background: var(--cp-bg);
@@ -1203,10 +1204,16 @@
     function toastDurationMs(message, kind = "", explain = false) {
       return kind === "bad" || explain ? Math.max(3500, 60 * String(message).length) : 3500;
     }
-    function toast(message, kind = "", { explain = false } = {}) {
+    function toast(message, kind = "", { explain = false, detail = "" } = {}) {
       const el = document.createElement("div");
       el.className = `toast ${kind}`;
       el.textContent = message;
+      if (detail) {
+        const sub = document.createElement("span");
+        sub.className = "toast-detail";
+        sub.textContent = detail;
+        el.appendChild(sub);
+      }
       const ms = toastDurationMs(message, kind, explain);
       el.dataset.durationMs = String(ms);
       if (kind === "bad" || explain) {
@@ -4306,6 +4313,9 @@
           state.auth.changeRequired = !!auth.credentials_change_required;
           if (!state.auth.changeRequired) await loadCore();
           render();
+          // Signed in on the Faults page: read the capture list and retention
+          // now, so rows don't offer reports they can't build.
+          if (state.auth.loggedIn && !state.auth.changeRequired && state.route === "faults") frRefresh(true);
         } catch (error) {
           state.auth.loggedIn = false;
           if (error.status === 401 || /authentication required|unauthorized/i.test(error.message)) {

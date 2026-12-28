@@ -78,7 +78,8 @@
       const capId = st.capture?.id || FR.matched[key];
       const blocked = state.unreachable ? "The controller isn't responding" : FR.busy ? "Wait for the other report to finish" : "";
       const fine = st.fine || !!FR.matched[key];
-      const note = `<span class="rep-note${fine ? "" : " coarse"}"><span class="dl" aria-hidden="true"></span>${fine ? "Second-by-second data" : "30-second history only"}</span>`;
+      // No label until the capture list has been read: a guess would be wrong half the time.
+      const note = !FR.list ? "" : `<span class="rep-note${fine ? "" : " coarse"}"><span class="dl" aria-hidden="true"></span>${fine ? "Second-by-second data" : "30-second history only"}</span>`;
       const raw = capId ? `<button class="link-btn raw-link" data-action="fault-raw" data-key="${esc(key)}" data-id="${capId}" ${blocked ? `disabled title="${esc(blocked)}"` : ""}>Raw capture (JSON)</button>` : "";
       return `<button class="link-btn rep-btn" data-action="fault-report" data-key="${esc(key)}" ${blocked ? `disabled title="${esc(blocked)}"` : ""}>${FR_ICON}Fault report</button><span class="rep-meta">${note}${raw}</span>`;
     }
@@ -291,7 +292,7 @@
           const url = URL.createObjectURL(blob);
           FR.urls.push(url);
           w.location.replace(url);
-        } else { frSaveAs(blob, name); toast("Fault report downloaded", "good"); }
+        } else { frSaveAs(blob, name); toast("Fault report downloaded", "good", { detail: name }); }
         const cov = data.capture?.coverage;
         FR.jobs[key] = cov && !cov.full && (cov.cut || cov.reason === "preempted") ? { phase: "partial" } : null;
       } catch (e) {

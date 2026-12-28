@@ -280,6 +280,37 @@ def test_touch_targets_are_44px(dashboard_page, browser, base_url, trip):
         context.close()
 
 
+def test_signing_in_on_the_faults_page_reads_the_captures(browser, base_url, trip):
+    # Signing in straight onto #/faults must read the capture list and retention
+    # without a reload: the rows used to say "30-second history only" for a
+    # captured fault and offer reports for faults older than the history.
+    from conftest import _browser_login
+    old = int(time.time()) - 60 * 86400
+    context = browser.new_context(viewport={"width": 1280, "height": 900}, ignore_https_errors=True)
+    page = context.new_page()
+    try:
+        Stub(page, [_fault("P06", trip, trip + 120), _fault("E50", old, old + 60, "Very old")], capture_trip=trip)
+        page.goto(f"{base_url}/#/faults", wait_until="domcontentloaded")
+        page.wait_for_selector(".rail, .login-card", timeout=20000)
+        _browser_login(page)
+        expect(_row(page, "P06").locator(".rep-note")).to_have_text("Second-by-second data", timeout=20000)
+        expect(_row(page, "E50")).to_contain_text("No report: history from then is no longer kept")
+    finally:
+        context.close()
+
+
+def test_blocked_popup_downloads_the_report_and_names_the_file(dashboard_page: Page, trip):
+    stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+    stub.open_faults()
+    dashboard_page.evaluate("window.open = () => null")
+    with dashboard_page.expect_download() as info:
+        _row(dashboard_page, "P06").locator(".rep-btn").click()
+    name = info.value.suggested_filename
+    assert name.endswith(".html") and "P06" in name
+    toast = dashboard_page.locator(".toast", has_text="Fault report downloaded")
+    expect(toast.locator(".toast-detail")).to_have_text(name)
+
+
 class TestReport:
     def test_report_contents_and_isolation(self, dashboard_page: Page, trip):
         stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
@@ -360,12 +391,34 @@ class TestReport:
         stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
         stub.open_faults()
         report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        expect(report.locator("#fine svg").first).to_be_visible()
+        box = report.locator("#fine").bounding_box()
+        report.mouse.move(box["x"] + box["width"] / 2, box["y"] + 60)
+        expect(report.locator("#fine .tschart-card")).to_be_visible()
+        # Real Ctrl+P fires beforeprint; page.pdf() doesn't, so fire it here.
+        report.evaluate("dispatchEvent(new Event('beforeprint'))")
         report.emulate_media(media="print")
         expect(report.locator("button.save")).to_be_hidden()
+        expect(report.locator("#fine .tschart-card")).to_be_hidden()
         assert report.evaluate("getComputedStyle(document.getElementById('p2')).breakBefore") == "page"
+        # Drawn at the paper's width (190 mm), not the screen's.
+        assert report.evaluate("document.querySelector('#fine svg').getBoundingClientRect().width") <= 720
+        # The 1 Hz chart and its note fit on page 1 under the tiles (printable height in CSS px).
+        printable = {"A4": 1024, "Letter": 958}[fmt]
+        bottom = report.evaluate("(() => { const r = document.getElementById('fine').nextElementSibling"
+                                 ".getBoundingClientRect(); return r.bottom + scrollY; })()")
+        assert bottom < printable - 10, bottom
+        # Short print panes keep sane axis labels.
+        labels = report.locator("#fine svg text").all_text_contents()
+        assert labels and max(len(t) for t in labels) <= 8, labels
+        # Sort headers keep their labels on pages where the header repeats.
+        expect(report.locator("table.regs th .print-only").first).to_be_visible()
         pdf = report.pdf(format=fmt, print_background=True)
         pages = len(re.findall(rb"/Type\s*/Page[^s]", pdf))
         assert 2 <= pages <= 6, pages
+        report.emulate_media(media="screen")
+        report.evaluate("dispatchEvent(new Event('afterprint'))")
+        assert report.evaluate("document.querySelector('#fine svg').getBoundingClientRect().width") > 720
 
 
 def test_real_injected_p06_gets_a_report(dashboard_page: Page, base_url: str):
