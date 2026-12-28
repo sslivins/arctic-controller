@@ -1,23 +1,18 @@
 // Register catalog (#454): what the fault report uses to name a capture's
-// registers. Names only for verified fields; the flag bits the firmware
-// states match arctic-macon's own flag map; every (addr, bit) once; the
-// original `fields` section keeps its shape; and the whole response, sent
-// through the real fault-capture transport on a server thread, stops within
-// the list budget however slowly the client reads.
+// registers. The JSON lists exactly arctic-macon's catalog (whose own tests
+// check the names, bits and windows); the original `fields` section keeps
+// its shape; and the whole response, sent through the real fault-capture
+// transport on a server thread, stops within the list budget however slowly
+// the client reads.
 
 #include "register_catalog.h"
 
 #include "fc_transport.h"
-#include "macon_faults.h"
-#include "macon_fields.h"
-#include "macon_image.h"
-#include "macon_registers.h"
+#include "macon_catalog.h"
 
 #include <cstdio>
 #include <cstring>
-#include <set>
 #include <string>
-#include <utility>
 
 static int g_failures = 0;
 
@@ -45,97 +40,38 @@ std::string body()
     return s;
 }
 
-// Each flag bit, set alone on a cleared image, is the only bit that the
-// library sets.
-void test_flag_bits_match_library()
+size_t count(const std::string& s, const std::string& what, size_t from, size_t to)
 {
-    CHECK(regcat::kFlagBitCount == 6);
-    for (size_t i = 0; i < regcat::kFlagBitCount; ++i) {
-        const regcat::FlagBit& f = regcat::kFlagBits[i];
-        arctic::MaconImage img;
-        img.fill_baseline();
-        img.set_flag(static_cast<arctic::MaconFlag>(f.flag), true);
-        uint16_t v = 0;
-        CHECK(img.get_register(f.addr, &v));
-        CHECK(v == (uint16_t)(1u << f.bit));
-        uint16_t base = 0;
-        static uint16_t regs[256];
-        const uint16_t n = img.raw(&base, regs, 256);
-        for (uint16_t k = 0; k < n; ++k) {
-            if (base + k == f.addr) continue;
-            if (regs[k] != 0) {
-                std::fprintf(stderr, "flag %u also set @%u\n", (unsigned)f.flag, (unsigned)(base + k));
-                ++g_failures;
-            }
-        }
-    }
+    size_t n = 0;
+    for (size_t p = s.find(what, from); p != std::string::npos && p < to; p = s.find(what, p + 1)) ++n;
+    return n;
 }
 
-void test_registers()
+// Every library register and bit, once each, in its section.
+void test_lists_the_library_catalog()
 {
-    regcat::RegisterEntry r;
-    size_t named = 0, total = 0;
-    std::set<uint16_t> seen;
-    for (size_t i = 0; regcat::register_at(i, &r); ++i) {
-        ++total;
-        CHECK(seen.insert(r.addr).second);
-        CHECK(r.addr < arctic::HOLDING_FIRST + arctic::HOLDING_COUNT);
-        const arctic::RegisterInfo* ri = arctic::register_lookup(r.addr);
-        CHECK(ri != nullptr);
-        if (ri) {
-            CHECK(r.scale == ri->scale);
-            CHECK(r.is_signed == ri->is_signed);
-        }
-        if (r.name) {
-            ++named;
-            // Named only if it backs a verified numeric field.
-            bool backed = false;
-            for (size_t k = 0; k < arctic::MACON_FIELDS_COUNT; ++k) {
-                const arctic::MaconFieldDesc& d = arctic::MACON_FIELDS[k];
-                if (d.kind == arctic::MaconFieldKind::Number && d.verified &&
-                    arctic::macon_field_address(d.field) == r.addr)
-                    backed = true;
-            }
-            CHECK(backed);
-        } else {
-            CHECK(r.unit == nullptr && r.code == nullptr);
-        }
+    const std::string s = body();
+    const size_t regs = s.find("\"registers\":["), bits = s.find("\"bits\":["), wins = s.find("\"windows\":[");
+    CHECK(regs != std::string::npos && bits != std::string::npos && wins != std::string::npos);
+    CHECK(regs < bits && bits < wins);
+    size_t nr = 0, nb = 0, named = 0;
+    arctic::CatalogRegister r;
+    for (; arctic::catalog_register_at(nr, &r); ++nr) {
+        char key[48];
+        std::snprintf(key, sizeof(key), "{\"addr\":%u,", (unsigned)r.addr);
+        CHECK(count(s, key, regs, bits) == 1);
+        if (r.name) ++named;
     }
-    CHECK(total >= 30);
-    CHECK(named >= 15);
-    // Spot checks the report's chart depends on.
-    auto find = [](uint16_t addr, regcat::RegisterEntry* out) {
-        for (size_t i = 0; regcat::register_at(i, out); ++i)
-            if (out->addr == addr) return true;
-        return false;
-    };
-    CHECK(find(44, &r) && r.name && std::string(r.code) == "A3" && r.is_signed && r.scale == 1.0f);   // suction
-    CHECK(find(47, &r) && r.scale == 10.0f && !r.is_signed);                                            // main EEV
-    CHECK(find(51, &r) && r.scale == 10.0f);                                                            // DC bus
-    // Bitfield registers carry no name: the report lists their bits.
-    CHECK(find(35, &r) && r.name == nullptr);
-    CHECK(find(36, &r) && r.name == nullptr);
-    // Not in arctic-macon: absent, so the report shows it as Undocumented.
-    CHECK(!find(3, &r));
-    CHECK(!find(99, &r));
-}
-
-void test_bits_unique_and_named()
-{
-    regcat::BitEntry b;
-    std::set<std::pair<uint16_t, uint8_t>> seen;
-    bool p06 = false, defrost = false;
-    for (size_t i = 0; regcat::bit_at(i, &b); ++i) {
-        CHECK(b.bit < 8);
-        CHECK(b.name && *b.name);
-        CHECK(seen.insert({b.addr, b.bit}).second);
-        if (b.code && std::string(b.code) == "P06") p06 = true;
-        if (b.addr == 36 && b.bit == 1) defrost = true;
+    arctic::CatalogBit b;
+    for (; arctic::catalog_bit_at(nb, &b); ++nb) {
+        char key[48];
+        std::snprintf(key, sizeof(key), "{\"addr\":%u,\"bit\":%u,", (unsigned)b.addr, (unsigned)b.bit);
+        CHECK(count(s, key, bits, wins) == 1);
     }
-    CHECK(p06);
-    CHECK(defrost);
-    // @36 bit 0 (lockout latch, field-observed only) is not claimed.
-    CHECK(seen.count({36, 0}) == 0);
+    CHECK(nr >= 30 && nb >= 10);
+    CHECK(count(s, "{\"addr\":", regs, bits) == nr);
+    CHECK(count(s, "{\"addr\":", bits, wins) == nb);
+    CHECK(count(s, "\"name\":", regs, bits) == named);
 }
 
 void test_json_shape()
@@ -250,9 +186,7 @@ void test_deadline()
 
 int main()
 {
-    test_flag_bits_match_library();
-    test_registers();
-    test_bits_unique_and_named();
+    test_lists_the_library_catalog();
     test_json_shape();
     test_deadline();
     if (g_failures) {

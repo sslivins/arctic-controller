@@ -62,6 +62,11 @@ rather than matching the surrounding legacy layout.
 - **A message stays up long enough to read (web).** Error and
   explanation toasts last at least 60 ms per character, and a click or
   tap dismisses them.
+- **A row action's errors stay in its row (web).** A failed or delayed
+  action on a list row (such as a report or a download) shows its message
+  under that row with Try again and Dismiss, and the message stays until
+  one of those is used. No toast or dialog for it, and nothing it opened
+  elsewhere (such as a new tab) is left showing a stale state.
 
 ## Unavailable and disconnected states
 
@@ -116,6 +121,11 @@ rather than matching the surrounding legacy layout.
   that says "problem" or "error" is only used for unit faults; a
   normal operating condition (such as freeze protection) or the end of
   one never appears under it.
+- **Label what data is available in plain words.** When what a user can
+  get depends on what the controller kept, say what they get
+  ("Second-by-second data", "30-second history only", "No report:
+  history from then is no longer kept"), never storage or API terms
+  (capture, ledger, retention, pre/post window).
 
 ## Colour, type and icons
 

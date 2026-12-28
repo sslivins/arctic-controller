@@ -4,21 +4,12 @@
 #include <cstdio>
 #include <cstring>
 
-#include "macon_faults.h"
+#include "macon_catalog.h"
 #include "macon_fields.h"
-#include "macon_image.h"
-#include "macon_registers.h"
 
 namespace regcat {
 
 namespace {
-
-using arctic::MaconFlag;
-
-constexpr uint16_t kFirstAddr = arctic::TELEMETRY_FIRST;
-constexpr uint16_t kEndAddr = arctic::HOLDING_FIRST + arctic::HOLDING_COUNT;
-static_assert(arctic::TELEMETRY_FIRST + arctic::TELEMETRY_COUNT == arctic::HOLDING_FIRST,
-              "the two read windows are contiguous");
 
 // Live-field keys of the original catalog (unchanged since 3.x).
 struct FieldKey {
@@ -44,57 +35,6 @@ const FieldKey kFieldKeys[] = {
     {"readings.aux_eev", "aux_eev"},
     {"readings.power_consumption", "realtime_power"},
 };
-
-// Is `addr` the single register behind a verified named numeric field?
-const arctic::MaconFieldDesc* verified_field_at(uint16_t addr)
-{
-    for (size_t i = 0; i < arctic::MACON_FIELDS_COUNT; ++i) {
-        const arctic::MaconFieldDesc& d = arctic::MACON_FIELDS[i];
-        if (d.kind != arctic::MaconFieldKind::Number || !d.verified) continue;
-        if (arctic::macon_field_address(d.field) == addr) return &d;
-    }
-    return nullptr;
-}
-
-bool describe(uint16_t addr, RegisterEntry* out)
-{
-    const arctic::RegisterInfo* ri = arctic::register_lookup(addr);
-    if (ri == nullptr) return false;
-    const arctic::MaconFieldDesc* d = verified_field_at(addr);
-    out->addr = addr;
-    out->name = d ? ri->name : nullptr;
-    out->code = d ? d->oem_code : nullptr;
-    out->unit = d ? ri->unit : nullptr;
-    out->scale = ri->scale;
-    out->is_signed = ri->is_signed;
-    return true;
-}
-
-// Bits in order: the fault table, then the run-state flags; an (addr, bit)
-// already listed is skipped. Index n counts only the bits that are kept.
-bool raw_bit(size_t j, BitEntry* out)
-{
-    if (j < arctic::MACON_FAULT_BITS_COUNT) {
-        const arctic::MaconFaultBit& f = arctic::MACON_FAULT_BITS[j];
-        *out = {f.reg, f.bit, f.label, f.code};
-        return true;
-    }
-    j -= arctic::MACON_FAULT_BITS_COUNT;
-    if (j < kFlagBitCount) {
-        *out = {kFlagBits[j].addr, kFlagBits[j].bit, kFlagBits[j].name, nullptr};
-        return true;
-    }
-    return false;
-}
-
-bool duplicate_before(size_t j, const BitEntry& b)
-{
-    BitEntry e;
-    for (size_t k = 0; k < j && raw_bit(k, &e); ++k) {
-        if (e.addr == b.addr && e.bit == b.bit) return true;
-    }
-    return false;
-}
 
 // Small formatted pieces through a stack buffer. Stops at the first failed
 // emit.
@@ -159,39 +99,6 @@ private:
 
 }  // namespace
 
-// Wire bits of the run-state flags (arctic-macon's flag map, which it keeps
-// private). The native test proves each one with MaconImage::set_flag, so a
-// library change fails the build's tests instead of mislabelling a bit.
-const FlagBit kFlagBits[] = {
-    {(uint8_t)MaconFlag::Defrost, 36, 1, "Defrost"},
-    {(uint8_t)MaconFlag::Cooling, 36, 2, "Cooling (reversing valve)"},
-    {(uint8_t)MaconFlag::Fan, 36, 4, "Fan running"},
-    {(uint8_t)MaconFlag::CompressorIcon, 37, 2, "Compressor icon"},
-    {(uint8_t)MaconFlag::Pump, 37, 3, "Water pump running"},
-    {(uint8_t)MaconFlag::UnitOn, 57, 5, "Unit on"},
-};
-const size_t kFlagBitCount = sizeof(kFlagBits) / sizeof(kFlagBits[0]);
-
-bool register_at(size_t i, RegisterEntry* out)
-{
-    size_t k = 0;
-    for (uint16_t a = kFirstAddr; a < kEndAddr; ++a) {
-        if (!describe(a, out)) continue;
-        if (k++ == i) return true;
-    }
-    return false;
-}
-
-bool bit_at(size_t i, BitEntry* out)
-{
-    size_t k = 0;
-    for (size_t j = 0; raw_bit(j, out); ++j) {
-        if (duplicate_before(j, *out)) continue;
-        if (k++ == i) return true;
-    }
-    return false;
-}
-
 bool write_json(EmitFn emit, void* ctx)
 {
     Out o(emit, ctx);
@@ -209,9 +116,8 @@ bool write_json(EmitFn emit, void* ctx)
     }
     o.add("},\"registers\":[");
     first = true;
-    RegisterEntry r;
-    for (uint16_t a = kFirstAddr; a < kEndAddr; ++a) {
-        if (!describe(a, &r)) continue;
+    arctic::CatalogRegister r;
+    for (size_t i = 0; arctic::catalog_register_at(i, &r); ++i) {
         // Scales are 1, 10 or 100 (exact in %g).
         o.add("%s{\"addr\":%u,\"scale\":%g,\"signed\":%s", first ? "" : ",", (unsigned)r.addr, (double)r.scale,
               r.is_signed ? "true" : "false");
@@ -232,9 +138,8 @@ bool write_json(EmitFn emit, void* ctx)
     }
     o.add("],\"bits\":[");
     first = true;
-    BitEntry b;
-    for (size_t j = 0; raw_bit(j, &b); ++j) {
-        if (duplicate_before(j, b)) continue;
+    arctic::CatalogBit b;
+    for (size_t i = 0; arctic::catalog_bit_at(i, &b); ++i) {
         o.add("%s{\"addr\":%u,\"bit\":%u,\"name\":", first ? "" : ",", (unsigned)b.addr, (unsigned)b.bit);
         first = false;
         o.str(b.name);
@@ -244,11 +149,12 @@ bool write_json(EmitFn emit, void* ctx)
         }
         o.add("}");
     }
-    // Capture frames: mask bit 1 = the telemetry window answered, bit 0 =
-    // the holding window (main/tuya/macon_master.cpp).
+    // Capture frames: mask bit 0 = the holding poll answered, bit 1 = the
+    // telemetry poll (main/tuya/macon_master.cpp).
+    const arctic::CatalogSpan h = arctic::catalog_window(arctic::CatalogWindow::Holding);
+    const arctic::CatalogSpan t = arctic::catalog_window(arctic::CatalogWindow::Telemetry);
     o.add("],\"windows\":[{\"bit\":1,\"base\":%u,\"count\":%u},{\"bit\":0,\"base\":%u,\"count\":%u}]}",
-          (unsigned)arctic::TELEMETRY_FIRST, (unsigned)arctic::TELEMETRY_COUNT, (unsigned)arctic::HOLDING_FIRST,
-          (unsigned)arctic::HOLDING_COUNT);
+          (unsigned)t.first, (unsigned)t.count, (unsigned)h.first, (unsigned)h.count);
     return o.ok();
 }
 

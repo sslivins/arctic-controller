@@ -718,7 +718,7 @@
     .fault-links a:hover { text-decoration: underline; }
     .fault-head, .fault-row {
       display: grid; grid-template-columns: 56px minmax(0, 1fr) 110px 130px 130px; gap: 4px 12px; align-items: baseline;
-      grid-template-areas: "code name start dur view" ". help . . .";
+      grid-template-areas: "code name start dur view" ". acts acts acts acts" ". msg msg msg msg";
     }
     .fault-head { padding: 0 0 6px; border-bottom: 1px solid var(--cp-border); color: var(--cp-text-muted); font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; }
     .fault-head span:nth-child(1) { grid-area: name; }
@@ -730,18 +730,45 @@
     .fault-row .f-name { grid-area: name; }
     .fault-row .f-start { grid-area: start; color: var(--cp-text-muted); white-space: nowrap; }
     .fault-row .f-dur { grid-area: dur; white-space: nowrap; }
-    .fault-row .f-help { grid-area: help; }
+    .fault-row .f-acts { grid-area: acts; }
+    .fault-row .f-msg { grid-area: msg; }
     .fault-row .f-view { grid-area: view; justify-self: end; white-space: nowrap; }
     .fault-row .f-lasted { display: none; }
+    /* Fault report (#454) */
+    .f-acts { gap: 4px 18px; font-size: 14px; }
+    .rep-meta { display: inline-flex; align-items: center; gap: 4px 18px; flex-wrap: wrap; }
+    .rep-btn { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+    .rep-btn svg { width: 16px; height: 16px; fill: currentColor; flex: none; }
+    .rep-btn:disabled, .raw-link:disabled { color: var(--cp-text-muted); cursor: not-allowed; text-decoration: none; }
+    .rep-note { color: var(--cp-text-muted); font-size: 13px; }
+    .rep-note .dl { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; background: var(--cp-link); }
+    .rep-note.coarse .dl { background: transparent; border: 1.5px solid var(--cp-text-muted); }
+    .raw-link { color: var(--cp-text-muted); font-size: 13px; text-underline-offset: 2px; }
+    .raw-link:hover { color: var(--cp-text); }
+    .rep-busy { display: inline-flex; align-items: center; gap: 8px; color: var(--cp-text); font-size: 14px; font-weight: 600; }
+    .rep-busy .step { color: var(--cp-text-muted); font-weight: 400; }
+    .rep-ready { margin: 6px 0 0; font-size: 14px; }
+    .f-msg:empty { display: none; }
+    .f-msg { margin-top: 4px; padding: 8px 12px; border-radius: 10px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
+    .f-msg.bad { color: var(--cp-danger); background: color-mix(in srgb, var(--cp-danger) 8%, transparent); }
+    .f-msg.warn { color: var(--cp-text); background: color-mix(in srgb, var(--cp-warning) 14%, transparent); }
+    .f-msg .link-btn { font-size: 14px; }
+    .f-old { color: var(--cp-text-muted); font-size: 13px; }
+    @media (pointer: coarse) {
+      .rep-btn, .f-acts a, .raw-link, .f-view .link-btn, .f-msg .link-btn { min-height: 44px; display: inline-flex; align-items: center; }
+    }
     .fault-day { margin: 14px 0 2px; color: var(--cp-text-muted); font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
     @media (max-width: 720px) {
       .fault-head { display: none; }
-      .fault-row { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "code name name" "start start start" "help help view"; gap: 2px 8px; }
+      .fault-row { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "code name name" "start start view" "acts acts acts" "msg msg msg"; gap: 2px 8px; }
       .fault-row .f-name { font-weight: 650; }
       .fault-row .f-dur { display: none; }
       .fault-row .f-lasted { display: inline; }
       .fault-row .f-start { font-size: 14px; }
-      .fault-row .f-help, .fault-row .f-view { margin-top: 4px; }
+      .fault-row .f-acts { margin-top: 2px; gap: 0 18px; }
+      .rep-meta { flex-basis: 100%; }
+      /* The raw JSON is for installers at a desk. */
+      .raw-link { display: none !important; }
     }
     .empty { color: var(--cp-text-muted); text-align: center; padding: 36px 16px; }
     .toast-stack { position: fixed; top: 76px; right: 16px; z-index: 80; display: grid; gap: 8px; max-width: 360px; }
@@ -1006,6 +1033,8 @@
   <div id="toasts" class="toast-stack"></div>
   <script id="tschart-src">/*@inline ../../components/tschart/web/tschart.js@*/</script>
   <script type="text/plain" id="report-src">/*@inline report.js@*/</script>
+  <script id="fault-model-src">/*@inline fault_report_model.js@*/</script>
+  <script type="text/plain" id="fault-report-src">/*@inline fault_report.js@*/</script>
   <script>
     const $ = (selector, root = document) => root.querySelector(selector);
     const esc = value => String(value ?? "")
@@ -2296,7 +2325,8 @@
     function faultChartEnd(f) {
       if (!f.occurred) return null;
       const now = nowEpoch(), win = state.histWindow;
-      const earliest = state.tempHistory.data?.earliest ?? now - 14 * 86400;
+      // Same retention cutoff as the fault report (frRowState).
+      const earliest = frEarliest() ?? now - 14 * 86400;
       if (f.occurred < earliest) return null;
       const stop = f.cleared || now;
       const mid = stop - f.occurred <= win ? (f.occurred + stop) / 2 : f.occurred;
@@ -2315,17 +2345,24 @@
       const desc = f.description && f.description !== f.name ? `<p class="hist-muted">${esc(f.description)}</p>` : "";
       return `<div class="fault-active" data-fault="${esc(f.code || "")}"><div><span class="error-code">${esc(f.code || "Error")}</span> · <strong>${esc(f.name || f.description || "")}</strong>${since}</div>
         ${desc}${f.resolution ? `<p>${esc(f.resolution)}</p>` : ""}
-        <p class="fault-links">${helpLink(f.help_url, "")}${faultViewLink(f)}</p></div>`;
+        <p class="fault-links">${helpLink(f.help_url, "")}${faultViewLink(f)}</p>${frActiveNote(f)}</div>`;
+    }
+    // Active fault: when its report will be ready, from the open capture (R4).
+    function frActiveNote(f) {
+      const cap = frPendingCapture(f);
+      return cap ? `<p class="hist-muted rep-ready">${esc(frReadyText(cap))}</p>` : "";
     }
     function faultRow(f) {
       const start = f.occurred ? faultClock(f.occurred) : "Before the clock was set";
       const dur = f.occurred && f.cleared ? faultDuration(f.cleared - f.occurred) : "";
-      return `<div class="fault-row" data-fault="${esc(f.code || "")}"><span class="error-code">${esc(f.code || "Error")}</span>
+      const key = frKey(f);
+      return `<div class="fault-row" data-fault="${esc(f.code || "")}" data-key="${esc(key)}"><span class="error-code">${esc(f.code || "Error")}</span>
         <span class="f-name">${esc(f.name || "")}</span>
         <span class="f-start">${esc(start)}${dur ? `<span class="f-lasted"> · lasted ${esc(dur)}</span>` : ""}</span>
         <span class="f-dur">${esc(dur)}</span>
-        <span class="f-help fault-links">${helpLink(f.help_url, "")}</span>
-        <span class="f-view fault-links">${faultViewLink(f)}</span></div>`;
+        <span class="f-view fault-links">${faultViewLink(f)}</span>
+        <span class="f-acts fault-links">${helpLink(f.help_url, "")}${frActions(f)}</span>
+        ${frMessage(f)}</div>`;
     }
     function faultsPage() {
       const active = state.errors.active || [];
@@ -2857,6 +2894,7 @@
       <div class="grid grid-2">${perfSlots.map(([slot, title]) => perfSensorCard(slot, title)).join("")}</div>`;
     }
     /*@inline report_data.js@*/
+    /*@inline fault_report_data.js@*/
     const logLevels = [["V", "Verbose"], ["D", "Debug"], ["I", "Info"], ["W", "Warning"], ["E", "Error"]];
     const logLines = () => state.logs.map(l => `<div class="log ${esc(l.level)}">[${esc(l.level)}] ${esc(l.tag)}: ${esc(l.message)}</div>`).join("") || "No logs loaded.";
     function diagnosticsSettings() {
@@ -3804,7 +3842,10 @@
       state.notifications = values[7].notifications || [];
       state.weather = values[8];
       // The code catalog is static for a firmware build: fetch it once.
-      if (values[9]?.fields) state.catalog = values[9].fields;
+      if (values[9]?.fields) {
+        state.catalog = values[9].fields;
+        state.regCatalog = { registers: values[9].registers, bits: values[9].bits, windows: values[9].windows };
+      }
       state.coreLoaded = true;
       resolveInstallOutcome();
       updateDocumentTitle();
@@ -4178,6 +4219,7 @@
         if (route === "energy") await loadEnergy();
         if (route === "home" && homeHistoryStale()) await loadHomeHistory();
         if (route === "events" && !state.events.length) await loadEvents(true);
+        if (route === "faults") frRefresh(true);
         if (route === "settings") {
           await ensureSettings();
           // Paint the settings content (form, buttons) as soon as the settings
@@ -4868,6 +4910,9 @@
       if (action === "energy-close") { state.energy.selected = null; render(); }
       if (action === "energy-view") { state.tempHistory.end = Number(el.dataset.t); await navigate("history"); }
       if (action === "fault-view") { state.tempHistory.end = Number(el.dataset.end); await navigate("history"); }
+      if (action === "fault-report") { await frGenerate(el.dataset.key); return; }
+      if (action === "fault-raw") { await frRaw(el.dataset.key, Number(el.dataset.id)); return; }
+      if (action === "fault-dismiss") { delete FR.jobs[el.dataset.key]; frPaint(); return; }
       if (action === "load-more-events") { await loadEvents(false); render(); }
       if (action === "clear-events" && await askConfirm({ title: "Clear all events?", message: "This permanently removes the operational event log.", confirmLabel: "Clear events", danger: true })) {
         await mutate("/api/events", { method: "DELETE" }, "Events cleared"); await loadEvents(true); render();
@@ -5443,7 +5488,10 @@
           if (state.route === "events") {
             await loadEvents(true);
             if (state.route === "events") refreshEventsLive();
-          } else if (["home", "status", "faults"].includes(state.route)) render();
+          } else if (["home", "status", "faults"].includes(state.route)) {
+            render();
+            if (state.route === "faults") frRefresh().catch(() => {});
+          }
           else if (state.route === "control") await refreshControlLive();
           else if (state.notifications.length !== prevNotifCount) render();
           else if (state.route === "settings" && state.settingsPage === "firmware"

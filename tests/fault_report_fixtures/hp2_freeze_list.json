@@ -1,0 +1,87 @@
+{
+ "available": true,
+ "reason": null,
+ "ready": true,
+ "recording": true,
+ "gate": "valid",
+ "region": {
+  "size": 4194304,
+  "used": 24576,
+  "free": 4169728
+ },
+ "capture_count": 3,
+ "early_evictions": 0,
+ "expired": 0,
+ "dropped": 0,
+ "suppressed": 0,
+ "gate_dropped": 0,
+ "producer_drops": 0,
+ "ring_overruns": 0,
+ "trip_queue_drops": 0,
+ "op_errors": 0,
+ "read_errors": 0,
+ "region_ops": 108,
+ "writer_stack_free": 1840,
+ "unstored_no_space": 0,
+ "truncated_no_space": 0,
+ "unattributed_drops": 0,
+ "episodes_uncaptured": 0,
+ "stale_deleted": 0,
+ "verified": 3,
+ "verify_failures": 0,
+ "ledger_appends": 0,
+ "orphan_ledgers": 0,
+ "codes": [],
+ "unstored": [],
+ "config": {
+  "pre_s": 300,
+  "post_s": 300,
+  "frame_ms": 1000,
+  "keyframe_s": 60
+ },
+ "total": 3,
+ "offset": 0,
+ "limit": 32,
+ "captures": [
+  {
+   "id": 3,
+   "code": "freeze_protection",
+   "site": 32771,
+   "trip_unix": 1798465892,
+   "synced": true,
+   "episode": 3,
+   "newest": true,
+   "kind": "full",
+   "frames": 353,
+   "bytes": 3391,
+   "open": false,
+   "complete": true,
+   "damaged": false,
+   "close_reason": "post_done",
+   "pre_s": 300,
+   "post_s": 300,
+   "expiry_unknown": false,
+   "format": 2,
+   "role": "onset",
+   "verified": true,
+   "protected": true,
+   "groups": [
+    {
+     "code": "freeze_protection",
+     "episode_id": 192,
+     "first_unix": 1798465892,
+     "role": "onset",
+     "legacy": false,
+     "captured": [
+      1
+     ],
+     "ledger": {
+      "trips": 1,
+      "last_unix": 1798465892,
+      "not_recorded": 0
+     }
+    }
+   ]
+  }
+ ]
+}

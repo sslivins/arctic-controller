@@ -79,6 +79,9 @@ INFRA_SKIP_PATTERNS = [
     r"cannot restore the administrator certificate",
     r"firmware binary not found",
     r"pending_verify not in firmware",
+    # tests/test_fault_report_model.py on a machine without node (CI installs
+    # it and fails instead of skipping).
+    r"node is not installed",
 ]
 
 BENIGN_SKIP_PATTERNS = [
