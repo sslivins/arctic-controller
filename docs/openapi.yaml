@@ -3318,6 +3318,7 @@ paths:
 
   /api/heatpump/diagnostic:
     get:
+      operationId: getHeatpumpDiagnostic
       tags:
       - HeatPump
       summary: Download diagnostic CSV report

@@ -368,11 +368,11 @@ def test_removed_knobs_are_refused(device: DeviceClient):
         assert knob in r.json()["error"]
 
 
-def _p06_trip(device: DeviceClient, before: set) -> dict:
+def _p06_trip(device: DeviceClient, before: set, timeout: float = 45.0) -> dict:
     """One P06 trip that gets its own capture: inject, wait for the capture to
     close, clear and wait for the clear (the edge detector needs it)."""
     device.inject_fault("P06", True)
-    new = _wait_new_closed(device, before, 45.0)
+    new = _wait_new_closed(device, before, timeout)
     device.clear_all_faults()
     device.wait_until("P06 cleared", lambda: "P06" not in _active_codes(device), timeout=10.0, poll=0.25)
     return new[-1]
@@ -587,23 +587,48 @@ def _body(raw: bytes) -> bytes:
     return out
 
 
+DEVICE_SNDBUF = 8640      # the controller's TCP send buffer (CONFIG_LWIP_TCP_SND_BUF_DEFAULT)
+
+
+def _log_seq(device: DeviceClient) -> int:
+    r = device.session.get(f"{device.base_url}/api/logs", params={"limit": 1}, timeout=device.timeout)
+    r.raise_for_status()
+    return r.json()["latest_seq"]
+
+
+def _logs_since(device: DeviceClient, seq: int) -> str:
+    r = device.session.get(f"{device.base_url}/api/logs", params={"since": seq}, timeout=device.timeout)
+    r.raise_for_status()
+    return r.text
+
+
 def test_screenshot_during_a_download_preempts_it(device: DeviceClient, capture_on):
     """#454 R6: a screenshot asked for while a capture download is in flight
     (the client has stopped reading, so the worker is blocked mid-stream)
-    is answered promptly, and the download then ends early and says so,
-    preempted, or is cut mid-frame. A download that finishes whole means the
-    two never overlapped, and fails the test."""
-    _settle(device, pre_s=20, post_s=20, keyframe_s=4, quiet_s=1)
+    is answered promptly, and the download gives way: it ends with
+    end.reason "preempted", or the server cuts it and logs
+    "fault capture <id> download cut: preempted". Either proves the two
+    overlapped; anything else (a whole body, a cut for another reason) fails."""
+    _settle(device, pre_s=45, post_s=45, keyframe_s=1, quiet_s=1)
     before = {c["id"] for c in _list(device)["captures"]}
-    cap = _p06_trip(device, before)
-    assert cap["bytes"] > 64 * 1024, f"capture too small to stall the stream: {cap}"
+    cap = _p06_trip(device, before, timeout=100.0)
+
+    # The body on the wire must be bigger than everything that can sit in
+    # buffers between the worker and this test, or the send never blocks.
+    whole = device.session.get(f"{device.base_url}{BASE}/{cap['id']}", timeout=60)
+    assert whole.status_code == 200, whole.status_code
+    wire = len(whole.content)
 
     shot = f"{device.base_url}/api/screenshot?format=jpeg"
     t0 = time.monotonic()
     assert device.session.get(shot, timeout=30).status_code == 200
     alone = time.monotonic() - t0
+    seq = _log_seq(device)
     s = _raw_get(device, f"{BASE}/{cap['id']}")
     try:
+        rcvbuf = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        assert wire > rcvbuf + DEVICE_SNDBUF + 8192, \
+            f"capture body {wire} B can't stall the stream (rcvbuf {rcvbuf} + device {DEVICE_SNDBUF} + slack)"
         got = b""
         while b'"regs"' not in got:
             chunk = s.recv(4096)
@@ -623,9 +648,13 @@ def test_screenshot_during_a_download_preempts_it(device: DeviceClient, capture_
     try:
         doc = json.loads(body)
     except ValueError:
-        return   # cut mid-frame: the server closed it
-    assert doc["end"]["truncated"] is True, doc["end"]
-    assert doc["end"]["reason"] == "preempted", doc["end"]
+        doc = None
+    if doc is not None:
+        assert doc["end"]["truncated"] is True and doc["end"]["reason"] == "preempted", doc["end"]
+    else:
+        logs = _logs_since(device, seq)
+        assert f"fault capture {cap['id']} download cut: preempted" in logs, \
+            f"download cut ({len(body)} of {wire} B) but not by the screenshot"
 
 
 def test_stalled_catalog_reader_does_not_hold_the_server(device: DeviceClient):

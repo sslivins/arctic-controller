@@ -364,6 +364,95 @@ class TestFaultRows:
         expect(row.locator(".rep-note")).to_have_text("30-second history only")
         expect(row.locator(".raw-link")).to_have_count(0)
 
+    def test_candidate_still_listed_after_a_404_is_not_skipped(self, dashboard_page: Page, trip):
+        """A 404 is retried after re-reading the list; a file still listed that
+        404s again is unresolved, so the report falls back instead of trusting
+        whichever other file answered."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.download = lambda r: _json(r, {"error": "not found"}, 404)
+        stub.open_faults()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        expect(report.locator("#fine")).to_have_count(0)
+        expect(_row(dashboard_page, "P06").locator(".f-msg.warn")).to_contain_text(
+            "Report opened with 30-second history only: the recording couldn't be read.")
+        assert stub.downloads == 2
+
+    def test_capture_changing_under_the_same_id_drops_the_cached_label(self, dashboard_page: Page, trip):
+        """A file that held no trace of the fault is remembered as coarse only
+        while it is unchanged: once it gains frames (a later marker, say) under
+        the same id, the row goes back to "may include"."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)])
+        stub.list, stub.body = _capture(trip - 200, code="E49")
+        entry = stub.list["captures"][0]
+        entry["groups"] = entry["groups"] + [{"code": "P06", "episode_id": 4, "first_unix": trip - 100, "role": "onset",
+                                               "legacy": False, "captured": [1], "ledger": None}]
+        stub.open_faults()
+        row = _row(dashboard_page, "P06")
+        expect(row.locator(".rep-note")).to_have_text("May include second-by-second data")
+        report = _open_report(dashboard_page, row)
+        expect(report.locator("#fine")).to_have_count(0)
+        report.close()
+        expect(row.locator(".rep-note")).to_have_text("30-second history only")
+        # Same id, more frames: the cached answer no longer stands.
+        entry["frames"] += 30
+        entry["bytes"] = entry.get("bytes", 0) + 4096
+        dashboard_page.evaluate("frLoadList(true).then(() => render())")
+        expect(row.locator(".rep-note")).to_have_text("May include second-by-second data")
+
+    def test_deadline_while_the_api_queue_is_saturated(self, dashboard_page: Page, trip):
+        """A report that times out while its requests wait in the shared queue
+        never sends them once the queue frees up."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.open_faults()
+        sent = []
+        dashboard_page.wait_for_function("FR.list && !FR.listLoading && queue.length === 0")
+        expect(_row(dashboard_page, "P06").locator(".rep-btn")).to_be_enabled()
+        dashboard_page.on("request", lambda r: sent.append(r.url))
+        # Fill all three request slots, as three hung requests would.
+        dashboard_page.evaluate("window.__frTest = { report: 2000 }; activeRequests += 3")
+        with dashboard_page.expect_popup():
+            _row(dashboard_page, "P06").locator(".rep-btn").click()
+        expect(_row(dashboard_page, "P06").locator(".f-msg.bad")).to_contain_text(
+            "Couldn't generate the report: the controller took too long.", timeout=20000)
+        assert dashboard_page.evaluate("queue.length") > 0, "the report's request never queued"
+        dashboard_page.evaluate("activeRequests -= 3; runQueue()")
+        dashboard_page.wait_for_function("queue.length === 0")
+        assert not [u for u in sent if "/api/events" in u], "an expired report's queued request was sent"
+
+    def test_deadline_during_list_pagination_publishes_nothing(self, dashboard_page: Page, trip):
+        """The capture list is read within the report's deadline; if that
+        passes part-way, no further page is read and the half list isn't used."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.open_faults()
+        base = stub.list["captures"][0]
+        dummies = [dict(base, id=2000 + i, code="E49", trip_unix=trip + 3000 + i, groups=[]) for i in range(200)]
+        held, offsets = [], []
+        # The page's own first read of the list has finished; from here on
+        # every list request is the report's.
+        dashboard_page.wait_for_function("FR.list && !FR.listLoading")
+
+        def pages(route):
+            off = int(re.search(r"offset=(\d+)", route.request.url).group(1)) if "offset=" in route.request.url else 0
+            offsets.append(off)
+            page = {**stub.list, "captures": dummies[off:off + 64], "total": 200, "offset": off}
+            if off == 64:
+                held.append((route, page))
+            else:
+                _json(route, page)
+        dashboard_page.route(LIST_RE, pages)
+        # No timed re-read of the list during the test.
+        dashboard_page.evaluate("window.__frTest = { report: 2000, poll: 1e9 }")
+        with dashboard_page.expect_popup():
+            _row(dashboard_page, "P06").locator(".rep-btn").click()
+        expect(_row(dashboard_page, "P06").locator(".f-msg.bad")).to_contain_text(
+            "Couldn't generate the report: the controller took too long.", timeout=20000)
+        assert held, "page 2 was requested"
+        for route, page in held:
+            _json(route, page)
+        dashboard_page.wait_for_function("queue.length === 0 && activeRequests === 0")
+        assert offsets == [0, 64], offsets
+        assert dashboard_page.evaluate("FR.list.total") != 200
+
     def test_raw_data_rejects_an_incomplete_body(self, dashboard_page: Page, trip):
         stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
         stub.download = lambda r: r.fulfill(status=200, content_type="application/json", body=stub.body[:5000])
@@ -541,6 +630,7 @@ class TestReport:
         report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
         expect(report.locator("h1")).to_contain_text(evil)
         expect(report.locator("table.regs")).to_contain_text(evil)
+        expect(report.locator("table.ev tbody")).to_contain_text(evil)
         assert report.evaluate("window.__pwned") is None
         assert report.locator('img[src="x"]').count() == 0
 
@@ -553,6 +643,24 @@ class TestReport:
         expect(report.locator("h2", has_text="Around the trip")).to_contain_text("30 min before to 10 min after")
         expect(report.locator("h2", has_text="Registers that changed")).to_have_count(0)
         assert stub.downloads == 0
+
+    def test_phone_report_axis_keeps_both_ends(self, dashboard_page: Page, trip):
+        """At 390 px the 1 Hz chart's time axis still shows both ends of the
+        ±5 min window and the trip, all inside the chart."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.open_faults()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        report.set_viewport_size({"width": 390, "height": 844})
+        report.wait_for_function("document.querySelector('#fine svg').getBoundingClientRect().width < 390")
+        # The chart redraws on the next animation frame after a resize.
+        report.evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        labels = report.evaluate("""(() => { const svg = document.querySelector('#fine svg'), b = svg.getBoundingClientRect();
+          return [...svg.querySelectorAll('text.tschart-time')].map(t => { const r = t.getBoundingClientRect();
+            return [t.textContent, r.left >= b.left - 0.5 && r.right <= b.right + 0.5]; }); })()""")
+        texts = [t for t, _ in labels]
+        for want in ("\u22125 min", "trip", "+5 min"):
+            assert want in texts, labels
+        assert all(inside for _, inside in labels), labels
 
     def test_save_gives_a_working_offline_file(self, dashboard_page: Page, trip, tmp_path):
         stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
@@ -610,19 +718,17 @@ class TestReport:
         expect(report.locator("#fine .tschart-card")).to_be_hidden()
         # Drawn at the paper's width (190 mm), not the screen's.
         assert report.evaluate("document.querySelector('#fine svg').getBoundingClientRect().width") <= 720
-        # The 1 Hz chart and its note fit on page 1 under the tiles (printable
-        # height in CSS px), or the chart starts page 2 at full height and the
-        # 30-minute chart follows it there.
+        # The 1 Hz chart section is kept whole (break-inside: avoid) and no
+        # page break is forced anywhere: it fits on page 1 under the tiles or
+        # flows whole onto the next page.
         printable = {"A4": 1024, "Letter": 958}[fmt]
-        bottom = report.evaluate("(() => { const r = document.getElementById('fine').nextElementSibling"
-                                 ".getBoundingClientRect(); return r.bottom + scrollY; })()")
-        brk = report.evaluate("getComputedStyle(document.getElementById('fine').parentNode).breakBefore")
-        if brk == "page":
-            assert report.evaluate("document.getElementById('fine').getBoundingClientRect().height") == 600
-            assert report.evaluate("getComputedStyle(document.getElementById('p2')).breakBefore") != "page"
-        else:
-            assert bottom < printable - 10, bottom
-            assert report.evaluate("getComputedStyle(document.getElementById('p2')).breakBefore") == "page"
+        styles = report.evaluate("""(() => { const w = document.getElementById('fine').parentNode,
+            p2 = document.getElementById('p2'), s = getComputedStyle(w);
+          return { inside: s.breakInside, before: s.breakBefore, p2: getComputedStyle(p2).breakBefore,
+                   h: w.getBoundingClientRect().height }; })()""")
+        assert styles["inside"] == "avoid", styles
+        assert styles["before"] != "page" and styles["p2"] != "page", styles
+        assert styles["h"] < printable - 10, styles
         # Tall enough to read (UX7), and still sane axis labels.
         assert report.evaluate("document.getElementById('fine').getBoundingClientRect().height") >= 420
         labels = report.locator("#fine svg text").all_text_contents()
@@ -655,24 +761,24 @@ def test_real_injected_p06_gets_a_report(dashboard_page: Page, base_url: str):
         return r.json() if r.content else None
 
     capture = call("GET", "/api/info")["fault_capture"]["available"]
-    if capture:
-        # End any episode left by an earlier test, then use short windows.
-        call("POST", "/api/test/fault-capture-config",
-             {"settle": True, "close_grace_ms": 0, "pre_s": 5, "post_s": 8, "keyframe_s": 4, "quiet_s": 1},
-             timeout=40)
-    dashboard_page.evaluate("location.hash = '#/faults'")
-    dashboard_page.reload()
     try:
-        call("PATCH", "/api/heatpump/demo", {"fault:P06": 1})
-        expect(dashboard_page.locator('.fault-active[data-fault="P06"]')).to_be_visible(timeout=20000)
         if capture:
-            # The row notices the capture closing by itself (re-poll).
-            dashboard_page.evaluate("window.__frTest = { poll: 2000 }")
-            card = dashboard_page.locator('.fault-active[data-fault="P06"]')
-            expect(card.locator(".rep-note")).to_have_text("Second-by-second data", timeout=45000)
-    finally:
-        call("PATCH", "/api/heatpump/demo", {"clear_faults": True})
-    try:
+            # End any episode left by an earlier test, then use short windows.
+            call("POST", "/api/test/fault-capture-config",
+                 {"settle": True, "close_grace_ms": 0, "pre_s": 5, "post_s": 8, "keyframe_s": 4, "quiet_s": 1},
+                 timeout=40)
+        dashboard_page.evaluate("location.hash = '#/faults'")
+        dashboard_page.reload()
+        try:
+            call("PATCH", "/api/heatpump/demo", {"fault:P06": 1})
+            expect(dashboard_page.locator('.fault-active[data-fault="P06"]')).to_be_visible(timeout=20000)
+            if capture:
+                # The row notices the capture closing by itself (re-poll).
+                dashboard_page.evaluate("window.__frTest = { poll: 2000 }")
+                card = dashboard_page.locator('.fault-active[data-fault="P06"]')
+                expect(card.locator(".rep-note")).to_have_text("Second-by-second data", timeout=45000)
+        finally:
+            call("PATCH", "/api/heatpump/demo", {"clear_faults": True})
         expect(dashboard_page.locator(".fault-active")).to_have_count(0, timeout=20000)
         row = _row(dashboard_page, "P06").first
         expect(row.locator(".rep-btn")).to_be_visible(timeout=20000)
@@ -690,5 +796,6 @@ def test_real_injected_p06_gets_a_report(dashboard_page: Page, base_url: str):
         else:
             expect(report.locator(".cov.warn").first).to_contain_text("No second-by-second data")
     finally:
+        # Whatever failed above, the shortened windows must not outlive the test.
         if capture:
             call("POST", "/api/test/fault-capture-config", {"reset": True})

@@ -299,6 +299,40 @@ def test_secondary_trip_past_the_received_frames_is_conclusive():
     assert got == {"none": "not_found", "conclusive": True}
 
 
+def test_trigger_and_a_second_qualifying_marker_are_ambiguous():
+    """The trigger is one hit among the others, not an early return."""
+    e = entry()
+    frames = steady() + [marker(500, "marker")]
+    got = js("return M.selectTrip(A.f, A.cap, [])", f=fault(), cap=download(e, frames))
+    assert got == {"none": "ambiguous", "conclusive": False}
+
+
+def test_cut_prefix_with_one_marker_is_not_a_match_yet():
+    """Frames stop before fault time + 2 s: a second marker could still follow."""
+    e = entry(groups=[group(last=T0 + 420, trips=2)])
+    cap = download(e, steady(post=420) + [marker(420_000, "extend")], end=False)
+    got = js("return M.selectTrip(A.f, A.cap, [], true)", f=fault(occurred=T0 + 420), cap=cap)
+    assert got == {"none": "incomplete", "conclusive": False}
+    whole = download(e, steady(post=480) + [marker(420_000, "extend")])
+    got = js("return M.selectTrip(A.f, A.cap, [])", f=fault(occurred=T0 + 420), cap=whole)
+    assert got == {"t_ms": 420_000, "kind": "extend"}
+
+
+def test_candidate_signature_tracks_every_candidate_file():
+    """A row's cached label stands only while its candidate files are unchanged."""
+    base = entry(open=True, complete=False)
+    closed = entry()
+    marked = entry(groups=[group(last=T0 + 1, trips=2)])
+    rival = entry(cid=6, code="E49", trip=T0 - 50,
+                  groups=[group("E49", T0 - 50), group("P06", first=T0 - 50, last=T0 + 10, trips=2)])
+    got = js("""return [M.candidateSig(A.f, [A.a]), M.candidateSig(A.f, [A.a]), M.candidateSig(A.f, [A.b]),
+      M.candidateSig(A.f, [A.c]), M.candidateSig(A.f, [A.b, A.d]), M.candidateSig(A.f, [A.a, Object.assign({}, A.a, {id: 9})])]""",
+             f=fault(), a=base, b=closed, c=marked, d=rival)
+    assert got[0] == got[1]
+    assert len(set(got[1:5])) == 4, got
+    assert got[5].startswith("A|")
+
+
 def test_two_trips_entries_for_one_marker_give_no_position():
     e = entry(groups=[group(last=T0 + 420, trips=4)])
     frames = steady(post=480) + [marker(420_000, "extend")]
@@ -439,6 +473,25 @@ def test_capture_disconnected_at_the_trip_is_not_usable():
       return [M.usableAt(dec), M.coverage(dec, A.cap, A.s, sel, {frame_ms: 1000}).full]""",
              f=fault(), cap=download(e, frames), s=e)
     assert got == [False, False]
+
+
+def test_later_trip_in_an_extended_capture_is_measured_over_the_report_window():
+    """Recording -60..+1500 s, selected trip at +900 s: coverage is capped at ±5 min
+    around that trip, and a gap outside that window doesn't make it partial."""
+    e = entry(pre_s=60, post_s=300, groups=[group(last=T0 + 900, trips=2)])
+    frames = [frame(t) for t in range(-60_000, 0, 1000)] + [marker(0)]
+    for t in range(0, 1_500_001, 1000):
+        if t == 900_000:
+            frames.append(marker(t, "extend"))
+        if not 1_300_000 <= t <= 1_400_000:      # a gap 400-500 s after the selected trip
+            frames.append(frame(t))
+    got = js("""const sel = M.selectTrip(A.f, A.cap, []); const dec = M.decodeFrames(A.cap, sel);
+      return [sel, M.coverage(dec, A.cap, A.s, sel, {frame_ms: 1000})]""",
+             f=fault(occurred=T0 + 900), cap=download(e, frames), s=e)
+    sel, cov = got
+    assert sel == {"t_ms": 900_000, "kind": "extend"}
+    assert cov["pre"] == 300 and cov["post"] == 300 and cov["want_pre"] == 300 and cov["want_post"] == 300
+    assert cov["gaps"] == 0 and cov["full"] is True and cov["post_s"] == 300
 
 # ---- registers that changed -------------------------------------------------
 

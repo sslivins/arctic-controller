@@ -3,7 +3,7 @@
     // history, events) and opens the report as its own tab: a blob document
     // holding the chart library, FaultModel and fault_report.js, under a CSP
     // that lets only its own nonce'd script run and blocks every request.
-    const FR = { list: null, listAt: 0, listLoading: null, listSig: "", keys: "", earliest: undefined, earliestLoading: false,
+    const FR = { list: null, listAt: 0, listLoading: null, keys: "", earliest: undefined, earliestLoading: false,
       busy: null, jobs: {}, matched: {}, raw: {}, urls: [] };
     const FR_PAGE = 64, FR_PAGES = 4;
     // Limits (ms). Tests may shorten them through window.__frTest.
@@ -28,37 +28,47 @@
     const frFault = key => frFaults().find(f => frKey(f) === key);
     window.addEventListener("pagehide", () => FR.urls.forEach(u => URL.revokeObjectURL(u)));
 
-    // The capture list, every page (at most 256 captures).
-    async function frLoadList(force = false) {
-      if (FR.listLoading) return FR.listLoading;
+    // The capture list, every page (at most 256 captures). With a report job J
+    // the pages are read within the report's deadline and, if the report gives
+    // up part-way, nothing is published: a half-read list would look like
+    // captures had disappeared.
+    async function frLoadList(force = false, J = null) {
+      if (FR.listLoading && !J) return FR.listLoading;
       if (!force && FR.list && Date.now() - FR.listAt < 60000) return FR.list;
-      FR.listLoading = (async () => {
+      const get = url => J ? (frLeft(J), frGet(url, J)) : api(url);
+      const load = (async () => {
         try {
-          let page = await api(`/api/heatpump/fault-captures?offset=0&limit=${FR_PAGE}`);
+          let page = await get(`/api/heatpump/fault-captures?offset=0&limit=${FR_PAGE}`);
           const list = { ...page, captures: [...(page.captures || [])] };
           for (let n = 1; n < FR_PAGES && list.captures.length < (page.total || 0) && (page.captures || []).length; n++) {
-            page = await api(`/api/heatpump/fault-captures?offset=${list.captures.length}&limit=${FR_PAGE}`);
+            page = await get(`/api/heatpump/fault-captures?offset=${list.captures.length}&limit=${FR_PAGE}`);
             list.captures.push(...(page.captures || []));
           }
+          if (J) frLeft(J);
           FR.list = list;
           frPrune();
-        } catch { if (!FR.list) FR.list = { available: false, captures: [] }; }
-        finally { FR.listAt = Date.now(); FR.listLoading = null; }
+        } catch (e) {
+          if (J && (e.deadline || J.dead)) throw frErr("deadline", { deadline: true });
+          if (!FR.list) FR.list = { available: false, captures: [] };
+        }
+        finally { FR.listAt = Date.now(); if (FR.listLoading === load) FR.listLoading = null; }
         return FR.list;
       })();
-      return FR.listLoading;
+      if (!J) FR.listLoading = load;
+      return load;
     }
-    // A new list: forget what reports found in captures that are gone, and
-    // every "no capture" result once the set of captures changes (a rolling
-    // replacement can change which file holds a fault).
+    // A new list: forget what reports found for faults that are gone, or whose
+    // candidate files changed since (a capture that closed, gained a marker or
+    // was replaced, or a new competitor: any of these can change the answer).
     function frPrune() {
-      const ids = new Set((FR.list?.captures || []).map(c => c.id));
-      const sig = [...ids].sort((a, b) => a - b).join(",");
+      const caps = FR.list?.captures || [];
+      const ids = new Set(caps.map(c => c.id));
+      const faults = new Map(frFaults().map(f => [frKey(f), f]));
       for (const [k, m] of Object.entries(FR.matched)) {
-        if (m.id != null ? !ids.has(m.id) : sig !== FR.listSig) delete FR.matched[k];
+        const f = faults.get(k);
+        if (!f || m.sig !== FaultModel.candidateSig(f, caps)) delete FR.matched[k];
       }
       for (const id of Object.keys(FR.raw)) if (!ids.has(Number(id))) delete FR.raw[id];
-      FR.listSig = sig;
     }
     // History retention: the 30-second history's `earliest`. Unknown -> undefined.
     function frEarliest() {
@@ -153,7 +163,7 @@
       if (J.dead || left <= 0) throw frErr("deadline", { deadline: true });
       return left;
     }
-    const frGet = (url, J) => api(url, { timeout: Math.min(API_TIMEOUT_MS, frLeft(J)) });
+    const frGet = (url, J) => api(url, { timeout: API_TIMEOUT_MS, until: J.until, alive: () => !J.dead });
     const frWords = e => e?.deadline ? "the controller took too long"
       : e?.busy ? "the controller is busy. Try again in a minute"
       : e?.unavailable ? "the controller couldn't provide the data"
@@ -235,9 +245,11 @@
     // Returns { hit }, { none } (no capture holds it: 30-second report) or
     // { fallback: cause } (30-second report with a warning).
     async function frFine(f, J, events) {
-      let list = await frLoadList(true);
+      let list = await frLoadList(true, J);
+      J.list = list;
       if (!list.available) return { none: true };
       for (let pass = 0; pass < 2; pass++) {
+        J.list = list;
         const m = FaultModel.candidates(f, list.captures);
         if (m.ambiguous) return { fallback: "ambiguous" };
         const tries = (m.trigger ? [m.trigger] : []).concat(m.list);
@@ -250,7 +262,9 @@
           try { got = await frRetry(() => frDownload(c.id, J), J); }
           catch (e) {
             if (e.deadline) throw e;
-            if (e.status === 404) { stale = true; continue; }
+            // Gone since the list was read: read the list again once. Still
+            // listed after that, yet not found: it can't be read.
+            if (e.status === 404) { if (pass) open.push("unreadable"); else stale = true; continue; }
             if (e.unavailable) return { fallback: "unavailable" };
             open.push(e.busy ? "busy" : "download");
             continue;
@@ -263,14 +277,15 @@
           if (sel.none) {
             if (!sel.conclusive) {
               const preempted = parsed.cap.end?.reason === "preempted";
-              open.push(sel.none === "not_found" ? (preempted ? "busy" : "download") : sel.none === "unsynced" ? "unreadable" : sel.none);
+              open.push(sel.none === "not_found" || sel.none === "incomplete" ? (preempted ? "busy" : "download")
+                : sel.none === "unsynced" ? "unreadable" : sel.none);
             }
             continue;
           }
           const whole = !cut && parsed.cap.end?.truncated === false;
           hits.push({ c, cap: parsed.cap, sel, cut: cut || !whole, text: whole ? got.text : null });
         }
-        if (stale && !pass) { list = await frLoadList(true); continue; }
+        if (stale && !pass) { list = await frLoadList(true, J); continue; }
         if (hits.length > 1) return { fallback: "ambiguous" };
         if (open.length) return { fallback: open[0] };
         if (!hits.length) return { none: true };
@@ -289,10 +304,12 @@
       step("fine");
       const fine = await frFine(f, J, events);
       J.cause = fine.fallback || null;
-      // What this row's report contains, for its label (cleared with the list).
-      if (fine.hit) FR.matched[J.key] = { id: fine.hit.c.id, data: "fine" };
+      // What this row's report contains, for its label; it stands while the
+      // fault's candidate files are unchanged (frPrune).
+      const sig = FaultModel.candidateSig(f, (J.list || FR.list || {}).captures || []);
+      if (fine.hit) FR.matched[J.key] = { id: fine.hit.c.id, data: "fine", sig };
       else if (fine.fallback && FR_TRANSIENT.has(fine.fallback)) delete FR.matched[J.key];
-      else FR.matched[J.key] = { id: null, data: "coarse" };
+      else FR.matched[J.key] = { id: null, data: "coarse", sig };
       step("tel");
       const hist = await frRetry(() => frGet(`/api/heatpump/temperature-history?window=3600&end=${Math.min(trip + 600, nowEpoch())}`, J), J);
       if (!state.regCatalog) {
@@ -313,7 +330,7 @@
         const summary = FR.list.captures.find(c => c.id === h.c.id) || h.c;
         capture = {
           id: h.c.id, frames: dec.frames.filter(x => x.t >= -310 && x.t <= 310).map(x => ({ ...x, regs: x.regs.slice(0, 108) })),
-          gaps: dec.gaps, coverage: FaultModel.coverage(dec, h.cap, summary, h.sel, h.cfg),
+          gaps: dec.gaps.filter(g => g.end > -310 && g.start < 310), coverage: FaultModel.coverage(dec, h.cap, summary, h.sel, h.cfg),
           position: FaultModel.tripPosition(h.cap, h.sel, f.code),
           captured: (h.cap.header.episodes || []).find(e => e.code === f.code)?.captured || []
         };

@@ -114,7 +114,7 @@ th.sp, td.sp { width:110px; text-align:center }
 @media print {
   @page { margin:12mm 10mm 14mm }
   body { background:#fff } .page { box-shadow:none; margin:0; width:auto; padding:0 }
-  .brk { break-before:page } .keep { break-inside:avoid } .rtools, .screen-only, .save { display:none }
+  .keep { break-inside:avoid } .rtools, .screen-only, .save { display:none }
   .units { border:0 } .units button:not(.on) { display:none } .units button.on { background:none; color:inherit; padding:0 }
   .chart.fine { height:600px } .cov a { color:inherit }
   [data-tschart-chip] { pointer-events:none }
@@ -210,7 +210,7 @@ function coverageLine() {
     if (cov.open) items.push(h('span', {}, 'Still recording when this report was made'));
     else if (cov.cut) items.push(h('span', {}, 'The download stopped early: part of the data is missing'));
     else if (cov.reason === 'preempted') items.push(h('span', {}, 'The controller ended this recording early'));
-    if (cov.short && !cov.summary) items.push(h('span', {}, `This capture keeps ${dur(cov.want_post)} after a trip`));
+    if (cov.short && !cov.summary) items.push(h('span', {}, `This capture keeps ${dur(cov.post_s)} after a trip`));
     if (cov.summary) items.push(h('span', {}, 'Repeated trip: a shorter recording was kept'));
     items.push(h('span', { class: 'dim' }, `Raw data: History → Faults on ${M.host}, from a computer`));
   }
@@ -282,8 +282,10 @@ function fineChart(el) {
   ch.addGroup({ id: 'g-e', label: 'Electrical', color: COL.amps, panes: [pA, pD] });
   ch.addKey('fault', `${code} active`, 'var(--danger)', 'hatch');
   ch.setCard(card);
-  // The axis spans what the capture covers (at least 30 s each side, at most 5 min).
-  const lo = -Math.min(300, Math.max(30, cov.pre)), hi = Math.min(300, Math.max(30, cov.post));
+  // The axis spans what the capture covers, rounded out to whole minutes so
+  // both ends land on a time tick (at least 1 min each side, at most 5 min).
+  const edge = s => Math.min(300, Math.max(60, Math.ceil(s / 60) * 60));
+  const lo = -edge(cov.pre), hi = edge(cov.post);
   ch.setDataset({ requestId: 0, start: lo, end: hi, sources: { s: { samples: fine, time: 't', gap: 3 } }, applied: () => {
     ch.setSpans(0, faultEnd == null ? [] : [{ start: 0, end: Math.max(2, Math.min(faultEnd, hi)), minWidth: 2, key: 'fault' }]);
     ch.setNotes([{ time: 0, text: code, color: 'var(--danger)' }].concat(repeats.filter(t => t > lo && t < hi).map(t => ({ time: t, text: code, color: 'var(--danger)' }))), '⚠ ');
@@ -415,7 +417,7 @@ function regsSection() {
 function render() {
   for (const c of charts.splice(0)) { try { c.destroy(); } catch (e) { /* gone */ } }
   document.body.querySelectorAll('.page').forEach(p => p.remove());
-  const p1 = h('div', { class: 'page', id: 'p1' }), p2 = h('div', { class: 'page brk', id: 'p2' });
+  const p1 = h('div', { class: 'page', id: 'p1' }), p2 = h('div', { class: 'page', id: 'p2' });
   p1.append(...header(), verdict());
   if (!cap) p1.append(h('div', { class: 'cov warn' }, h('span', {}, h('b', {}, 'No second-by-second data for this trip.'),
     M.fallback ? ` The controller may have recorded it, but ${M.fallback}. The charts use the 30-second history.`
@@ -449,27 +451,24 @@ function save() {
 }
 const redraw = () => charts.forEach(c => { try { c.flush(); } catch (e) { /* ignore */ } });
 // Printing: the second-by-second chart as tall as page 1 allows, up to 600 px
-// and at least 420 px (Letter's printable height is the smaller, ~958 CSS px);
-// otherwise it starts page 2.
+// and at least 420 px (Letter's printable height is the smaller, ~958 CSS px).
+// No forced page breaks: each chart section is kept whole (break-inside:avoid)
+// and flows to the next page if it doesn't fit.
 const PRINT_H = 948;
 window.addEventListener('beforeprint', () => {
   document.body.classList.add('printing');
   const el = $('fine');
   if (el) {
     const top = el.getBoundingClientRect().top + scrollY, note = el.nextElementSibling ? el.nextElementSibling.offsetHeight + 6 : 0;
-    const room = Math.floor(PRINT_H - top - note), fits = room >= 420;
-    // Too little room under the tiles: the chart starts page 2 at full height
-    // and the 30-minute chart follows it on the same page.
-    el.style.height = `${fits ? Math.min(600, room) : 600}px`;
-    el.parentNode.classList.toggle('brk', !fits);
-    $('p2').classList.toggle('brk', fits);
+    const room = Math.floor(PRINT_H - top - note);
+    el.style.height = `${room >= 420 ? Math.min(600, room) : 600}px`;
   }
   redraw();
 });
 window.addEventListener('afterprint', () => {
   document.body.classList.remove('printing');
   const el = $('fine');
-  if (el) { el.style.height = ''; el.parentNode.classList.remove('brk'); $('p2').classList.add('brk'); }
+  if (el) el.style.height = '';
   redraw();
 });
 render();

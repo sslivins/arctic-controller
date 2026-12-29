@@ -1143,13 +1143,24 @@
     // has gone away (restarting, say) often doesn't refuse the connection; the request
     // just hangs, and three hung requests would stall this queue for good.
     const API_TIMEOUT_MS = 30000;
+    // `until` (epoch ms) and `alive()`: a request whose caller has given up
+    // by the time it leaves the queue is rejected without being sent, and one
+    // that is sent gets no more time than is left until `until`.
     function api(url, options = {}) {
-      const { timeout = API_TIMEOUT_MS, ...fetchOptions } = options;
+      const { timeout = API_TIMEOUT_MS, until = 0, alive = null, ...fetchOptions } = options;
       return new Promise((resolve, reject) => {
         queue.push(async () => {
+          const left = until ? until - Date.now() : Infinity;
+          if (left <= 0 || (alive && !alive())) {
+            const err = new Error("The request's deadline passed before it was sent");
+            err.deadline = true;
+            reject(err);
+            runQueue();
+            return;
+          }
           activeRequests++;
           const ctl = new AbortController();
-          const timer = setTimeout(() => ctl.abort(), timeout);
+          const timer = setTimeout(() => ctl.abort(), Math.min(timeout, left));
           const send = () => fetch(url, { ...fetchOptions, signal: ctl.signal });
           let response;
           try {

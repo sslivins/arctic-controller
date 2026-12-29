@@ -90,28 +90,41 @@ function clockStepBetween(events, a, b) {
 // the stream provably holds no such marker: it ended whole, or the received
 // frames already run past the fault time (frames arrive in time order).
 // `cut`: the body was cut, salvaged, or ended with end.truncated.
+// A trip counts only once the stream provably covers its whole matching
+// interval (it ended whole, or the received frames run past fault time + 2 s):
+// until then another qualifying marker could still follow ('incomplete').
+// The trigger is one hit among the others: a same-code marker that also
+// qualifies makes the file ambiguous.
 function selectTrip(f, cap, events, cut) {
   const h = cap && cap.header;
   if (!h || !synced(h) || !f.occurred) return { none: 'unsynced', conclusive: false };
   const fr = cap.frames || [];
-  const markers = fr.filter(x => x && x.marker);
-  if (isTrigger(f, h)) return { t_ms: 0, kind: 'trigger' };
   const hits = [];
-  markers.forEach(m => {
-    if (m.marker.code !== f.code || m.marker.kind === 'trigger') return;
+  if (isTrigger(f, h)) hits.push({ t_ms: 0, kind: 'trigger' });
+  for (const m of fr) {
+    if (!m || !m.marker || m.marker.code !== f.code || m.marker.kind === 'trigger') continue;
     const d = f.occurred - (h.trip_unix + m.t_ms / 1000);
     if (d > -1 && d < 2) hits.push({ t_ms: m.t_ms, kind: m.marker.kind });
-  });
-  if (hits.length > 1) return { none: 'ambiguous', conclusive: false };
-  if (!hits.length) {
-    const whole = !cut && !!cap.end && cap.end.truncated === false;
-    let last = null;
-    for (const x of fr) if (x && x.t_ms != null && (last == null || x.t_ms > last)) last = x.t_ms;
-    const past = last != null && last >= (f.occurred - h.trip_unix + 2) * 1000;
-    return { none: 'not_found', conclusive: whole || past };
   }
-  if (clockStepBetween(events, h.trip_unix, f.occurred)) return { none: 'clock', conclusive: false };
+  const whole = !cut && !!cap.end && cap.end.truncated === false;
+  let last = null;
+  for (const x of fr) if (x && x.t_ms != null && (last == null || x.t_ms > last)) last = x.t_ms;
+  const settled = whole || (last != null && last >= (f.occurred - h.trip_unix + 2) * 1000);
+  if (hits.length > 1) return { none: 'ambiguous', conclusive: false };
+  if (!hits.length) return { none: 'not_found', conclusive: settled };
+  if (!settled) return { none: 'incomplete', conclusive: false };
+  if (hits[0].kind !== 'trigger' && clockStepBetween(events, h.trip_unix, f.occurred)) return { none: 'clock', conclusive: false };
   return hits[0];
+}
+// What a match depends on: every candidate file for the fault and its state
+// in the list. A report's result stands only while this is unchanged (a file
+// that gains a marker, closes, is replaced, or a new competitor appears all
+// change it).
+function candidateSig(f, captures) {
+  const m = candidates(f, captures);
+  const fp = c => [c.id, c.trip_unix, c.code, !!c.open, !!c.complete, !!c.damaged, c.frames | 0, c.bytes | 0,
+    JSON.stringify(c.groups || null)].join(':');
+  return (m.ambiguous ? 'A|' : '') + (m.trigger ? [m.trigger] : []).concat(m.list).map(fp).join('|');
 }
 // "Trip n of N": n from this file's own trips[] entry for the selected trip
 // (same code, trip time within a second; exactly one such entry and exactly
@@ -192,24 +205,31 @@ function fresh(fr, addr, windows) {
   const v = fr.regs[addr - fr.base];
   return v == null ? null : v;
 }
-// What the capture actually covers around the selected trip, from connected
-// frames only. `full` only when the capture closed normally, connected frames
-// reach both ends of the trip's window (allowing for the normal sampling
-// interval) and no gap longer than GAP_S falls inside what is covered.
+// What the report shows of the capture around the selected trip: connected
+// frames inside the report's window (REPORT_S either side of the trip) only.
+// `full` only when the capture closed normally, connected frames reach both
+// ends of what the recording could hold inside that window (allowing for the
+// normal sampling interval) and no gap longer than GAP_S falls inside it.
+// `post_s` is the capture's configured window after a trip, kept apart.
+const REPORT_S = 300;
 function coverage(dec, cap, summary, sel, cfg) {
-  const h = cap.header || {}, fr = dec.frames.filter(x => x.conn);
+  const h = cap.header || {};
+  const fr = dec.frames.filter(x => x.conn && x.t >= -REPORT_S && x.t <= REPORT_S);
   const frameMs = (cfg && cfg.frame_ms) || 1000;
   const first = fr.length ? fr[0].t : null, last = fr.length ? fr[fr.length - 1].t : null;
   const post = h.post_s || 0, pre = h.pre_s || 0, tol = (2 * frameMs + 1000) / 1000;
+  // The recording starts pre_s before its trigger, which is t_ms before this trip.
+  const t0 = sel && sel.t_ms ? sel.t_ms / 1000 : 0;
+  const wantPre = Math.min(REPORT_S, pre + t0), wantPost = Math.min(REPORT_S, post);
   const lo = first == null ? 0 : first, hi = last == null ? 0 : last;
   const longGaps = dec.gaps.filter(g => g.end - g.start > GAP_S && g.end > lo && g.start < hi);
   const closed = !!(summary && summary.complete && !summary.open && !summary.damaged) && !!cap.end && cap.end.truncated === false;
-  const reaches = last != null && last >= post - tol && first != null && first <= Math.min(0, -pre + tol);
+  const reaches = last != null && last >= wantPost - tol && first != null && first <= Math.min(0, -wantPre + tol);
   return {
     pre: first == null ? 0 : Math.max(0, Math.round(-first)), post: last == null ? 0 : Math.max(0, Math.floor(last)),
-    want_pre: pre, want_post: post, gaps: longGaps.length, full: closed && reaches && !longGaps.length && usableAt(dec),
+    want_pre: wantPre, want_post: wantPost, post_s: post, gaps: longGaps.length, full: closed && reaches && !longGaps.length && usableAt(dec),
     open: !!(summary && summary.open), cut: !cap.end, reason: cap.end ? cap.end.reason || null : 'interrupted',
-    summary: h.kind === 'summary', short: post < 300, kind: h.kind || 'full'
+    summary: h.kind === 'summary', short: post < REPORT_S, kind: h.kind || 'full'
   };
 }
 function registerInfo(catalog, addr) {
@@ -384,7 +404,7 @@ function embedScript(src) {
   return String(src).replace(/<\/(script)/gi, '<\\/$1').replace(/<(!--)/g, '<\\$1');
 }
 
-const api = { S8, WINDOWS, LINES, embedJson, embedScript, rowState, isTrigger, candidates, clockStepBetween, selectTrip, tripPosition,
+const api = { S8, WINDOWS, LINES, REPORT_S, embedJson, embedScript, rowState, isTrigger, candidates, candidateSig, clockStepBetween, selectTrip, tripPosition,
   parseCapture, validEnvelope, decodeFrames, usableAt, fresh, coverage, fineSamples, telemetrySamples, changedRegisters,
   regValue, story, summary };
 if (typeof module === 'object' && module.exports) module.exports = api;
