@@ -374,8 +374,66 @@ class TestFaultRows:
         report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
         expect(report.locator("#fine")).to_have_count(0)
         expect(_row(dashboard_page, "P06").locator(".f-msg.warn")).to_contain_text(
-            "Report opened with 30-second history only: the recording couldn't be read.")
+            "Report opened with 30-second history only: the recording couldn't be found on the controller.")
         assert stub.downloads == 2
+        # Nothing was checked: the row neither claims the data nor rules it out.
+        report.close()
+        expect(_row(dashboard_page, "P06").locator(".rep-note")).to_have_text("May include second-by-second data")
+        expect(_row(dashboard_page, "P06").locator(".raw-link")).to_have_count(0)
+
+    def test_raw_bytes_are_kept_only_for_an_unchanged_closed_file(self, dashboard_page: Page, trip):
+        """The bytes a report read are reused for Raw data only while the file
+        is closed and unchanged. The prefix of an open file is never kept, and
+        a file that grows or closes under the same id is downloaded again."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.open_faults()
+        entry = stub.list["captures"][0]
+        got = dashboard_page.evaluate("""([c, body]) => {
+          const open = Object.assign({}, c, {open: true, complete: false}), cap = JSON.parse(body);
+          FR.raw = {}; FR.list = {available: true, captures: [open], total: 1};
+          frKeepRaw(open, cap, 'open prefix');
+          const fromOpenEntry = c.id in FR.raw;
+          frKeepRaw(c, Object.assign({}, cap, {header: Object.assign({}, cap.header, {open: true})}), 'open prefix');
+          const fromOpenHeader = c.id in FR.raw;
+          // Read while open, then the file closed: the old bytes don't count.
+          FR.raw[c.id] = {fp: FaultModel.captureFp(open), text: 'open prefix'};
+          FR.list = {available: true, captures: [c], total: 1};
+          const afterClose = frCachedRaw(c.id);
+          frPrune();
+          return [fromOpenEntry, fromOpenHeader, afterClose, c.id in FR.raw];
+        }""", [entry, stub.body])
+        assert got == [False, False, None, False], got
+        # End to end: a report reads the closed file; the file then grows
+        # under the same id; Raw data downloads it again.
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        report.close()
+        n = stub.downloads
+        with dashboard_page.expect_download():
+            _row(dashboard_page, "P06").locator(".raw-link").click()
+        assert stub.downloads == n, "an unchanged closed file is reused"
+        entry["frames"] += 30
+        entry["bytes"] = entry.get("bytes", 0) + 4096
+        dashboard_page.evaluate("frLoadList(true).then(() => render())")
+        with dashboard_page.expect_download():
+            _row(dashboard_page, "P06").locator(".raw-link").click()
+        assert stub.downloads == n + 1, "a changed file is downloaded again"
+
+    def test_legacy_summary_report_shows_its_configured_window(self, dashboard_page: Page, trip):
+        """A summary capture shows what it holds and, separately, the window it
+        was configured to keep, even when the transfer was clean."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        cap = json.loads(stub.body)
+        cap["header"].update(kind="summary", post_s=240)
+        cap["frames"] = [f for f in cap["frames"] if f.get("t_ms", 0) <= 90_000]
+        cap["end"]["frames"] = sum(1 for f in cap["frames"] if "regs" in f)
+        stub.body = json.dumps(cap, separators=(",", ":"))
+        stub.list["captures"][0].update(kind="summary", post_s=240, frames=cap["end"]["frames"])
+        stub.open_faults()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        cov = report.locator(".cov")
+        text = " ".join(cov.inner_text().split())
+        assert re.search(r"before and 1\W+min\W+\d+\W+s after the trip", text), text
+        expect(cov).to_contain_text("Repeated trip: a shorter recording was kept, 4 min after a trip")
 
     def test_capture_changing_under_the_same_id_drops_the_cached_label(self, dashboard_page: Page, trip):
         """A file that held no trace of the fault is remembered as coarse only

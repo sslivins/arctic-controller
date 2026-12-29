@@ -211,7 +211,7 @@ function coverageLine() {
     else if (cov.cut) items.push(h('span', {}, 'The download stopped early: part of the data is missing'));
     else if (cov.reason === 'preempted') items.push(h('span', {}, 'The controller ended this recording early'));
     if (cov.short && !cov.summary) items.push(h('span', {}, `This capture keeps ${dur(cov.post_s)} after a trip`));
-    if (cov.summary) items.push(h('span', {}, 'Repeated trip: a shorter recording was kept'));
+    if (cov.summary) items.push(h('span', {}, `Repeated trip: a shorter recording was kept, ${dur(cov.post_s)} after a trip`));
     items.push(h('span', { class: 'dim' }, `Raw data: History → Faults on ${M.host}, from a computer`));
   }
   return h('div', { class: `cov${cov && !cov.full ? ' warn' : ''}` }, items);

@@ -106,7 +106,9 @@ function selectTrip(f, cap, events, cut) {
     const d = f.occurred - (h.trip_unix + m.t_ms / 1000);
     if (d > -1 && d < 2) hits.push({ t_ms: m.t_ms, kind: m.marker.kind });
   }
-  const whole = !cut && !!cap.end && cap.end.truncated === false;
+  // A clean trailer on a still-open file only ends the prefix written so far:
+  // only frames that reach past the fault settle it.
+  const whole = !cut && !h.open && !!cap.end && cap.end.truncated === false;
   let last = null;
   for (const x of fr) if (x && x.t_ms != null && (last == null || x.t_ms > last)) last = x.t_ms;
   const settled = whole || (last != null && last >= (f.occurred - h.trip_unix + 2) * 1000);
@@ -116,15 +118,16 @@ function selectTrip(f, cap, events, cut) {
   if (hits[0].kind !== 'trigger' && clockStepBetween(events, h.trip_unix, f.occurred)) return { none: 'clock', conclusive: false };
   return hits[0];
 }
+// One list entry's state: changes when the file grows, closes or is replaced.
+const captureFp = c => [c.id, c.trip_unix, c.code, !!c.open, !!c.complete, !!c.damaged, c.frames | 0, c.bytes | 0,
+  JSON.stringify(c.groups || null)].join(':');
 // What a match depends on: every candidate file for the fault and its state
 // in the list. A report's result stands only while this is unchanged (a file
 // that gains a marker, closes, is replaced, or a new competitor appears all
 // change it).
 function candidateSig(f, captures) {
   const m = candidates(f, captures);
-  const fp = c => [c.id, c.trip_unix, c.code, !!c.open, !!c.complete, !!c.damaged, c.frames | 0, c.bytes | 0,
-    JSON.stringify(c.groups || null)].join(':');
-  return (m.ambiguous ? 'A|' : '') + (m.trigger ? [m.trigger] : []).concat(m.list).map(fp).join('|');
+  return (m.ambiguous ? 'A|' : '') + (m.trigger ? [m.trigger] : []).concat(m.list).map(captureFp).join('|');
 }
 // "Trip n of N": n from this file's own trips[] entry for the selected trip
 // (same code, trip time within a second; exactly one such entry and exactly
@@ -404,7 +407,7 @@ function embedScript(src) {
   return String(src).replace(/<\/(script)/gi, '<\\/$1').replace(/<(!--)/g, '<\\$1');
 }
 
-const api = { S8, WINDOWS, LINES, REPORT_S, embedJson, embedScript, rowState, isTrigger, candidates, candidateSig, clockStepBetween, selectTrip, tripPosition,
+const api = { S8, WINDOWS, LINES, REPORT_S, embedJson, embedScript, rowState, isTrigger, candidates, candidateSig, captureFp, clockStepBetween, selectTrip, tripPosition,
   parseCapture, validEnvelope, decodeFrames, usableAt, fresh, coverage, fineSamples, telemetrySamples, changedRegisters,
   regValue, story, summary };
 if (typeof module === 'object' && module.exports) module.exports = api;

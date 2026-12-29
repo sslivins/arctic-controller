@@ -457,6 +457,34 @@ def test_legacy_summary_capture_reads():
     assert got["pos"] is None and got["row"] == "fine"
 
 
+def test_open_file_prefix_with_a_clean_trailer_settles_nothing():
+    """An open file's download ends at its durable prefix with a clean
+    trailer; that isn't the whole recording. A marker at the end of the
+    prefix is not a match yet, and no marker is not a conclusive miss."""
+    e = entry(cid=7, code="E49", trip=T0 - 200, open=True, complete=False,
+              groups=[group("E49", T0 - 200), group("P06", first=T0, last=None)])
+    frames = [frame(t, T0 - 200) for t in range(-60_000, 200_001, 1000)] + [marker(200_000, "marker")]
+    cap = download(e, frames)
+    cap["header"]["open"] = True
+    got = js("return [M.selectTrip(A.f, A.cap, []), M.selectTrip(A.f, A.bare, [])]",
+             f=fault(occurred=T0), cap=cap, bare=dict(cap, frames=frames[:-1]))
+    assert got == [{"none": "incomplete", "conclusive": False}, {"none": "not_found", "conclusive": False}]
+    # Frames that reach past the fault do settle it, open or not.
+    more = [frame(t, T0 - 200) for t in range(200_000, 203_001, 1000)]
+    got = js("return M.selectTrip(A.f, A.cap, [])", f=fault(occurred=T0), cap=dict(cap, frames=frames + more))
+    assert got == {"t_ms": 200_000, "kind": "marker"}
+
+
+def test_legacy_summary_keeps_its_configured_post_window_apart():
+    e = entry(kind="summary", format=1, groups=[], pre_s=60, post_s=30, frames=24, role=None, verified=None)
+    frames = [frame(t * 2000) for t in range(-30, 0)] + [marker(0)] + [frame(t * 2000) for t in range(0, 9)]
+    cap = download(e, frames, kind="summary")
+    del cap["header"]["groups"]
+    got = js("""const sel = M.selectTrip(A.f, A.cap, []); const dec = M.decodeFrames(A.cap, sel);
+      return M.coverage(dec, A.cap, A.s, sel, {frame_ms: 2000})""", f=fault(), cap=cap, s=e)
+    assert got["summary"] is True and got["post"] == 16 and got["post_s"] == 30 and got["full"] is False
+
+
 def test_long_disconnected_stretch_is_not_full_coverage():
     e = entry()
     frames = [dict(f, connected=False) if "regs" in f and 60_000 <= f["t_ms"] <= 120_000 else f for f in steady()]

@@ -19,10 +19,12 @@
       many: "too many recordings could hold this fault",
       clock: "the controller's clock may have changed since the recording started",
       unreadable: "the recording couldn't be read",
+      gone: "the recording couldn't be found on the controller",
       unusable: "the recording has no readings from the time of the fault"
     };
-    // Causes that may go away on a second try: the row keeps its neutral label.
-    const FR_TRANSIENT = new Set(["busy", "download"]);
+    // Causes that leave the answer open (may go away on a second try, or
+    // nothing was actually checked): the row keeps its neutral label.
+    const FR_TRANSIENT = new Set(["busy", "download", "gone"]);
     const frKey = f => `${f.code}@${f.occurred}`;
     const frFaults = () => (state.errors.active || []).concat((state.errors.history || []).filter(f => !f.active));
     const frFault = key => frFaults().find(f => frKey(f) === key);
@@ -62,13 +64,25 @@
     // was replaced, or a new competitor: any of these can change the answer).
     function frPrune() {
       const caps = FR.list?.captures || [];
-      const ids = new Set(caps.map(c => c.id));
       const faults = new Map(frFaults().map(f => [frKey(f), f]));
       for (const [k, m] of Object.entries(FR.matched)) {
         const f = faults.get(k);
         if (!f || m.sig !== FaultModel.candidateSig(f, caps)) delete FR.matched[k];
       }
-      for (const id of Object.keys(FR.raw)) if (!ids.has(Number(id))) delete FR.raw[id];
+      for (const id of Object.keys(FR.raw)) {
+        const c = caps.find(x => x.id === Number(id));
+        if (!c || FR.raw[id].fp !== FaultModel.captureFp(c)) delete FR.raw[id];
+      }
+    }
+    // Raw bytes are kept only for a closed file, tagged with its list state:
+    // the prefix of an open file is not the recording, and a file that has
+    // changed since is not the one these bytes came from.
+    function frKeepRaw(c, cap, text) {
+      if (c && !c.open && !cap?.header?.open) FR.raw[c.id] = { fp: FaultModel.captureFp(c), text };
+    }
+    function frCachedRaw(id) {
+      const c = FR.list?.captures?.find(x => x.id === Number(id)), hit = FR.raw[id];
+      return c && hit && hit.fp === FaultModel.captureFp(c) ? hit.text : null;
     }
     // History retention: the 30-second history's `earliest`. Unknown -> undefined.
     function frEarliest() {
@@ -264,7 +278,7 @@
             if (e.deadline) throw e;
             // Gone since the list was read: read the list again once. Still
             // listed after that, yet not found: it can't be read.
-            if (e.status === 404) { if (pass) open.push("unreadable"); else stale = true; continue; }
+            if (e.status === 404) { if (pass) open.push("gone"); else stale = true; continue; }
             if (e.unavailable) return { fallback: "unavailable" };
             open.push(e.busy ? "busy" : "download");
             continue;
@@ -291,7 +305,7 @@
         if (!hits.length) return { none: true };
         const h = hits[0], dec = FaultModel.decodeFrames(h.cap, h.sel);
         if (!FaultModel.usableAt(dec)) return { fallback: h.cut ? (h.cap.end?.reason === "preempted" ? "busy" : "download") : "unusable" };
-        if (h.text) FR.raw[h.c.id] = h.text;
+        if (h.text) frKeepRaw(h.c, h.cap, h.text);
         return { hit: { ...h, dec, cfg: list.config || {} } };
       }
       return { fallback: "unreadable" };
@@ -308,6 +322,8 @@
       // fault's candidate files are unchanged (frPrune).
       const sig = FaultModel.candidateSig(f, (J.list || FR.list || {}).captures || []);
       if (fine.hit) FR.matched[J.key] = { id: fine.hit.c.id, data: "fine", sig };
+      // Listed but not found, twice: nothing was checked, so say only "may include".
+      else if (fine.fallback === "gone") FR.matched[J.key] = { id: null, data: "maybe", sig };
       else if (fine.fallback && FR_TRANSIENT.has(fine.fallback)) delete FR.matched[J.key];
       else FR.matched[J.key] = { id: null, data: "coarse", sig };
       step("tel");
@@ -429,7 +445,7 @@
       FR.jobs[key] = { phase: "run", raw: true };
       frPaint();
       try {
-        let text = FR.raw[id];
+        let text = frCachedRaw(id);
         if (!text) {
           const got = await frRetry(() => frDownload(id, J), J);
           let body = null;
@@ -437,7 +453,7 @@
           if (got.cut || !body || !body.end) throw frErr("cut", got.why === "timeout" ? { deadline: true } : { cut: true });
           if (body.end.truncated !== false) throw frErr("cut", body.end.reason === "preempted" ? { busy: true } : { cut: true });
           text = got.text;
-          FR.raw[id] = text;
+          frKeepRaw(FR.list?.captures?.find(x => x.id === Number(id)), body, text);
         }
         frSaveAs(new Blob([text], { type: "application/json" }), `${frSafe(state.info?.hostname)}-fault-capture-${id}.json`);
         toast("Raw data downloaded", "good");
