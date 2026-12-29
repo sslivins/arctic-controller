@@ -5479,11 +5479,12 @@ static void fc_add_episodes(DiagJsonStream& out, const fc::FileSummary& s)
     }
 }
 
-// Best effort (#454): the trip ordinal of each of this file's trip records,
-// in record order, from the RAM snapshot (no flash read). Only records bound
-// to a tagged group with a known ordinal are listed, so the list need not
-// line up 1:1 with the file's trip markers; the report shows "Trip n of N"
-// only when it does.
+// Best effort (#454): the trip ordinal of this file's trip records, from the
+// RAM snapshot (no flash read), each with its own trip time as `t_ms` from the
+// trigger (the frames' clock). Only records bound to a tagged group with a
+// known ordinal are listed, so the list need not cover every trip marker: the
+// report binds an ordinal to a marker only by code and time, and shows no
+// "Trip n of N" for a marker without exactly one such entry.
 static void fc_add_trips(DiagJsonStream& out, const fc::FileSummary& s)
 {
     bool first = true;
@@ -5493,8 +5494,9 @@ static void fc_add_trips(DiagJsonStream& out, const fc::FileSummary& s)
         if (k >= s.ngroups || k >= fc::kMaxGroups || s.rec_ord[r] == fc::kOrdinalUnknown) continue;
         const fc::GroupSummary& g = s.groups[k];
         if (g.flags & (fc::kGrpLegacy | fc::kGrpUntagged)) continue;
-        out.add("%s{\"record\":%lu,\"code\":\"%s\",\"episode_id\":%lu,\"ordinal\":%u}", first ? "" : ",",
-                (unsigned long)r, fault_capture::code_name_for_idx(g.code), (unsigned long)g.ep_id,
+        const int64_t t_rel = (int64_t)(s.base_mono + s.rec_off[r]) - (int64_t)s.trip_mono;
+        out.add("%s{\"t_ms\":%lld,\"code\":\"%s\",\"episode_id\":%lu,\"ordinal\":%u}", first ? "" : ",",
+                (long long)t_rel, fault_capture::code_name_for_idx(g.code), (unsigned long)g.ep_id,
                 (unsigned)s.rec_ord[r]);
         first = false;
     }
@@ -5818,7 +5820,8 @@ static esp_err_t fault_capture_get_handler(httpd_req_t* req)
         fc_send_busy(req, "fault captures are still being scanned");
         return ESP_OK;
     }
-    fc::FileSummary sum;
+    // Server thread only: PSRAM scratch, off the httpd stack.
+    EXT_RAM_BSS_ATTR static fc::FileSummary sum;
     if (!fault_capture::header(id, &sum)) {
         send_json_error(req, "404 Not Found", "not found");
         return ESP_OK;

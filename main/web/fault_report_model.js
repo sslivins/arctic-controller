@@ -22,8 +22,14 @@ const NEAR_S = 2;          // diff columns take the nearest fresh value within t
 
 // ---- which faults can have a report (R3, R4) ----
 
-// What the Faults row offers for a past fault. ctx: { earliest (temperature-
-// history `earliest`, undefined when unknown), list (capture list or null) }.
+// What the Faults row (or the active-fault card) offers. ctx: { earliest
+// (temperature-history `earliest`, undefined when unknown), list (capture list
+// or null), matched (what a report built from this list found: { id, data },
+// or null) }. `data` labels what this row's own report will contain:
+//   'fine'   second-by-second data: a report found it, or the fault is the
+//            only candidate's own trigger and that capture closed whole;
+//   'maybe'  1-3 unverified candidates: a report has to look;
+//   'coarse' 30-second history only.
 function rowState(f, ctx) {
   if (!f.occurred) return { kind: 'no_time' };
   if (ctx.earliest != null && f.occurred < ctx.earliest) return { kind: 'expired' };
@@ -31,7 +37,14 @@ function rowState(f, ctx) {
   const m = candidates(f, caps);
   const open = m.trigger && m.trigger.open ? m.trigger : null;
   if (open) return { kind: 'pending', capture: open, readyAt: open.trip_unix + (open.post_s || 0) };
-  return { kind: 'ready', fine: !!(m.trigger || m.list.length), capture: m.trigger };
+  const n = (m.trigger ? 1 : 0) + m.list.length;
+  const was = ctx.matched && (ctx.matched.id == null || caps.some(c => c.id === ctx.matched.id)) ? ctx.matched : null;
+  let data = 'coarse';
+  if (was) data = was.data;
+  else if (m.ambiguous || !n || n > 3) data = 'coarse';
+  else if (n === 1 && m.trigger && m.trigger.complete && !m.trigger.damaged && m.trigger.frames > 0) data = 'fine';
+  else data = 'maybe';
+  return { kind: 'ready', data, capture: m.trigger, active: !!f.active };
 }
 
 // ---- matching a fault to its capture (R1) ----
@@ -70,38 +83,49 @@ function clockStepBetween(events, a, b) {
   const lo = Math.min(a, b), hi = Math.max(a, b);
   return (events || []).some(e => CLOCK_EVENTS.has(e.type) && e.timestamp >= lo && e.timestamp <= hi);
 }
-// Finds the fault's trip inside a downloaded capture. Returns
-// { t_ms, kind, index } (index: the marker's position in the stream), or
-// { none: reason }. The trigger needs only the header; a later trip needs its
-// own marker in what was received: est = trip_unix + t_ms/1000 and the fault
-// time within (-1, +2) s of it.
-function selectTrip(f, cap, events) {
+// Finds the fault's trip inside a downloaded capture. Returns { t_ms, kind },
+// or { none: reason, conclusive }. The trigger needs only the header; a later
+// trip needs its own marker in what was received: est = trip_unix + t_ms/1000
+// and the fault time within (-1, +2) s of it. `conclusive` is true only when
+// the stream provably holds no such marker: it ended whole, or the received
+// frames already run past the fault time (frames arrive in time order).
+// `cut`: the body was cut, salvaged, or ended with end.truncated.
+function selectTrip(f, cap, events, cut) {
   const h = cap && cap.header;
-  if (!h || !synced(h) || !f.occurred) return { none: 'unsynced' };
-  const markers = (cap.frames || []).filter(x => x && x.marker);
-  if (isTrigger(f, h)) {
-    const index = markers.findIndex(m => m.marker.kind === 'trigger');
-    return { t_ms: 0, kind: 'trigger', index };
-  }
+  if (!h || !synced(h) || !f.occurred) return { none: 'unsynced', conclusive: false };
+  const fr = cap.frames || [];
+  const markers = fr.filter(x => x && x.marker);
+  if (isTrigger(f, h)) return { t_ms: 0, kind: 'trigger' };
   const hits = [];
-  markers.forEach((m, index) => {
+  markers.forEach(m => {
     if (m.marker.code !== f.code || m.marker.kind === 'trigger') return;
     const d = f.occurred - (h.trip_unix + m.t_ms / 1000);
-    if (d > -1 && d < 2) hits.push({ t_ms: m.t_ms, kind: m.marker.kind, index });
+    if (d > -1 && d < 2) hits.push({ t_ms: m.t_ms, kind: m.marker.kind });
   });
-  if (hits.length > 1) return { none: 'ambiguous' };
-  if (!hits.length) return { none: 'not_found' };
-  if (clockStepBetween(events, h.trip_unix, f.occurred)) return { none: 'clock' };
+  if (hits.length > 1) return { none: 'ambiguous', conclusive: false };
+  if (!hits.length) {
+    const whole = !cut && !!cap.end && cap.end.truncated === false;
+    let last = null;
+    for (const x of fr) if (x && x.t_ms != null && (last == null || x.t_ms > last)) last = x.t_ms;
+    const past = last != null && last >= (f.occurred - h.trip_unix + 2) * 1000;
+    return { none: 'not_found', conclusive: whole || past };
+  }
+  if (clockStepBetween(events, h.trip_unix, f.occurred)) return { none: 'clock', conclusive: false };
   return hits[0];
 }
-// "Trip n of N": n from this file's own trips[] (paired with the k-th marker),
-// N from the episode ledger. Null unless both are known and the list lines up.
-function tripPosition(cap, sel) {
-  const h = cap.header || {}, trips = h.trips, markers = (cap.frames || []).filter(x => x && x.marker);
-  if (!Array.isArray(trips) || sel.index == null || sel.index < 0) return null;
-  if (!trips.every(t => markers[t.record] && markers[t.record].marker.code === t.code)) return null;
-  const t = trips.find(x => x.record === sel.index);
-  if (!t || !t.ordinal) return null;
+// "Trip n of N": n from this file's own trips[] entry for the selected trip
+// (same code, trip time within a second; exactly one such entry and exactly
+// one such marker), N from the episode ledger. Null otherwise.
+function tripPosition(cap, sel, code) {
+  const h = cap.header || {}, trips = h.trips;
+  if (!Array.isArray(trips) || sel == null || sel.t_ms == null) return null;
+  const near = x => x && Math.abs(x.t_ms - sel.t_ms) <= 1000;
+  const mine = trips.filter(t => t && t.code === code && typeof t.t_ms === 'number' && near(t));
+  if (mine.length !== 1) return null;
+  const marks = (cap.frames || []).filter(x => x && x.marker && x.marker.code === code && near(x));
+  if (sel.kind !== 'trigger' && marks.length !== 1) return null;
+  const t = mine[0];
+  if (!t.ordinal) return null;
   const ep = (h.episodes || []).find(e => e.code === t.code && e.episode_id === t.episode_id);
   if (!ep || !ep.trips || t.ordinal > ep.trips) return null;
   return { n: t.ordinal, of: ep.trips, first: ep.first_unix || null, captured: ep.captured || [] };
@@ -137,8 +161,9 @@ function validEnvelope(cap, summary) {
   return !!(cap && cap.header && Array.isArray(cap.frames) && cap.id === summary.id
     && cap.header.code === summary.code && cap.header.trip_unix === summary.trip_unix);
 }
-// Register frames relative to the selected trip, plus gaps (gap entries and
-// steps longer than GAP_S between frames).
+// Register frames relative to the selected trip, plus gaps: gap entries, and
+// any step longer than GAP_S between connected frames (a stretch where the
+// heat pump was disconnected is a gap too).
 function decodeFrames(cap, sel) {
   const off = sel.t_ms || 0, frames = [], gaps = [];
   for (const x of cap.frames || []) {
@@ -146,12 +171,17 @@ function decodeFrames(cap, sel) {
     if (Array.isArray(x.regs)) frames.push({ t: (x.t_ms - off) / 1000, mask: x.mask | 0, conn: x.connected !== false && (x.mask | 0) !== 0, base: x.base | 0, regs: x.regs });
     else if (x.gap_ms != null) gaps.push({ start: (x.t_ms - off) / 1000, end: (x.t_ms + x.gap_ms - off) / 1000, reason: x.reason || '' });
   }
-  for (let k = 1; k < frames.length; k++) {
-    const a = frames[k - 1].t, b = frames[k].t;
-    if (b - a > GAP_S && !gaps.some(g => g.start < b && g.end > a)) gaps.push({ start: a, end: b, reason: 'missed' });
+  const conn = frames.filter(x => x.conn);
+  for (let k = 1; k < conn.length; k++) {
+    const a = conn[k - 1].t, b = conn[k].t;
+    if (b - a > GAP_S && !gaps.some(g => g.start <= a + 1 && g.end >= b - 1)) gaps.push({ start: a, end: b, reason: 'missed' });
   }
   gaps.sort((a, b) => a.start - b.start);
   return { frames, gaps };
+}
+// The selected trip has usable readings: a connected frame within GAP_S of it.
+function usableAt(dec) {
+  return dec.frames.some(x => x.conn && Math.abs(x.t) <= GAP_S);
 }
 // The raw value of `addr` in a frame if it is fresh there: its window
 // refreshed in that frame and the unit was connected. Otherwise null.
@@ -162,20 +192,22 @@ function fresh(fr, addr, windows) {
   const v = fr.regs[addr - fr.base];
   return v == null ? null : v;
 }
-// What the capture actually covers around the selected trip. `full` only when
-// the capture closed normally and frames reach the end of the trip's window
-// (allowing for the normal sampling interval).
+// What the capture actually covers around the selected trip, from connected
+// frames only. `full` only when the capture closed normally, connected frames
+// reach both ends of the trip's window (allowing for the normal sampling
+// interval) and no gap longer than GAP_S falls inside what is covered.
 function coverage(dec, cap, summary, sel, cfg) {
-  const h = cap.header || {}, fr = dec.frames;
+  const h = cap.header || {}, fr = dec.frames.filter(x => x.conn);
   const frameMs = (cfg && cfg.frame_ms) || 1000;
   const first = fr.length ? fr[0].t : null, last = fr.length ? fr[fr.length - 1].t : null;
   const post = h.post_s || 0, pre = h.pre_s || 0, tol = (2 * frameMs + 1000) / 1000;
-  const longGaps = dec.gaps.filter(g => g.end - g.start > GAP_S && g.end > -pre && g.start < post);
+  const lo = first == null ? 0 : first, hi = last == null ? 0 : last;
+  const longGaps = dec.gaps.filter(g => g.end - g.start > GAP_S && g.end > lo && g.start < hi);
   const closed = !!(summary && summary.complete && !summary.open && !summary.damaged) && !!cap.end && cap.end.truncated === false;
   const reaches = last != null && last >= post - tol && first != null && first <= Math.min(0, -pre + tol);
   return {
     pre: first == null ? 0 : Math.max(0, Math.round(-first)), post: last == null ? 0 : Math.max(0, Math.floor(last)),
-    want_pre: pre, want_post: post, gaps: longGaps.length, full: closed && reaches && fr.some(x => x.t >= 0),
+    want_pre: pre, want_post: post, gaps: longGaps.length, full: closed && reaches && !longGaps.length && usableAt(dec),
     open: !!(summary && summary.open), cut: !cap.end, reason: cap.end ? cap.end.reason || null : 'interrupted',
     summary: h.kind === 'summary', short: post < 300, kind: h.kind || 'full'
   };
@@ -269,52 +301,66 @@ function regValue(r, raw) {
 
 // ---- what happened (R8) ----
 
-// Facts for the summary, from the events and the samples. Only the row's own
-// `cleared` counts; a restart is the first compressor start after it and
-// before the next trip of the same code, and only inside the logged window.
+// Facts for the summary, from the events and the samples. Only supported
+// observations: compressor state at the trip is from a fresh speed reading
+// (within maxAge s of the trip) or the event log, else unknown (null), never
+// assumed off. Nothing is attributed to this trip past the next appearance of
+// the same code: no stop, clear or restart. A restart counts only after this
+// row's own `cleared`, inside the logged window.
 function story(o) {
   const { fault, trip, events, samples, eventsFrom } = o;
+  const maxAge = o.maxAge == null ? 60 : o.maxAge;
   const ev = (events || []).slice().sort((a, b) => a.timestamp - b.timestamp);
   const covered = t => eventsFrom == null || t >= eventsFrom;
-  let on = null;
-  for (const e of ev) if (e.type === 'compressor_on' && e.timestamp <= trip) on = e;
-  if (on && ev.some(e => e.type === 'compressor_off' && e.timestamp > on.timestamp && e.timestamp < trip)) on = null;
-  const off = ev.find(e => e.type === 'compressor_off' && e.timestamp >= trip && e.timestamp <= trip + 600) || null;
   const nextSame = ev.find(e => e.type === 'error_appeared' && e.fault_code === fault.code && e.timestamp > trip + 1);
-  const cleared = fault.cleared && fault.cleared >= trip && (!nextSame || fault.cleared <= nextSame.timestamp) ? fault.cleared : null;
+  const limit = nextSame ? nextSame.timestamp : Infinity;
+  let on = null, offBefore = null;
+  for (const e of ev) {
+    if (e.timestamp > trip) break;
+    if (e.type === 'compressor_on') { on = e; offBefore = null; }
+    else if (e.type === 'compressor_off') { offBefore = e; on = null; }
+  }
+  const off = ev.find(e => e.type === 'compressor_off' && e.timestamp >= trip && e.timestamp <= trip + 600 && e.timestamp < limit) || null;
+  const cleared = fault.cleared && fault.cleared >= trip && fault.cleared <= limit ? fault.cleared : null;
   let restart = null;
   if (cleared && covered(trip)) {
     const r = ev.find(e => e.type === 'compressor_on' && e.timestamp > cleared);
-    if (r && (!nextSame || r.timestamp < nextSame.timestamp)) restart = r;
+    if (r && r.timestamp < limit) restart = r;
   }
-  const before = (samples || []).filter(s => s.t <= 0);
+  const before = (samples || []).filter(s => s.t <= 0 && s.t >= -maxAge);
   const pick = k => { for (let i = before.length - 1; i >= 0; i--) if (before[i][k] != null) return before[i][k]; return null; };
   const pre = {};
   for (const k of Object.keys(LINES)) pre[k] = pick(k);
   // The aux (EVI) valve: the last move before the trip and its peak in the 5 minutes before.
-  const aux = before.filter(s => s.t > -300 && s.eev2 != null);
+  const aux = (samples || []).filter(s => s.t <= 0 && s.t > -300 && s.eev2 != null);
   let auxT = null;
   for (let i = aux.length - 1; i > 0; i--) if (aux[i].eev2 !== aux[i - 1].eev2) { auxT = aux[i].t; break; }
   const peak = aux.length ? Math.max(...aux.map(s => s.eev2)) : null;
-  const running = !!(on || (pre.hz != null && pre.hz > 0));
+  // The log's state at the trip: a run in progress (true), stopped (false) or unknown.
+  const logged = on && covered(on.timestamp) ? true : offBefore && covered(offBefore.timestamp) ? false : null;
+  let running = pre.hz != null ? pre.hz > 0 : logged;
+  // The reading and the log disagree (a run that was just ending): unknown.
+  if (logged != null && running !== logged) running = null;
   return { on: on && covered(on.timestamp) ? on.timestamp : null, off: off ? off.timestamp : null, cleared,
     restart: restart ? restart.timestamp : null, pre, auxT, auxPeak: peak, running };
 }
 // The "What happened" text. fmt: { T(celsius), hm(unix), dur(seconds) }.
+// Numbers keep their units on the same line (no-break spaces).
 function summary(f, st, trip, fine, fmt) {
   const about = fine ? '' : 'about ';
   const out = [];
-  const air = st.pre.air != null ? ` at ${fmt.T(st.pre.air)} outdoors` : '';
-  if (st.running) {
+  const air = st.pre.air != null ? `at ${fmt.T(st.pre.air)} outdoors` : null;
+  if (st.running === true) {
     const into = st.on != null ? `, ${about}${fmt.dur(trip - st.on)} into a run` : '';
-    out.push(`${f.code} stopped the heat pump at ${fmt.hm(trip)}${into}${air}.`);
-  } else out.push(`${f.code} appeared at ${fmt.hm(trip)}${air}, while the compressor was off.`);
+    out.push(`${f.code} appeared at ${fmt.hm(trip)} while the compressor was running${into}${air ? `, ${air}` : ''}.`);
+  } else if (st.running === false) out.push(`${f.code} appeared at ${fmt.hm(trip)} while the compressor was off${air ? `, ${air}` : ''}.`);
+  else out.push(`${f.code} appeared at ${fmt.hm(trip)}${air ? ` ${air}` : ''}.`);
   if (st.auxT != null && st.auxPeak != null && st.pre.eev2 != null && st.auxPeak > st.pre.eev2) {
-    out.push(`${fine ? fmt.dur(-st.auxT) : `About ${Math.max(1, Math.round(-st.auxT / 60))} min`} before, the aux (EVI) valve had closed from ${st.auxPeak} to ${st.pre.eev2} steps.`);
+    out.push(`${fine ? fmt.dur(-st.auxT) : `About ${Math.max(1, Math.round(-st.auxT / 60))}\u00a0min`} before, the aux EEV (EVI) had closed from ${st.auxPeak} to ${st.pre.eev2}\u00a0steps.`);
   }
   if (st.pre.suc != null && st.pre.dis != null) out.push(`At the trip, suction was ${fmt.T(st.pre.suc)} and discharge ${fmt.T(st.pre.dis)}.`);
   const tail = [];
-  if (st.off != null) tail.push(`the compressor stopped ${fmt.dur(st.off - trip)} later`);
+  if (st.off != null && st.running !== false) tail.push(`the compressor stopped ${fmt.dur(st.off - trip)} later`);
   if (st.cleared != null) tail.push(`the fault cleared after ${fmt.dur(st.cleared - trip)}`);
   if (st.restart != null) tail.push(`the heat pump started again at ${fmt.hm(st.restart)}`);
   if (tail.length) {
@@ -339,7 +385,7 @@ function embedScript(src) {
 }
 
 const api = { S8, WINDOWS, LINES, embedJson, embedScript, rowState, isTrigger, candidates, clockStepBetween, selectTrip, tripPosition,
-  parseCapture, validEnvelope, decodeFrames, fresh, coverage, fineSamples, telemetrySamples, changedRegisters,
+  parseCapture, validEnvelope, decodeFrames, usableAt, fresh, coverage, fineSamples, telemetrySamples, changedRegisters,
   regValue, story, summary };
 if (typeof module === 'object' && module.exports) module.exports = api;
 else root.FaultModel = api;

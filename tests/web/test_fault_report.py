@@ -27,7 +27,7 @@ DOWNLOAD_RE = re.compile(rf"/api/heatpump/fault-captures/{CAP_ID}$")
 HELP = "https://arcticheatpumps.freshdesk.com/support/solutions/articles/60000832840"
 
 
-def _capture(trip: int, code: str = "P06", cut: bool = False):
+def _capture(trip: int, code: str = "P06", cut: float | bool = False):
     """(list page, download body) for one capture whose trigger is `code` at `trip`."""
     raw = (FIXTURES / "hp2_freeze_capture.json").read_text().replace('"freeze_protection"', f'"{code}"')
     cap = json.loads(raw)
@@ -51,7 +51,7 @@ def _capture(trip: int, code: str = "P06", cut: bool = False):
     body = json.dumps(cap, separators=(",", ":"))   # compact, as the controller sends it
     if cut:
         # The stream stopped part-way through the frames.
-        body = body[: int(len(body) * 0.6)]
+        body = body[: int(len(body) * (0.6 if cut is True else cut))]
     return page, body
 
 
@@ -101,11 +101,12 @@ class Stub:
             self.list["captures"][0].update(open=True, complete=False, close_reason=None)
         self.download = None          # override: callable(route) -> None
         self.downloads = 0
+        self.events_override = None   # override: callable(route) -> None
         self.events = _events(capture_trip or history[0]["occurred"]) if history else []
         page.route("**/api/heatpump/errors", lambda r: _json(r, self.errors))
         page.route(LIST_RE, lambda r: _json(r, self.list))
         page.route(DOWNLOAD_RE, self._download)
-        page.route("**/api/events?*", lambda r: _events_route(r, self.events))
+        page.route("**/api/events?*", lambda r: (self.events_override or (lambda r: _events_route(r, self.events)))(r))
 
     def _download(self, route):
         self.downloads += 1
@@ -148,7 +149,7 @@ class TestFaultRows:
         p06, e19, e50 = _row(dashboard_page, "P06"), _row(dashboard_page, "E19"), _row(dashboard_page, "E50")
         expect(p06.locator(".rep-btn")).to_have_text("Fault report")
         expect(p06.locator(".rep-note")).to_have_text("Second-by-second data")
-        expect(p06.locator(".raw-link")).to_have_text("Raw capture (JSON)")
+        expect(p06.locator(".raw-link")).to_have_text("Raw data (JSON)")
         expect(e19.locator(".rep-note")).to_have_text("30-second history only")
         expect(e19.locator(".raw-link")).to_have_count(0)
         # Older than the controller's own history: no report, no chart link.
@@ -161,7 +162,7 @@ class TestFaultRows:
         now = int(time.time())
         stub = Stub(dashboard_page, [], active=[_fault("P06", now - 60, active=True)], capture_trip=now - 60, open_=True)
         stub.open_faults()
-        note = dashboard_page.locator('.fault-active[data-fault="P06"] .rep-ready')
+        note = dashboard_page.locator('.fault-active[data-fault="P06"] .rep-note')
         expect(note).to_contain_text("Fault report ready at about")
         expect(note).to_contain_text("once the 5 minutes after the fault are recorded")
 
@@ -194,25 +195,44 @@ class TestFaultRows:
         stub.open_faults()
         with dashboard_page.expect_popup() as info:
             _row(dashboard_page, "P06").locator(".rep-btn").click()
-        expect(_row(dashboard_page, "P06").locator(".f-msg.warn")).to_contain_text("Controller busy. Trying again in")
+        # While waiting, the countdown replaces the progress line (no spinner, no step).
+        busy = _row(dashboard_page, "P06").locator(".rep-busy")
+        expect(busy).to_contain_text("Controller busy. Trying again in")
+        expect(busy.locator(".spinner-inline")).to_have_count(0)
+        expect(_row(dashboard_page, "P06").locator(".f-msg.warn")).to_have_count(0)
         report = info.value
         report.wait_for_url(re.compile(r"^blob:"), timeout=60000)
         expect(report.locator("#fine")).to_be_visible()
         assert stub.downloads == 2
 
-    def test_retries_are_bounded_and_the_error_stays_in_the_row(self, dashboard_page: Page, trip):
+    def test_busy_capture_is_retried_three_times_then_falls_back(self, dashboard_page: Page, trip):
         stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
         stub.download = lambda r: _json(r, {"error": "busy"}, 503, {"Retry-After": "1"})
+        stub.open_faults()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        expect(report.locator("#fine")).to_have_count(0)
+        expect(_row(dashboard_page, "P06").locator(".f-msg.warn")).to_have_text(re.compile(
+            r"Report opened with 30-second history only: the controller was busy\."))
+        assert stub.downloads == 4, "one try and three retries"
+
+    def test_retries_are_bounded_and_the_error_stays_in_the_row(self, dashboard_page: Page, trip):
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        calls = []
+
+        def busy(route):
+            calls.append(route.request.url)
+            _json(route, {"error": "busy"}, 503, {"Retry-After": "1"})
+        stub.events_override = busy
         stub.open_faults()
         with dashboard_page.expect_popup() as info:
             _row(dashboard_page, "P06").locator(".rep-btn").click()
         msg = _row(dashboard_page, "P06").locator(".f-msg.bad")
         expect(msg).to_have_text(re.compile(r"Couldn't generate the report: the controller is busy\. Try again in a minute\."),
                                  timeout=30000)
-        assert stub.downloads == 4, "one try and three retries"
+        assert len(calls) == 4, "one try and three retries"
         assert info.value.is_closed(), "the placeholder tab is closed on failure"
         # Try again, then Dismiss clears the message.
-        stub.download = None
+        stub.events_override = None
         with dashboard_page.expect_popup() as again:
             msg.get_by_role("button", name="Try again").click()
         again.value.wait_for_url(re.compile(r"^blob:"), timeout=60000)
@@ -220,7 +240,7 @@ class TestFaultRows:
 
     def test_dismiss_clears_an_error(self, dashboard_page: Page, trip):
         stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
-        stub.download = lambda r: _json(r, {"error": "boom"}, 500)
+        stub.events_override = lambda r: _json(r, {"error": "boom"}, 500)
         stub.open_faults()
         with dashboard_page.expect_popup():
             _row(dashboard_page, "P06").locator(".rep-btn").click()
@@ -246,7 +266,7 @@ class TestFaultRows:
         row = _row(dashboard_page, "P06")
         row.locator(".raw-link").click()
         msg = row.locator(".f-msg.bad")
-        expect(msg).to_contain_text("Couldn't download the raw capture")
+        expect(msg).to_contain_text("Couldn't download the raw data")
         stub.download = None
         with dashboard_page.expect_download() as dl:
             msg.get_by_role("button", name="Try again").click()
@@ -263,6 +283,156 @@ class TestFaultRows:
         expect(row.locator(".raw-link")).to_be_hidden()
         assert dashboard_page.evaluate("document.documentElement.scrollWidth") <= 390
 
+    def test_unavailable_capture_store_is_final_and_says_why(self, dashboard_page: Page, trip):
+        """A 503 without Retry-After is not retried: the report uses the history."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.download = lambda r: _json(r, {"available": False, "reason": "partition_table"}, 503)
+        stub.open_faults()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        expect(report.locator(".cov.warn").first).to_contain_text("No second-by-second data for this trip.")
+        expect(_row(dashboard_page, "P06").locator(".f-msg.warn")).to_have_text(re.compile(
+            r"Report opened with 30-second history only: second-by-second data isn't available on this controller\."))
+        assert stub.downloads == 1
+
+    def test_cut_before_the_trip_falls_back_with_a_warning(self, dashboard_page: Page, trip):
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip, cut=0.15)
+        stub.open_faults()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        expect(report.locator("#fine")).to_have_count(0)
+        expect(_row(dashboard_page, "P06").locator(".f-msg.warn")).to_contain_text(
+            "Report opened with 30-second history only: the second-by-second download didn't finish.")
+        # A cut download may work next time: the row still offers the capture.
+        expect(_row(dashboard_page, "P06").locator(".rep-note")).to_have_text("Second-by-second data")
+
+    def test_steady_trickle_is_cut_at_the_download_limit(self, dashboard_page: Page, trip):
+        """A download that keeps sending a byte at a time ends at the overall limit."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.open_faults()
+        dashboard_page.evaluate("""([body, id]) => {
+          window.__frTest = { download: 3000 };
+          const real = window.fetch;
+          window.fetch = (url, opt) => {
+            if (!String(url).endsWith('/fault-captures/' + id)) return real(url, opt);
+            const enc = new TextEncoder();
+            const stream = new ReadableStream({ start(c) {
+              c.enqueue(enc.encode(body.slice(0, Math.floor(body.length * 0.7))));
+              const t = setInterval(() => c.enqueue(enc.encode(' ')), 100);
+              opt.signal.addEventListener('abort', () => { clearInterval(t); c.error(new DOMException('aborted', 'AbortError')); });
+            } });
+            return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } }));
+          };
+        }""", [stub.body, CAP_ID])
+        start = time.monotonic()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        assert time.monotonic() - start < 30
+        expect(report.locator("#fine")).to_be_visible()
+        warn = _row(dashboard_page, "P06").locator(".f-msg.warn")
+        expect(warn).to_have_text(re.compile(r"Report opened, but part of the second-by-second data is missing\."))
+        expect(warn).not_to_contain_text("busy")
+
+    def test_unresolved_competing_candidate_falls_back(self, dashboard_page: Page, trip):
+        """A second file that may hold the trip but can't be read: no guessing."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        other = json.loads(json.dumps(stub.list["captures"][0]))
+        other.update(id=CAP_ID + 1, trip_unix=trip - 200, code="E49")
+        other["groups"] = [{"code": "E49", "episode_id": 3, "first_unix": trip - 200, "role": "onset", "legacy": False,
+                            "captured": [1], "ledger": None},
+                           {"code": "P06", "episode_id": 4, "first_unix": trip - 100, "role": "onset", "legacy": False,
+                            "captured": [1], "ledger": None}]
+        stub.list["captures"].append(other)
+        stub.list["total"] = 2
+        dashboard_page.route(re.compile(rf"/api/heatpump/fault-captures/{CAP_ID + 1}$"),
+                             lambda r: _json(r, {"error": "busy"}, 503, {"Retry-After": "1"}))
+        stub.open_faults()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        expect(report.locator("#fine")).to_have_count(0)
+        expect(_row(dashboard_page, "P06").locator(".f-msg.warn")).to_contain_text(
+            "Report opened with 30-second history only: the controller was busy.")
+
+    def test_replaced_capture_drops_the_label_and_raw_link(self, dashboard_page: Page, trip):
+        """Rolling replacement: once the capture is gone from the list, the row
+        stops claiming second-by-second data."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.open_faults()
+        row = _row(dashboard_page, "P06")
+        _open_report(dashboard_page, row).close()
+        expect(row.locator(".rep-note")).to_have_text("Second-by-second data")
+        newer = json.loads(json.dumps(stub.list["captures"][0]))
+        newer.update(id=CAP_ID + 5, trip_unix=trip + 3000, code="E49", groups=[])
+        stub.list["captures"] = [newer]
+        dashboard_page.evaluate("frLoadList(true).then(() => render())")
+        expect(row.locator(".rep-note")).to_have_text("30-second history only")
+        expect(row.locator(".raw-link")).to_have_count(0)
+
+    def test_raw_data_rejects_an_incomplete_body(self, dashboard_page: Page, trip):
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.download = lambda r: r.fulfill(status=200, content_type="application/json", body=stub.body[:5000])
+        stub.open_faults()
+        row = _row(dashboard_page, "P06")
+        row.locator(".raw-link").click()
+        expect(row.locator(".f-msg.bad")).to_have_text(re.compile(r"Couldn't download the raw data: the download didn't finish\."))
+        cap = json.loads(stub.body)
+        cap["end"] = {"frames": 10, "truncated": True, "reason": "preempted"}
+        stub.download = lambda r: _json(r, cap)
+        row.locator(".f-msg.bad").get_by_role("button", name="Try again").click()
+        expect(row.locator(".f-msg.bad")).to_have_text(re.compile(r"Couldn't download the raw data: the controller is busy\."))
+
+
+class TestFaultWhilePageOpen:
+    """A fault that starts, closes its capture or clears while the Faults page
+    is showing is noticed without a reload (the list re-polls)."""
+
+    def _stub(self, page):
+        stub = Stub(page, [])
+        page.add_init_script("window.__frTest = { poll: 2000 }")
+        return stub
+
+    def _set(self, stub, trip, *, active, open_):
+        page, body = _capture(trip)
+        if open_:
+            page["captures"][0].update(open=True, complete=False, close_reason=None)
+        stub.list, stub.body = page, body
+        f = _fault("P06", trip, None if active else trip + 90, active=active)
+        stub.errors = _errors([] if active else [f], [f] if active else [])
+        stub.events = _events(trip)
+
+    def test_active_fault_card_gets_the_report_when_the_capture_closes(self, dashboard_page: Page):
+        stub = self._stub(dashboard_page)
+        stub.open_faults()
+        trip = int(time.time()) - 400       # the 5 minutes after it are already past
+        self._set(stub, trip, active=True, open_=True)
+        card = dashboard_page.locator('.fault-active[data-fault="P06"]')
+        expect(card.locator(".rep-note")).to_contain_text("Fault report not ready yet", timeout=30000)
+        self._set(stub, trip, active=True, open_=False)
+        expect(card.locator(".rep-btn")).to_be_visible(timeout=30000)
+        expect(card.locator(".rep-note")).to_have_text("Second-by-second data")
+        report = _open_report(dashboard_page, card)
+        expect(report.locator("#fine")).to_be_visible()
+
+    def test_fault_that_clears_early_gets_its_report_in_the_row(self, dashboard_page: Page):
+        stub = self._stub(dashboard_page)
+        stub.open_faults()
+        trip = int(time.time()) - 60
+        self._set(stub, trip, active=True, open_=True)
+        card = dashboard_page.locator('.fault-active[data-fault="P06"]')
+        expect(card.locator(".rep-note")).to_contain_text("Fault report ready at about", timeout=30000)
+        self._set(stub, trip, active=False, open_=True)
+        row = _row(dashboard_page, "P06")
+        expect(row.locator(".rep-note")).to_contain_text("Fault report ready at about", timeout=30000)
+        self._set(stub, trip, active=False, open_=False)
+        expect(row.locator(".rep-btn")).to_be_visible(timeout=30000)
+        expect(row.locator(".rep-note")).to_have_text("Second-by-second data")
+
+    def test_active_fault_without_a_capture_offers_a_report(self, dashboard_page: Page):
+        stub = self._stub(dashboard_page)
+        stub.open_faults()
+        trip = int(time.time()) - 120
+        self._set(stub, trip, active=True, open_=False)
+        stub.list = {"available": True, "captures": [], "total": 0, "offset": 0, "config": {}}
+        card = dashboard_page.locator('.fault-active[data-fault="P06"]')
+        expect(card.locator(".rep-note")).to_have_text("30-second history only", timeout=30000)
+        report = _open_report(dashboard_page, card)
+        expect(report.locator(".cov.warn").first).to_contain_text("No second-by-second data for this trip.")
 
 def test_touch_targets_are_44px(dashboard_page, browser, base_url, trip):
     # A touch device needs its own context; it reuses dashboard_page's session.
@@ -325,19 +495,52 @@ class TestReport:
         expect(report.locator("table.ev")).to_be_visible()
         expect(report.locator("h2", has_text="Registers that changed")).to_be_visible()
         assert report.title().startswith("Fault report: (P06)")
-        # No network: the CSP blocks requests, and the page made none.
-        blocked = report.evaluate("() => fetch('/api/status').then(() => 'sent', () => 'blocked')")
-        assert blocked == "blocked"
         assert report.evaluate("performance.getEntriesByType('resource').length") == 0
         # Nothing reaches back to the dashboard.
         assert report.evaluate("window.opener") is None
 
+    def test_report_page_cannot_reach_the_controller(self, dashboard_page: Page, trip):
+        """Every way out (fetch, WebSocket, beacon, form post, image) at the
+        controller's absolute URL is blocked by the CSP and sends nothing."""
+        stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120)], capture_trip=trip)
+        stub.open_faults()
+        report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
+        sent = []
+        report.on("request", lambda r: sent.append(r.url))
+        origin = dashboard_page.evaluate("location.origin")
+        got = report.evaluate("""async (o) => {
+          window.__v = [];
+          document.addEventListener('securitypolicyviolation', e => window.__v.push(e.effectiveDirective));
+          const f = await fetch(o + '/api/status').then(() => 'sent', () => 'blocked');
+          try { new WebSocket(o.replace(/^http/, 'ws') + '/ws'); } catch (e) { /* blocked */ }
+          try { navigator.sendBeacon(o + '/api/status', 'x'); } catch (e) { /* blocked */ }
+          const img = new Image(); img.src = o + '/favicon.ico';
+          const form = document.createElement('form'); form.method = 'post'; form.action = o + '/api/test/reset';
+          document.body.append(form); try { form.submit(); } catch (e) { /* blocked */ }
+          return f;
+        }""", origin)
+        assert got == "blocked"
+        report.wait_for_function("window.__v.includes('connect-src') && window.__v.includes('img-src') && window.__v.includes('form-action')")
+        assert [u for u in sent if not u.startswith(("blob:", "data:"))] == []
+
     def test_fault_text_cannot_inject_markup(self, dashboard_page: Page, trip):
+        """Text from the fault, the events and the register catalog all go in as text."""
         evil = '</script><img src=x onerror="window.__pwned=1"><!--'
         stub = Stub(dashboard_page, [_fault("P06", trip, trip + 120, name=evil)], capture_trip=trip)
+        for e in stub.events:
+            if "fault_label" in e:
+                e["fault_label"] = evil
+
+        def catalog(route):
+            c = route.fetch().json()
+            for r in c.get("registers", []):
+                r["name"] = evil
+            _json(route, c)
+        dashboard_page.route("**/api/heatpump/catalog", catalog)
         stub.open_faults()
         report = _open_report(dashboard_page, _row(dashboard_page, "P06"))
         expect(report.locator("h1")).to_contain_text(evil)
+        expect(report.locator("table.regs")).to_contain_text(evil)
         assert report.evaluate("window.__pwned") is None
         assert report.locator('img[src="x"]').count() == 0
 
@@ -364,10 +567,15 @@ class TestReport:
         html = saved.read_text()
         assert "Content-Security-Policy" in html and 'nonce=""' not in html
         offline = dashboard_page.context.new_page()
+        requests_made = []
+        offline.on("request", lambda r: requests_made.append(r.url))
         try:
             offline.goto(saved.as_uri())
             expect(offline.locator("h1")).to_contain_text("P06")
             expect(offline.locator("#fine svg").first).to_be_visible()
+            offline.mouse.move(400, 900)
+            # The saved file loads itself and nothing else.
+            assert requests_made == [saved.as_uri()], requests_made
         finally:
             offline.close()
 
@@ -400,19 +608,32 @@ class TestReport:
         report.emulate_media(media="print")
         expect(report.locator("button.save")).to_be_hidden()
         expect(report.locator("#fine .tschart-card")).to_be_hidden()
-        assert report.evaluate("getComputedStyle(document.getElementById('p2')).breakBefore") == "page"
         # Drawn at the paper's width (190 mm), not the screen's.
         assert report.evaluate("document.querySelector('#fine svg').getBoundingClientRect().width") <= 720
-        # The 1 Hz chart and its note fit on page 1 under the tiles (printable height in CSS px).
+        # The 1 Hz chart and its note fit on page 1 under the tiles (printable
+        # height in CSS px), or the chart starts page 2 at full height and the
+        # 30-minute chart follows it there.
         printable = {"A4": 1024, "Letter": 958}[fmt]
         bottom = report.evaluate("(() => { const r = document.getElementById('fine').nextElementSibling"
                                  ".getBoundingClientRect(); return r.bottom + scrollY; })()")
-        assert bottom < printable - 10, bottom
-        # Short print panes keep sane axis labels.
+        brk = report.evaluate("getComputedStyle(document.getElementById('fine').parentNode).breakBefore")
+        if brk == "page":
+            assert report.evaluate("document.getElementById('fine').getBoundingClientRect().height") == 600
+            assert report.evaluate("getComputedStyle(document.getElementById('p2')).breakBefore") != "page"
+        else:
+            assert bottom < printable - 10, bottom
+            assert report.evaluate("getComputedStyle(document.getElementById('p2')).breakBefore") == "page"
+        # Tall enough to read (UX7), and still sane axis labels.
+        assert report.evaluate("document.getElementById('fine').getBoundingClientRect().height") >= 420
         labels = report.locator("#fine svg text").all_text_contents()
         assert labels and max(len(t) for t in labels) <= 8, labels
         # Sort headers keep their labels on pages where the header repeats.
         expect(report.locator("table.regs th .print-only").first).to_be_visible()
+        # The register table stays inside the 190 mm text width.
+        widths = report.evaluate("(() => { const p = document.querySelector('.page').getBoundingClientRect(),"
+                                 " t = document.querySelector('table.regs').getBoundingClientRect();"
+                                 " return [t.right, p.right]; })()")
+        assert widths[0] <= widths[1] + 1, widths
         pdf = report.pdf(format=fmt, print_background=True)
         pages = len(re.findall(rb"/Type\s*/Page[^s]", pdf))
         assert 2 <= pages <= 6, pages
@@ -422,26 +643,52 @@ class TestReport:
 
 
 def test_real_injected_p06_gets_a_report(dashboard_page: Page, base_url: str):
-    """A real P06 in demo mode, built from the device's own data."""
+    """A real P06 in demo mode, built from the device's own data. On a unit
+    that can capture (the CI bench) the capture windows are shrunk so the
+    trip's file closes in seconds and the report must use it; on the legacy
+    partition table the row says 30-second history only."""
     key = {"X-API-Key": os.environ["ARCTIC_API_KEY"]} if os.environ.get("ARCTIC_API_KEY") else {}
 
-    def demo(body):
-        r = requests.patch(f"{base_url}/api/heatpump/demo", json=body, headers=key, timeout=10, verify=False)
-        assert r.status_code == 200, r.text
+    def call(method, path, body=None, timeout=10):
+        r = requests.request(method, f"{base_url}{path}", json=body, headers=key, timeout=timeout, verify=False)
+        assert r.status_code == 200, f"{method} {path}: {r.status_code} {r.text[:200]}"
+        return r.json() if r.content else None
 
+    capture = call("GET", "/api/info")["fault_capture"]["available"]
+    if capture:
+        # End any episode left by an earlier test, then use short windows.
+        call("POST", "/api/test/fault-capture-config",
+             {"settle": True, "close_grace_ms": 0, "pre_s": 5, "post_s": 8, "keyframe_s": 4, "quiet_s": 1},
+             timeout=40)
     dashboard_page.evaluate("location.hash = '#/faults'")
     dashboard_page.reload()
     try:
-        demo({"fault:P06": 1})
+        call("PATCH", "/api/heatpump/demo", {"fault:P06": 1})
         expect(dashboard_page.locator('.fault-active[data-fault="P06"]')).to_be_visible(timeout=20000)
+        if capture:
+            # The row notices the capture closing by itself (re-poll).
+            dashboard_page.evaluate("window.__frTest = { poll: 2000 }")
+            card = dashboard_page.locator('.fault-active[data-fault="P06"]')
+            expect(card.locator(".rep-note")).to_have_text("Second-by-second data", timeout=45000)
     finally:
-        demo({"clear_faults": True})
-    expect(dashboard_page.locator(".fault-active")).to_have_count(0, timeout=20000)
-    row = _row(dashboard_page, "P06").first
-    expect(row.locator(".rep-btn")).to_be_visible(timeout=20000)
-    expect(row.locator(".rep-note")).to_have_text(re.compile(r"Second-by-second data|30-second history only"))
-    report = _open_report(dashboard_page, row)
-    expect(report.locator("h1")).to_contain_text("P06")
-    expect(report.locator(".demo")).to_have_text("Demo data")
-    expect(report.locator("#lead svg").first).to_be_visible()
-    expect(report.locator("table.ev")).to_contain_text("P06")
+        call("PATCH", "/api/heatpump/demo", {"clear_faults": True})
+    try:
+        expect(dashboard_page.locator(".fault-active")).to_have_count(0, timeout=20000)
+        row = _row(dashboard_page, "P06").first
+        expect(row.locator(".rep-btn")).to_be_visible(timeout=20000)
+        expect(row.locator(".rep-note")).to_have_text(
+            "Second-by-second data" if capture else "30-second history only", timeout=30000)
+        report = _open_report(dashboard_page, row)
+        expect(report.locator("h1")).to_contain_text("P06")
+        expect(report.locator(".demo")).to_have_text("Demo data")
+        expect(report.locator("#lead svg").first).to_be_visible()
+        expect(report.locator("table.ev")).to_contain_text("P06")
+        if capture:
+            expect(report.locator("#fine svg").first).to_be_visible()
+            expect(report.locator("table.regs tbody tr").first).to_be_visible()
+            expect(_row(dashboard_page, "P06").first.locator(".f-msg.warn")).to_have_count(0)
+        else:
+            expect(report.locator(".cov.warn").first).to_contain_text("No second-by-second data")
+    finally:
+        if capture:
+            call("POST", "/api/test/fault-capture-config", {"reset": True})

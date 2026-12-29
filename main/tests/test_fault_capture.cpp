@@ -778,6 +778,25 @@ void test_same_code_extends_other_code_marks() {
     CHECK(d.last_t >= 78 * 1000 && d.last_t <= 81 * 1000);
     // The marker code has the file too, so it is that code's newest.
     CHECK(f.newest);
+    // #454: each trip record keeps its own trip time (what the download's
+    // header.trips[].t_ms reports), not its slot number: tags and ledgers
+    // take slots too, so slot order is not marker order.
+    std::vector<std::pair<uint8_t, int64_t>> trips;
+    for (uint32_t s = 0; s < f.nrecords && s < kMaxTripRecords; ++s) {
+        if (f.rec_grp[s] >= f.ngroups || f.rec_ord[s] == kOrdinalUnknown) continue;
+        const int64_t t_rel = (int64_t)(f.base_mono + f.rec_off[s]) - (int64_t)f.trip_mono;
+        trips.push_back({f.groups[f.rec_grp[s]].code, t_rel});
+    }
+    std::sort(trips.begin(), trips.end(),
+              [](const std::pair<uint8_t, int64_t>& a, const std::pair<uint8_t, int64_t>& b) {
+                  return a.second < b.second;
+              });
+    CHECK(trips.size() == 3);
+    if (trips.size() == 3) {
+        CHECK(trips[0].first == 6 && trips[0].second == 0);
+        CHECK(trips[1].first == 6 && trips[1].second >= 14000 && trips[1].second <= 16000);
+        CHECK(trips[2].first == 9 && trips[2].second >= 19000 && trips[2].second <= 21000);
+    }
 }
 
 void test_extension_is_capped() {
@@ -1673,6 +1692,13 @@ const FileSummary* file_with_ord(const std::vector<FileSummary>& v, uint8_t code
         }
     }
     return nullptr;
+}
+
+// file_with_ord(rig.files(), ...): keep the temporary alive, as find() does.
+const FileSummary* file_with_ord(std::vector<FileSummary>&& v, uint8_t code, uint16_t ord) {
+    static thread_local std::vector<FileSummary> kept;
+    kept = std::move(v);
+    return file_with_ord(static_cast<const std::vector<FileSummary>&>(kept), code, ord);
 }
 
 size_t count_deletes(const TestEnv& env, uint8_t why) {

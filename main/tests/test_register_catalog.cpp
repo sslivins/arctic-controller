@@ -81,7 +81,7 @@ void test_json_shape()
     CHECK(s.rfind("{\"fields\":{\"temperatures.tank\":{\"code\":\"o1\",\"unit\":\"C\",\"min\":-128,\"max\":127},", 0) == 0);
     CHECK(s.find("\"readings.power_consumption\":{\"code\":\"A9\",\"unit\":\"W\"") != std::string::npos);
     CHECK(s.find("\"registers\":[{\"addr\":") != std::string::npos);
-    CHECK(s.find("{\"addr\":44,\"scale\":1,\"signed\":true,\"name\":\"Suction Temp\",\"code\":\"A3\",\"unit\":\"\xC2\xB0" "C\"}") !=
+    CHECK(s.find("{\"addr\":44,\"scale\":1,\"signed\":true,\"name\":\"Suction\",\"code\":\"A3\",\"unit\":\"\xC2\xB0" "C\"}") !=
           std::string::npos);
     CHECK(s.find("\"windows\":[{\"bit\":1,\"base\":0,\"count\":50},{\"bit\":0,\"base\":50,\"count\":58}]}") !=
           std::string::npos);

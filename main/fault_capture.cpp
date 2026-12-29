@@ -155,6 +155,7 @@ struct Download {
     fault_capture::StopFn stop;   // the caller's stop predicate (may be null)
     void* stop_ctx;
     fc::Descriptor desc;
+    fc::FileSummary sum;       // kOpDesc scratch (PSRAM, not the writer's 4 KiB stack)
 };
 
 // The list/info snapshot: published by the writer, read under a short lock.
@@ -435,8 +436,7 @@ void serve_requests() {
                 s_dl->begin_ok = s_store->dl_begin(s_dl->id, &s_dl->walk);
                 break;
             case kOpDesc: {
-                fc::FileSummary sum;
-                s_dl->desc_ok = s_store->summary(s_dl->id, &sum, &s_dl->desc);
+                s_dl->desc_ok = s_store->summary(s_dl->id, &s_dl->sum, &s_dl->desc);
                 break;
             }
             default:

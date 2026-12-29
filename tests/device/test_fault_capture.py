@@ -13,8 +13,12 @@ policy (#449) and power-loss behaviour are covered natively in
 main/tests/test_fault_capture.cpp.
 """
 
+import json
 import os
+import socket
+import ssl
 import time
+from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -214,7 +218,15 @@ def test_trip_is_recorded_before_and_after(device: DeviceClient, capture_on):
     for f in frames:
         assert f["count"] == len(f["regs"]) > 0
         assert isinstance(f["base"], int) and isinstance(f["mask"], int)
-
+    # #454: every trip in the file, at its offset from the file's trip, with
+    # its episode and the trip number inside that episode.
+    trips = hdr["trips"]
+    assert trips and trips[0]["t_ms"] == 0 and trips[0]["code"] == "P06", trips
+    for tr in trips:
+        assert set(tr) >= {"t_ms", "code", "episode_id", "ordinal"}, tr
+        assert isinstance(tr["t_ms"], int) and tr["ordinal"] >= 1
+    marks = sorted(m["t_ms"] for m in markers)
+    assert sorted(tr["t_ms"] for tr in trips) == marks, (trips, markers)
 
 def test_repeat_trip_within_post_window_extends(device: DeviceClient, capture_on):
     _config(device, pre_s=3, post_s=10, keyframe_s=4, close_grace_ms=0, quiet_s=1)
@@ -524,3 +536,124 @@ def test_pseudo_codes_log_no_user_event(device: DeviceClient, capture_on):
         _set_register(device, 36, reg36 & ~1)
     assert trips("lockout_set") == 3 and trips("lockout_cleared") == 3
     assert _pseudo_events(device) == []
+
+
+def _raw_get(device: DeviceClient, path: str, rcvbuf: int = 4096) -> socket.socket:
+    """A GET on its own socket with a small receive window, so the test
+    decides when the server can send more."""
+    u = urlparse(device.base_url)
+    https = u.scheme == "https"
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    s.settimeout(15)
+    s.connect((u.hostname, u.port or (443 if https else 80)))
+    if https:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s, server_hostname=u.hostname)
+    key = device.session.headers.get("X-API-Key", "")
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: {u.hostname}\r\nX-API-Key: {key}\r\n"
+              f"Connection: close\r\n\r\n".encode())
+    return s
+
+
+def _drain(s: socket.socket, buf: bytes, timeout: float) -> bytes:
+    """Read to EOF (or `timeout` with no data, which fails the caller)."""
+    s.settimeout(timeout)
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            return buf
+        buf += chunk
+
+
+def _body(raw: bytes) -> bytes:
+    """The chunked body as far as it goes (a cut stream just stops)."""
+    head, _, rest = raw.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200"), head[:80]
+    if b"chunked" not in head.lower():
+        return rest
+    out = b""
+    while rest:
+        line, sep, rest = rest.partition(b"\r\n")
+        if not sep:
+            break
+        n = int(line.split(b";")[0] or b"0", 16)
+        if n == 0:
+            break
+        out += rest[:n]
+        rest = rest[n + 2:]
+    return out
+
+
+def test_screenshot_during_a_download_preempts_it(device: DeviceClient, capture_on):
+    """#454 R6: a screenshot asked for while a capture download is in flight
+    (the client has stopped reading, so the worker is blocked mid-stream)
+    is answered promptly, and the download then ends early and says so,
+    preempted, or is cut mid-frame. A download that finishes whole means the
+    two never overlapped, and fails the test."""
+    _settle(device, pre_s=20, post_s=20, keyframe_s=4, quiet_s=1)
+    before = {c["id"] for c in _list(device)["captures"]}
+    cap = _p06_trip(device, before)
+    assert cap["bytes"] > 64 * 1024, f"capture too small to stall the stream: {cap}"
+
+    shot = f"{device.base_url}/api/screenshot?format=jpeg"
+    t0 = time.monotonic()
+    assert device.session.get(shot, timeout=30).status_code == 200
+    alone = time.monotonic() - t0
+    s = _raw_get(device, f"{BASE}/{cap['id']}")
+    try:
+        got = b""
+        while b'"regs"' not in got:
+            chunk = s.recv(4096)
+            assert chunk, f"download ended before the first frame: {got[:300]!r}"
+            got += chunk
+        # Stop reading: the server's send blocks once the windows fill.
+        # It waits at most a few seconds for the download to give way.
+        t0 = time.monotonic()
+        r = device.session.get(shot, timeout=alone + 8)
+        took = time.monotonic() - t0
+        assert r.status_code == 200 and took < alone + 8.0, (r.status_code, took, alone)
+        assert r.content[:2] == b"\xff\xd8", r.content[:8]
+        got = _drain(s, got, 30)
+    finally:
+        s.close()
+    body = _body(got)
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return   # cut mid-frame: the server closed it
+    assert doc["end"]["truncated"] is True, doc["end"]
+    assert doc["end"]["reason"] == "preempted", doc["end"]
+
+
+def test_stalled_catalog_reader_does_not_hold_the_server(device: DeviceClient):
+    """#454 R9: the catalog is sent on the server thread, so a client that
+    stops reading must not stall other requests, and the server gives up on
+    it after its 3 s budget."""
+    s = _raw_get(device, "/api/heatpump/catalog", rcvbuf=2048)
+    try:
+        t0 = time.monotonic()
+        polls: list = []
+
+        def status_ok():
+            t = time.monotonic()
+            r = device.session.get(f"{device.base_url}/api/status", timeout=4)
+            polls.append(time.monotonic() - t)
+            assert r.status_code == 200, r.status_code
+            return time.monotonic() - t0 > 5.0   # past the 3 s budget and some grace
+
+        device.wait_until("status answered while the catalog stalls", status_ok, timeout=20.0, poll=0.5)
+        assert max(polls) < 4.0, polls
+        # The server has given up by now: what is left drains and ends at once.
+        t = time.monotonic()
+        got = _drain(s, b"", 5)
+        assert time.monotonic() - t < 3.0
+    finally:
+        s.close()
+    body = _body(got)
+    full = device.session.get(f"{device.base_url}/api/heatpump/catalog", timeout=device.timeout)
+    assert full.status_code == 200
+    if len(full.content) > 16 * 1024:
+        assert len(body) < len(full.content), "the stalled catalog should have been cut"

@@ -5255,18 +5255,19 @@ paths:
                         type: array
                         description: >-
                           Best effort, added in 3.18.0: the trip number of this
-                          file's trip records, in record order. `record` r is
-                          the r-th marker frame (trigger, extend, marker or
-                          suppressed) in `frames`. Only records whose episode
-                          and trip number are known are listed, so the list
-                          need not line up one-to-one with the markers: a
-                          client shows a trip number only when the entry's
-                          `code` matches the marker at `record`.
+                          file's trip records, each with its own trip time
+                          `t_ms` on the same clock as `frames[].t_ms` (0 = the
+                          trigger). Only records whose episode and trip number
+                          are known are listed, so the list need not cover
+                          every marker and is in no particular order. A client
+                          binds an entry to a marker only by `code` and time
+                          (within a second) and shows no trip number for a
+                          marker with no such entry, or with more than one.
                         items:
                           type: object
-                          required: [record, code, episode_id, ordinal]
+                          required: [t_ms, code, episode_id, ordinal]
                           properties:
-                            record: {type: integer, minimum: 0}
+                            t_ms: {type: integer, description: 'Trip time in milliseconds relative to the trigger.'}
                             code: {type: string}
                             episode_id: {type: integer, minimum: 0}
                             ordinal: {type: integer, minimum: 1, description: 'Trip number within the episode (1 = first).'}

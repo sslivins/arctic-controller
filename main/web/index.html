@@ -739,15 +739,16 @@
     .rep-meta { display: inline-flex; align-items: center; gap: 4px 18px; flex-wrap: wrap; }
     .rep-btn { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
     .rep-btn svg { width: 16px; height: 16px; fill: currentColor; flex: none; }
-    .rep-btn:disabled, .raw-link:disabled { color: var(--cp-text-muted); cursor: not-allowed; text-decoration: none; }
+    .rep-btn:disabled, .raw-link:disabled, .rep-btn:disabled:hover, .raw-link:disabled:hover { color: var(--cp-text-muted); font-weight: 400; cursor: not-allowed; text-decoration: none; opacity: 1; }
     .rep-note { color: var(--cp-text-muted); font-size: 13px; }
     .rep-note .dl { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; background: var(--cp-link); }
     .rep-note.coarse .dl { background: transparent; border: 1.5px solid var(--cp-text-muted); }
+    .rep-note.maybe .dl { background: transparent; border: 1.5px solid var(--cp-link); }
     .raw-link { color: var(--cp-text-muted); font-size: 13px; text-underline-offset: 2px; }
-    .raw-link:hover { color: var(--cp-text); }
+    .raw-link:not(:disabled):hover { color: var(--cp-text); }
     .rep-busy { display: inline-flex; align-items: center; gap: 8px; color: var(--cp-text); font-size: 14px; font-weight: 600; }
     .rep-busy .step { color: var(--cp-text-muted); font-weight: 400; }
-    .rep-ready { margin: 6px 0 0; font-size: 14px; }
+    .rep-active { display: flex; flex-wrap: wrap; align-items: center; margin-top: 6px; }
     .f-msg:empty { display: none; }
     .f-msg { margin-top: 4px; padding: 8px 12px; border-radius: 10px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; }
     .f-msg.bad { color: var(--cp-danger); background: color-mix(in srgb, var(--cp-danger) 8%, transparent); }
@@ -2352,12 +2353,8 @@
       const desc = f.description && f.description !== f.name ? `<p class="hist-muted">${esc(f.description)}</p>` : "";
       return `<div class="fault-active" data-fault="${esc(f.code || "")}"><div><span class="error-code">${esc(f.code || "Error")}</span> · <strong>${esc(f.name || f.description || "")}</strong>${since}</div>
         ${desc}${f.resolution ? `<p>${esc(f.resolution)}</p>` : ""}
-        <p class="fault-links">${helpLink(f.help_url, "")}${faultViewLink(f)}</p>${frActiveNote(f)}</div>`;
-    }
-    // Active fault: when its report will be ready, from the open capture (R4).
-    function frActiveNote(f) {
-      const cap = frPendingCapture(f);
-      return cap ? `<p class="hist-muted rep-ready">${esc(frReadyText(cap))}</p>` : "";
+        <p class="fault-links">${helpLink(f.help_url, "")}${faultViewLink(f)}</p>
+        <div class="f-acts fault-links rep-active" data-key="${esc(frKey(f))}">${frActions(f)}</div>${frMessage(f)}</div>`;
     }
     function faultRow(f) {
       const start = f.occurred ? faultClock(f.occurred) : "Before the clock was set";

@@ -67,7 +67,7 @@ h2 .sub { font-weight:400; font-size:12px }
 .tile .l { color:var(--dim); font-size:11px; text-transform:uppercase; letter-spacing:.04em }
 .tile .v { font-size:20px; font-weight:600; margin-top:2px; overflow-wrap:anywhere } .tile .s { color:var(--dim); font-size:11.5px }
 .chart { break-inside:avoid } .chart.fine { height:640px } .chart.lead { height:360px }
-#p2 > h2:first-child { margin-top:0 }
+#p2 > .keep:first-child > h2 { margin-top:0 }
 table { width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums }
 thead { display:table-header-group } tr { break-inside:avoid }
 th { text-align:left; font-weight:600; color:var(--dim); border-bottom:1px solid var(--text); padding:5px 6px; white-space:nowrap }
@@ -76,10 +76,11 @@ tr.flag td { background:#fff7ed; font-weight:600 }
 tr.chg td { background:#fffbeb } tr.chg td.v { font-weight:600 }
 td.det { color:var(--dim); font-size:11.5px }
 .code { display:inline-block; min-width:30px; padding:0 4px; border:1px solid var(--line); border-radius:4px; background:var(--soft); font:600 10.5px/16px ui-monospace,Consolas,monospace; color:var(--dim); text-align:center }
-td.reg, th.reg { font:600 11.5px ui-monospace,Consolas,monospace; width:56px; white-space:nowrap }
+td.reg, th.reg { font:600 11.5px ui-monospace,Consolas,monospace; width:84px; white-space:nowrap }
+td.n, .ev td:first-child { white-space:nowrap }
 .tag { display:inline-block; padding:0 6px; border-radius:9px; font-size:11px; background:var(--soft); border:1px solid var(--line) }
 .tag.bad { color:var(--danger); border-color:#fecaca; background:#fef2f2 }
-.demo { display:inline-block; margin-left:10px; padding:1px 8px; border-radius:9px; font-size:11px; font-weight:700; background:#fef3c7; color:#92400e; border:1px solid #fde68a; vertical-align:3px }
+.demo { display:inline-block; margin-left:10px; padding:0 8px; border-radius:9px; font-size:11px; font-weight:700; background:#fef3c7; color:#92400e; border:1px solid #fde68a; white-space:nowrap }
 th.sortable { cursor:pointer; user-select:none } th.sortable:hover, th.sortable.on { color:var(--text) }
 th.sortable button { font:inherit; color:inherit; background:none; border:0; padding:0; cursor:pointer }
 th.sp, td.sp { width:110px; text-align:center }
@@ -113,18 +114,21 @@ th.sp, td.sp { width:110px; text-align:center }
 @media print {
   @page { margin:12mm 10mm 14mm }
   body { background:#fff } .page { box-shadow:none; margin:0; width:auto; padding:0 }
-  .brk { break-before:page } .rtools, .screen-only, .save { display:none }
+  .brk { break-before:page } .keep { break-inside:avoid } .rtools, .screen-only, .save { display:none }
   .units { border:0 } .units button:not(.on) { display:none } .units button.on { background:none; color:inherit; padding:0 }
-  .chart.fine { height:320px } .cov a { color:inherit }
+  .chart.fine { height:600px } .cov a { color:inherit }
   [data-tschart-chip] { pointer-events:none }
   .tschart-card, .tschart-cursor, .tschart-dot { display:none }
   /* Chrome leaves buttons blank in a table header repeated on later pages. */
   th.sortable button { display:none } .print-only { display:inline }
+  /* Keep the register table inside the 190 mm text width. */
+  .regs th { white-space:normal; vertical-align:bottom } .regs th, .regs td { padding-left:4px; padding-right:4px }
+  th.sp, td.sp { width:76px } .spark { width:72px }
 }
 /* Set just before printing so the charts are drawn at the paper's width:
    190 mm fits A4 and Letter inside the @page margins. */
 body.printing .page { width:190mm; max-width:190mm; padding:0; margin:0; box-shadow:none }
-body.printing .chart.fine { height:320px }`;
+body.printing .chart.fine { height:600px }`;
 document.head.appendChild(css);
 
 // ---- units and formatting ----
@@ -133,21 +137,22 @@ let F = (stored === 'C' || stored === 'F' ? stored : M.unitPref) === 'F';
 const U = () => F ? '°F' : '°C';
 const tc = c => F ? c * 1.8 + 32 : c;
 const neg = s => String(s).replace(/^-/, '−');
-const T0 = c => c == null ? '--' : neg(`${Math.round(tc(c))} ${U()}`);
+const NB = '\u00a0';
+const T0 = c => c == null ? '--' : neg(`${Math.round(tc(c))}${NB}${U()}`);
 const pad = n => String(n).padStart(2, '0');
 const parts = t => { const d = new Date((t + TZ) * 1000); return { h: d.getUTCHours(), m: d.getUTCMinutes(), s: d.getUTCSeconds(), d }; };
 const h12 = h => `${h % 12 || 12}`;
 const clockOf = (p, sec) => M.h24 ? `${pad(p.h)}:${pad(p.m)}${sec ? `:${pad(p.s)}` : ''}`
-  : `${h12(p.h)}:${pad(p.m)}${sec ? `:${pad(p.s)}` : ''} ${p.h < 12 ? 'AM' : 'PM'}`;
+  : `${h12(p.h)}:${pad(p.m)}${sec ? `:${pad(p.s)}` : ''}${NB}${p.h < 12 ? 'AM' : 'PM'}`;
 const clock = t => clockOf(parts(t), true);
 const hm = t => clockOf(parts(t), false);
 const dateLong = t => parts(t).d.toLocaleDateString('en-CA', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 const rel = s => { s = Math.round(s); return s === 0 ? '0:00' : `${s < 0 ? '−' : '+'}${Math.floor(Math.abs(s) / 60)}:${pad(Math.abs(s) % 60)}`; };
 const dur = s => {
   s = Math.round(Math.abs(s));
-  if (s >= 3600) { const hh = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return m ? `${hh} h ${m} min` : `${hh} h`; }
+  if (s >= 3600) { const hh = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return m ? `${hh}${NB}h ${m}${NB}min` : `${hh}${NB}h`; }
   const m = Math.floor(s / 60), r = s % 60;
-  return m ? (r ? `${m} min ${r} s` : `${m} min`) : `${r} s`;
+  return m ? (r ? `${m}${NB}min ${r}${NB}s` : `${m}${NB}min`) : `${r}${NB}s`;
 };
 const isTemp = u => typeof u === 'string' && /^°?C$/.test(u.trim());
 
@@ -159,10 +164,14 @@ const cat = D.catalog;
 const fine = dec ? FM.fineSamples(dec, cat, -310, 310) : null;
 const tel = FM.telemetrySamples(D.telemetry, TRIP);
 const evs = (D.events || []).slice().sort((a, b) => a.timestamp - b.timestamp);
-const st = FM.story({ fault, trip: TRIP, events: evs, samples: fine || tel, eventsFrom: D.eventsFrom });
-const spans = (D.spans || []).filter(s => s.code === code || !s.code);
-const thisSpan = spans.find(s => Math.abs(s.start) <= 30);
-const faultEnd = thisSpan ? thisSpan.end : fault.cleared ? fault.cleared - TRIP : 120;
+// Compressor state at the trip needs a reading within 3 s (second-by-second)
+// or 60 s (30-second history) of it.
+const st = FM.story({ fault, trip: TRIP, events: evs, samples: fine || tel, eventsFrom: D.eventsFrom, maxAge: fine ? 3 : 60 });
+// How long this trip stayed active: from its own clear (not one after a later
+// recurrence), or until now while still active. Unknown -> no band.
+const faultEnd = st.cleared != null ? st.cleared - TRIP : fault.active ? Math.max(2, M.generated - TRIP) : null;
+// Later appearances of the same code, from the event log (markers only).
+const repeats = evs.filter(e => e.type === 'error_appeared' && e.fault_code === code && Math.abs(e.timestamp - TRIP) > 1).map(e => e.timestamp - TRIP);
 const pos = cap && cap.position;
 const cov = cap && cap.coverage;
 const charts = [];
@@ -174,16 +183,22 @@ function header() {
   const unitBtn = u => h('button', { type: 'button', 'data-u': u, class: (F ? 'F' : 'C') === u ? 'on' : null, 'aria-pressed': String((F ? 'F' : 'C') === u),
     onclick: () => { F = u === 'F'; try { localStorage.setItem('reportUnit', u); } catch (e) { /* file:// */ } render(); } }, `°${u}`);
   const meta = h('div', { class: 'meta' },
-    h('span', {}, 'Heat pump'), h('span', {}, M.unit),
+    M.unit && M.unit !== M.host ? [h('span', {}, 'Heat pump'), h('span', {}, M.unit)] : null,
     h('span', {}, 'Controller'), h('span', {}, `${M.host} · ${M.fw}`),
     h('span', {}, 'Trip'), h('span', {}, `${clock(TRIP)} (${M.tzLabel})`),
     h('span', {}, 'Outdoor'), h('span', {}, T0(st.pre.air)),
     pos ? [h('span', {}, 'Repeat'), h('span', {}, `Trip ${pos.n} of ${pos.of}${pos.first ? ` since ${hm(pos.first)}` : ''}`)] : null,
-    h('span', {}, 'Detail'), h('span', {}, cap ? 'Every second, 5 min either side' : '30-second history only'),
+    h('span', {}, 'Detail'), h('span', {}, cov ? `Every second, ${span()}` : '30-second history only'),
     h('span', {}, 'Units'), h('span', { class: 'units', role: 'group', 'aria-label': 'Temperature units' }, unitBtn('C'), unitBtn('F')));
-  const title = h('h1', {}, 'Fault report: ', h('span', { class: 'code-big' }, code), ' ', M.label,
-    M.demo ? h('span', { class: 'demo' }, 'Demo data') : null);
-  return [logo, h('div', { class: 'head' }, h('div', {}, title, h('div', { class: 'sub' }, `${M.unit} · ${dateLong(TRIP)}, ${clock(TRIP)}`)), meta)];
+  const title = h('h1', {}, 'Fault report: ', h('span', { class: 'code-big' }, code), ' ', M.label);
+  const sub = h('div', { class: 'sub' }, `${M.unit} · ${dateLong(TRIP)}, ${clock(TRIP)}`, M.demo ? h('span', { class: 'demo' }, 'Demo data') : null);
+  return [logo, h('div', { class: 'head' }, h('div', {}, title, sub), meta)];
+}
+// What the second-by-second data actually covers, in words.
+function span() {
+  if (!cov) return '';
+  if (cov.pre >= 299 && cov.post >= 299) return '5 minutes either side';
+  return `${dur(cov.pre)} before to ${dur(cov.post)} after`;
 }
 function coverageLine() {
   const items = [];
@@ -197,7 +212,7 @@ function coverageLine() {
     else if (cov.reason === 'preempted') items.push(h('span', {}, 'The controller ended this recording early'));
     if (cov.short && !cov.summary) items.push(h('span', {}, `This capture keeps ${dur(cov.want_post)} after a trip`));
     if (cov.summary) items.push(h('span', {}, 'Repeated trip: a shorter recording was kept'));
-    items.push(h('span', { class: 'dim' }, `Raw data: History → Faults on ${M.host}`));
+    items.push(h('span', { class: 'dim' }, `Raw data: History → Faults on ${M.host}, from a computer`));
   }
   return h('div', { class: `cov${cov && !cov.full ? ' warn' : ''}` }, items);
 }
@@ -212,18 +227,19 @@ function tiles() {
   const tile = (l, v, s) => h('div', { class: 'tile' }, h('div', { class: 'l' }, l), h('div', { class: 'v' }, v), h('div', { class: 's' }, s));
   const p = st.pre;
   const runFor = st.on != null ? TRIP - st.on : null;
-  const auxMove = st.auxT != null && st.auxPeak != null && p.eev2 != null ? `${st.auxPeak} → ${p.eev2} steps, last move ${cap ? rel(st.auxT) : `≈ ${rel(Math.round(st.auxT / 30) * 30)}`}` : '--';
+  const auxMove = st.auxT != null && st.auxPeak != null && p.eev2 != null ? `${st.auxPeak} → ${p.eev2}${NB}steps, last move ${cap ? rel(st.auxT) : `≈ ${rel(Math.round(st.auxT / 30) * 30)}`}` : '--';
   return h('div', { class: 'tiles' },
-    tile('Ran before the trip', runFor != null ? ap + dur(runFor) : '--', st.on != null ? `Started ${clock(st.on)}` : st.running ? 'Start not in the event log' : 'Compressor off'),
+    tile('Ran before the trip', runFor != null ? ap + dur(runFor) : '--', st.on != null ? `Started ${clock(st.on)}`
+      : st.running === true ? 'Start not in the event log' : st.running === false ? 'Compressor off' : 'Compressor state unknown'),
     tile('Suction at trip', p.suc != null ? ap + T0(p.suc) : '--', `Outdoor coil ${T0(p.coil)}`),
-    tile('Discharge at trip', p.dis != null ? ap + T0(p.dis) : '--', p.hz != null ? `Compressor ${Math.round(p.hz)} Hz` : 'Compressor --'),
-    tile('Aux (EVI) valve', p.eev2 != null ? `${ap}${p.eev2} steps` : '--', auxMove));
+    tile('Discharge at trip', p.dis != null ? ap + T0(p.dis) : '--', p.hz != null ? `Compressor ${Math.round(p.hz)}${NB}Hz` : 'Compressor --'),
+    tile('Aux EEV (EVI)', p.eev2 != null ? `${ap}${p.eev2}${NB}steps` : '--', auxMove));
 }
 
 // ---- charts ----
 const relTick = t => t === 0 ? 'trip' : `${t < 0 ? '−' : '+'}${Math.abs(t) / 60} min`;
-const fmtTemp = (v, ctx) => ctx === 'axis' ? `${Math.round(v)}°` : `${Math.round(v)} ${U()}`;
-const fmtN = unit => (v, ctx) => ctx === 'axis' ? `${Math.round(v)}` : `${Math.round(v)} ${unit}`;
+const fmtTemp = (v, ctx) => neg(ctx === 'axis' ? `${Math.round(v)}°` : `${Math.round(v)}${NB}${U()}`);
+const fmtN = unit => (v, ctx) => neg(ctx === 'axis' ? `${Math.round(v)}` : `${Math.round(v)}${NB}${unit}`);
 const COL = { suc: '#2563eb', dis: '#dc2626', coil: '#0891b2', air: '#334155', hz: '#7c3aed', fan: '#64748b', eev: '#ea580c', eev2: '#16a34a',
   inl: '#0ea5e9', outl: '#e11d48', amps: '#a16207', vdc: '#475569' };
 function base(el) {
@@ -251,7 +267,7 @@ function fineChart(el) {
   L(pF, 'fan', 'Fan (A10)', COL.fan, s => s.fan, S);
   const pV = ch.addPane({ id: 'eev', weight: 1.8, color: COL.eev, maxTicks: 3, fmt: fmtN('steps'), range: { auto: true, includeZero: true, minSpan: 100 } });
   L(pV, 'eev', 'Main EEV (A5)', COL.eev, s => s.eev, S);
-  L(pV, 'eev2', 'Aux EEV, EVI (o6)', COL.eev2, s => s.eev2, S);
+  L(pV, 'eev2', 'Aux EEV (EVI, o6)', COL.eev2, s => s.eev2, S);
   const pW = ch.addPane({ id: 'w', weight: 1.4, color: 'var(--dim)', maxTicks: 3, fmt: fmtTemp, range: { auto: true, minSpan: 6 } });
   L(pW, 'outl', 'Leaving water (o3)', COL.outl, s => T(s.outl));
   L(pW, 'inl', 'Entering water (o2)', COL.inl, s => T(s.inl));
@@ -266,9 +282,11 @@ function fineChart(el) {
   ch.addGroup({ id: 'g-e', label: 'Electrical', color: COL.amps, panes: [pA, pD] });
   ch.addKey('fault', `${code} active`, 'var(--danger)', 'hatch');
   ch.setCard(card);
-  ch.setDataset({ requestId: 0, start: -300, end: 300, sources: { s: { samples: fine, time: 't', gap: 3 } }, applied: () => {
-    ch.setSpans(0, [{ start: 0, end: Math.max(2, Math.min(faultEnd, 300)), minWidth: 2, key: 'fault' }]);
-    ch.setNotes([{ time: 0, text: code, color: 'var(--danger)' }], '⚠ ');
+  // The axis spans what the capture covers (at least 30 s each side, at most 5 min).
+  const lo = -Math.min(300, Math.max(30, cov.pre)), hi = Math.min(300, Math.max(30, cov.post));
+  ch.setDataset({ requestId: 0, start: lo, end: hi, sources: { s: { samples: fine, time: 't', gap: 3 } }, applied: () => {
+    ch.setSpans(0, faultEnd == null ? [] : [{ start: 0, end: Math.max(2, Math.min(faultEnd, hi)), minWidth: 2, key: 'fault' }]);
+    ch.setNotes([{ time: 0, text: code, color: 'var(--danger)' }].concat(repeats.filter(t => t > lo && t < hi).map(t => ({ time: t, text: code, color: 'var(--danger)' }))), '⚠ ');
     ch.setStatus('ok');
   } });
   ch.flush();
@@ -293,12 +311,13 @@ function leadChart(el, a, b) {
   ch.addKey('fault', `${code} active`, 'var(--danger)', 'hatch');
   if (cap) ch.addKey('win', 'Second-by-second window', '#94a3b8', { style: 'fill', fillStrength: '18%' });
   ch.setCard(card);
-  const trips = spans.filter(s => s.start >= a - 120 && s.start <= b);
   const samples = tel.filter(s => s.t >= a - 60 && s.t <= b + 60).map(s => s.conn ? s : { t: s.t });
   ch.setDataset({ requestId: 0, start: a, end: b, sources: { s: { samples, time: 't', gap: 90 } }, applied: () => {
-    if (cap) ch.setSpans(0, [{ start: -300, end: Math.min(b, 300), minWidth: 2, key: 'win' }]);
-    ch.setSpans(1, trips.map(s => ({ start: s.start, end: Math.max(s.start + 2, s.end), minWidth: 2, key: 'fault' })));
-    ch.setNotes(trips.map(s => ({ time: s.start, text: s === thisSpan && el.clientWidth > 600 ? `${code} (this trip)` : code, color: 'var(--danger)' })), '⚠ ');
+    if (cov) ch.setSpans(0, [{ start: -cov.pre, end: Math.min(b, Math.max(1, cov.post)), minWidth: 2, key: 'win' }]);
+    ch.setSpans(1, faultEnd == null ? [] : [{ start: 0, end: Math.min(b, Math.max(2, faultEnd)), minWidth: 2, key: 'fault' }]);
+    const marks = [{ time: 0, text: el.clientWidth > 600 && repeats.some(t => t >= a && t <= b) ? `${code} (this trip)` : code, color: 'var(--danger)' }]
+      .concat(repeats.filter(t => t >= a && t <= b).map(t => ({ time: t, text: code, color: 'var(--danger)' })));
+    ch.setNotes(marks, '⚠ ');
     ch.setStatus('ok');
   } });
   ch.flush();
@@ -333,7 +352,7 @@ function regText(r, raw) {
   const v = FM.regValue(r, raw);
   if (isTemp(r.unit)) return T0(v);
   const n = Math.round(v * 100) / 100;
-  return neg(`${n}${r.unit ? ` ${r.unit}` : ''}`);
+  return neg(`${n}${r.unit ? `${NB}${r.unit}` : ''}`);
 }
 function spark(r) {
   const s = r.series, w = 96, hh = 18;
@@ -349,6 +368,8 @@ function spark(r) {
   sv('path', { d }, svg);
   return svg;
 }
+// One notation for a register or one of its bits: "@36" or "@36 bit 2".
+const regRef = r => `@${r.addr}${r.bit != null ? `${NB}bit${NB}${r.bit}` : ''}`;
 function regsSection() {
   const res = FM.changedRegisters(dec, cat, -300, 300);
   const rows = res.rows;
@@ -362,7 +383,7 @@ function regsSection() {
     if (regState.near) list = list.filter(r => r.near != null && Math.abs(r.near) <= 30);
     if (regState.q) {
       const q = regState.q.toLowerCase();
-      list = list.filter(r => `@${r.addr}${r.bit != null ? `.${r.bit}` : ''} ${r.name || ''} ${r.code || ''}`.toLowerCase().includes(q));
+      list = list.filter(r => `${regRef(r).replace(/\u00a0/g, ' ')} ${r.name || 'Undocumented'} ${r.code || ''}`.toLowerCase().includes(q));
     }
     const key = { addr: r => r.addr * 32 + (r.bit || 0), name: r => r.name || `~${String(r.addr).padStart(4, '0')}`, near: r => r.near == null ? 1e9 : Math.abs(r.near), changes: r => r.changes }[regState.sort];
     list.sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0) * regState.dir);
@@ -374,8 +395,8 @@ function regsSection() {
     thead.replaceChildren(h('tr', {}, th('addr', 'Reg', 'reg'), th('name', 'Name'), h('th', { class: 'n' }, '10 s before'), h('th', { class: 'n' }, 'At trip'),
       h('th', { class: 'n' }, '5 min after'), th('near', 'Change nearest trip', 'n'), th('changes', 'Changes', 'n'), h('th', { class: 'sp' }, '−5 min … +5 min')));
     tbody.replaceChildren(...(list.length ? list.map(r => h('tr', { class: r.before !== r.at || (r.near != null && Math.abs(r.near) <= 2) ? 'chg' : null },
-      h('td', { class: 'reg' }, `@${r.addr}${r.bit != null ? `.${r.bit}` : ''}`),
-      h('td', {}, r.name ? [r.code ? [h('span', { class: 'code' }, r.code), ' '] : null, r.name] : h('span', { class: 'dim' }, r.bit != null ? `Undocumented, bit ${r.bit}` : 'Undocumented')),
+      h('td', { class: 'reg' }, regRef(r)),
+      h('td', {}, r.name ? [r.code ? [h('span', { class: 'code' }, r.code), ' '] : null, r.name] : h('span', { class: 'dim' }, 'Undocumented')),
       h('td', { class: 'n' }, regText(r, r.before)), h('td', { class: 'n v' }, regText(r, r.at)), h('td', { class: 'n' }, regText(r, r.after)),
       h('td', { class: 'n' }, r.near == null ? '--' : rel(r.near)), h('td', { class: 'n' }, String(r.changes)), h('td', { class: 'sp' }, spark(r))))
       : [h('tr', {}, h('td', { colspan: 8, class: 'empty' }, 'No registers match.'))]));
@@ -397,18 +418,21 @@ function render() {
   const p1 = h('div', { class: 'page', id: 'p1' }), p2 = h('div', { class: 'page brk', id: 'p2' });
   p1.append(...header(), verdict());
   if (!cap) p1.append(h('div', { class: 'cov warn' }, h('span', {}, h('b', {}, 'No second-by-second data for this trip.'),
-    ' The controller didn\'t keep a recording that it can match to this fault. The charts use the 30-second history.')));
+    M.fallback ? ` The controller may have recorded it, but ${M.fallback}. The charts use the 30-second history.`
+      : ' The controller didn\'t keep a recording that it can match to this fault. The charts use the 30-second history.')));
   p1.append(coverageLine(), tiles());
   let fineEl = null;
   if (cap) {
     fineEl = h('div', { id: 'fine', class: 'chart fine' });
-    p1.append(h('h2', {}, 'Second by second, 5 minutes either side ', h('span', { class: 'sub' }, '— 1 sample per second from the fault capture', hoverHint())),
-      fineEl, h('div', { class: 'note' }, `“trip” on the time axis is the moment ${code} appeared. The shaded band is while ${code} was active. Gaps in a line mean the controller missed a reading.`));
+    p1.append(h('div', { class: 'keep' }, h('h2', {}, `Second by second, ${span()} `, h('span', { class: 'sub' }, '— 1 sample per second from the fault capture', hoverHint())),
+      fineEl, h('div', { class: 'note' }, `“trip” on the time axis is the moment ${code} appeared. `
+        + (faultEnd != null ? `The shaded band is while ${code} was active. ` : `How long ${code} stayed active isn't known. `)
+        + 'Gaps in a line mean the controller missed a reading.')));
   }
   const [a, b] = cap ? [-1800, 300] : [-1800, 600];
   const leadEl = h('div', { id: 'lead', class: 'chart lead' });
-  p2.append(h('h2', {}, cap ? 'The 30 minutes before ' : 'Around the trip ',
-    h('span', { class: 'sub' }, cap ? '— 30-second history, to 5 min after; the grey band is the second-by-second window above' : '— 30-second history, 30 min before to 10 min after', cap ? null : hoverHint())), leadEl);
+  p2.append(h('div', { class: 'keep' }, h('h2', {}, cap ? 'The 30 minutes before ' : 'Around the trip ',
+    h('span', { class: 'sub' }, cap ? '— 30-second history, to 5 min after; the grey band is the second-by-second data above' : '— 30-second history, 30 min before to 10 min after', cap ? null : hoverHint())), leadEl));
   p2.append(...eventsTable());
   if (cap) p2.append(...regsSection());
   p2.append(h('div', { class: 'foot' }, `${M.unit} · Arctic Controller ${M.fw} · generated ${dateLong(M.generated)}, ${hm(M.generated)} · Temperatures in ${U()}; times are controller time (${M.tzLabel}).`));
@@ -424,7 +448,29 @@ function save() {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 const redraw = () => charts.forEach(c => { try { c.flush(); } catch (e) { /* ignore */ } });
-window.addEventListener('beforeprint', () => { document.body.classList.add('printing'); redraw(); });
-window.addEventListener('afterprint', () => { document.body.classList.remove('printing'); redraw(); });
+// Printing: the second-by-second chart as tall as page 1 allows, up to 600 px
+// and at least 420 px (Letter's printable height is the smaller, ~958 CSS px);
+// otherwise it starts page 2.
+const PRINT_H = 948;
+window.addEventListener('beforeprint', () => {
+  document.body.classList.add('printing');
+  const el = $('fine');
+  if (el) {
+    const top = el.getBoundingClientRect().top + scrollY, note = el.nextElementSibling ? el.nextElementSibling.offsetHeight + 6 : 0;
+    const room = Math.floor(PRINT_H - top - note), fits = room >= 420;
+    // Too little room under the tiles: the chart starts page 2 at full height
+    // and the 30-minute chart follows it on the same page.
+    el.style.height = `${fits ? Math.min(600, room) : 600}px`;
+    el.parentNode.classList.toggle('brk', !fits);
+    $('p2').classList.toggle('brk', fits);
+  }
+  redraw();
+});
+window.addEventListener('afterprint', () => {
+  document.body.classList.remove('printing');
+  const el = $('fine');
+  if (el) { el.style.height = ''; el.parentNode.classList.remove('brk'); $('p2').classList.add('brk'); }
+  redraw();
+});
 render();
 })();
