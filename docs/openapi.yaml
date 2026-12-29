@@ -2676,6 +2676,13 @@ paths:
         once (it never changes while the firmware runs) and keep localized
         labels themselves. The EEV `max` is the full valve travel in steps,
         used to show openings as a percentage.
+
+        Since 3.18.0 it also lists the raw registers arctic-macon documents
+        (`registers`, `bits`) and the capture register windows (`windows`),
+        so a fault report can name the registers in a capture. Registers not
+        listed are undocumented. Built from const tables in flash and
+        streamed; a client too slow to take the response within 3 s has its
+        connection closed mid-response.
       operationId: getHeatpumpCatalog
       security:
       - apiKey: []
@@ -2710,6 +2717,43 @@ paths:
                         max:
                           type: integer
                           example: 500
+                  registers:
+                    type: array
+                    description: Raw registers arctic-macon documents, by wire address.
+                    items:
+                      type: object
+                      required: [addr, scale, signed]
+                      properties:
+                        addr: {type: integer, minimum: 0}
+                        scale: {type: number, description: 'Multiply the raw value by this (1, 10 or 100).'}
+                        signed: {type: boolean, description: 'The raw byte is a signed 8-bit value.'}
+                        name: {type: string}
+                        code: {type: string, description: OEM display code, when it has one.}
+                        unit: {type: string}
+                  bits:
+                    type: array
+                    description: Named bits of flag registers.
+                    items:
+                      type: object
+                      required: [addr, bit, name]
+                      properties:
+                        addr: {type: integer, minimum: 0}
+                        bit: {type: integer, minimum: 0, maximum: 15}
+                        name: {type: string}
+                        code: {type: string}
+                  windows:
+                    type: array
+                    description: >-
+                      Register windows of a fault-capture frame: bit `bit` of
+                      the frame's `mask` is set when the window starting at
+                      `base` (`count` registers) refreshed in that frame.
+                    items:
+                      type: object
+                      required: [bit, base, count]
+                      properties:
+                        bit: {type: integer, minimum: 0}
+                        base: {type: integer, minimum: 0}
+                        count: {type: integer, minimum: 1}
         '401':
           description: API key required
           content:
@@ -3274,6 +3318,7 @@ paths:
 
   /api/heatpump/diagnostic:
     get:
+      operationId: getHeatpumpDiagnostic
       tags:
       - HeatPump
       summary: Download diagnostic CSV report
@@ -4014,7 +4059,7 @@ paths:
                           description: Whether error is currently active
                   history:
                     type: array
-                    description: Error history (most recent first, up to 10 entries)
+                    description: Error history (most recent first, up to 50 entries)
                     items:
                       type: object
                       properties:
@@ -4925,10 +4970,12 @@ paths:
         When space runs out the code using the most flash (bytes, open
         captures included) pays first, and each code's newest captures are
         never evicted for another code. Each
-        capture carries its episode's trip ledger (`groups`). Lockout set,
-        lockout cleared and freeze protection entered are captured as
-        controller-defined codes (provisional registers); they live only in
-        the capture store and never appear in `/api/events`. Lists the
+        capture carries its episode's trip ledger (`groups`). Lockout set and
+        lockout cleared are captured as controller-defined codes
+        (provisional registers); they live only in the capture store and
+        never appear in `/api/events`. Freeze protection is no longer
+        captured (3.18.0); freeze captures written by older firmware still
+        list and download until they are evicted. Lists the
         captures on flash (newest last) and the capture module's state. On a
         unit whose partition table predates 3.17 (`history` smaller than
         0x6F0000) capture is unavailable: `available` is false with a
@@ -5205,6 +5252,26 @@ paths:
                               type: array
                               description: Ids of the captures holding this episode.
                               items: {type: integer, minimum: 1}
+                      trips:
+                        type: array
+                        description: >-
+                          Best effort, added in 3.18.0: the trip number of this
+                          file's trip records, each with its own trip time
+                          `t_ms` on the same clock as `frames[].t_ms` (0 = the
+                          trigger). Only records whose episode and trip number
+                          are known are listed, so the list need not cover
+                          every marker and is in no particular order. A client
+                          binds an entry to a marker only by `code` and time
+                          (within a second) and shows no trip number for a
+                          marker with no such entry, or with more than one.
+                        items:
+                          type: object
+                          required: [t_ms, code, episode_id, ordinal]
+                          properties:
+                            t_ms: {type: integer, description: 'Trip time in milliseconds relative to the trigger.'}
+                            code: {type: string}
+                            episode_id: {type: integer, minimum: 0}
+                            ordinal: {type: integer, minimum: 1, description: 'Trip number within the episode (1 = first).'}
                   frames:
                     type: array
                     items:
@@ -6529,8 +6596,9 @@ components:
           example: P06
           description: >-
             Fault code that opened the capture, or a controller-defined
-            condition: `lockout_set`, `lockout_cleared`, `freeze_protection`
-            (provisional detection).
+            condition: `lockout_set`, `lockout_cleared` (provisional
+            detection), or `freeze_protection` on captures written before
+            3.18.0.
         site: {type: integer}
         trip_unix:
           type: integer
@@ -6605,7 +6673,8 @@ components:
           example: P06
           description: >-
             Fault code, or a controller-defined condition: `lockout_set`,
-            `lockout_cleared`, `freeze_protection` (provisional registers).
+            `lockout_cleared` (provisional registers), or `freeze_protection`
+            on captures written before 3.18.0.
         episode_id:
           type: integer
           nullable: true

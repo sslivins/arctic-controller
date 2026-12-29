@@ -43,6 +43,14 @@ jobs:
       - name: Install test dependencies
         run: pip install -r tests/requirements.txt
 
+      - name: Set up Node
+        # tests/test_fault_report_model.py runs the web UI's fault
+        # report model (main/web/fault_report_model.js) under node. Pinned so
+        # the hosted image's default node can't change what the tests see.
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Enforce LF line endings
         # The repo was normalized to LF (see .gitattributes "* text=auto" and
         # the churn commit recorded in .git-blame-ignore-revs). Without a gate,

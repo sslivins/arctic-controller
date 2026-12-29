@@ -11,7 +11,9 @@ set(WEB_GZ "${CMAKE_CURRENT_SOURCE_DIR}/web/index.html.gz")
 set(GZIP_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/web/gzip_html.py")
 # Files pulled into index.html by /*@inline <path>@*/ markers.
 set(WEB_INLINES "${CMAKE_CURRENT_SOURCE_DIR}/../components/tschart/web/tschart.js"
-    "${CMAKE_CURRENT_SOURCE_DIR}/web/report.js" "${CMAKE_CURRENT_SOURCE_DIR}/web/report_data.js")
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/report.js" "${CMAKE_CURRENT_SOURCE_DIR}/web/report_data.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/fault_report_model.js" "${CMAKE_CURRENT_SOURCE_DIR}/web/fault_report_data.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/web/fault_report.js")
 
 # Find Python once - prefer IDF's Python, then system Python.
 if(Python3_EXECUTABLE)
@@ -86,6 +88,7 @@ idf_component_register(
         "fault_capture_format.cpp"
         "fault_capture_store.cpp"
         "fault_capture_triggers.cpp"
+        "register_catalog.cpp"
         "ota_gate.cpp"
         "system_restart.cpp"
         "daily_energy_store.cpp"

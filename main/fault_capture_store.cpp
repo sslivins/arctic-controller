@@ -242,6 +242,7 @@ void Store::note_slot(FileInfo* f, uint8_t slot, const TripRecord& r, int grp) {
     if (slot < kMaxTripRecords) {
         f->rec_ord[slot] = r.ordinal;
         f->rec_grp[slot] = grp >= 0 ? (uint8_t)grp : 0xFF;
+        f->rec_off[slot] = r.mono_offset_ms;
     }
     if (grp < 0) return;
     Group& g = f->groups[grp];
@@ -2474,6 +2475,7 @@ static void fill_summary(const FileInfo& f, FileSummary* s) {
     }
     memcpy(s->rec_ord, f.rec_ord, sizeof(s->rec_ord));
     memcpy(s->rec_grp, f.rec_grp, sizeof(s->rec_grp));
+    memcpy(s->rec_off, f.rec_off, sizeof(s->rec_off));
 }
 
 size_t Store::list(FileSummary* out, size_t max) {

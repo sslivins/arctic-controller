@@ -688,22 +688,19 @@ static void pushCaptureFrame(uint8_t mask) {
     // State-change pseudo-codes (provisional, #449): one observation per
     // image refresh, from the same copy the capture frame holds. Callers are
     // the bus poll task or the demo task, never both, so the tracker needs no
-    // lock. @3 and @36 are in the telemetry window (mask bit 1): a refresh
-    // where it didn't answer is no observation (the image would hold the old
-    // value, or zero before the first read). fault_capture::trip() serialises
-    // these trips with the fault-edge trips of other tasks.
+    // lock. @36 is in the telemetry window (mask bit 1): a refresh where it
+    // didn't answer is no observation (the image would hold the old value,
+    // or zero before the first read). fault_capture::trip() serialises these
+    // trips with the fault-edge trips of other tasks. Freeze protection is no
+    // longer a trigger (#454).
     if (!(mask & 2)) return;
     static fc::StateTriggers s_triggers;
-    auto reg = [&](uint16_t addr, uint16_t* v) {
-        if (addr < base || addr >= base + n) return false;
-        *v = regs[addr - base];
-        return true;
-    };
-    uint16_t lock = 0, mode = 0;
-    const bool have_lock = reg(fc::StateTriggers::kLockoutReg, &lock);
-    const bool have_mode = reg(fc::StateTriggers::kModeReg, &mode);
+    uint16_t lock = 0;
+    const uint16_t addr = fc::StateTriggers::kLockoutReg;
+    const bool have_lock = addr >= base && addr < base + n;
+    if (have_lock) lock = regs[addr - base];
     uint16_t sites[fc::StateTriggers::kMaxSites];
-    const size_t k = s_triggers.observe(getTimeMs(), have_lock, lock, have_mode, mode, sites);
+    const size_t k = s_triggers.observe(getTimeMs(), have_lock, lock, sites);
     for (size_t i = 0; i < k; ++i) fault_capture::trip(sites[i]);
 }
 

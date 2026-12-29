@@ -61,6 +61,7 @@ set(MAIN_HOST_SRCS
   ${MAIN_DIR}/fault_capture_format.cpp
   ${MAIN_DIR}/fault_capture_store.cpp
   ${MAIN_DIR}/fault_capture_triggers.cpp
+  ${MAIN_DIR}/register_catalog.cpp
   ${MAIN_DIR}/ota_gate.cpp
   ${MAIN_DIR}/telemetry_feed.cpp
   ${MAIN_DIR}/telemetry_sample.cpp
@@ -73,6 +74,7 @@ set(MAIN_HOST_SRCS
 # Only the bus underneath (host_stubs/bus_fake.cpp) is a fake.
 set(MACON_HOST_SRCS
   ${MACON_DIR}/src/macon_advanced_params.cpp
+  ${MACON_DIR}/src/macon_catalog.cpp
   ${MACON_DIR}/src/macon_faults.cpp
   ${MACON_DIR}/src/macon_fluid.cpp
   ${MACON_DIR}/src/macon_fields.cpp
@@ -338,3 +340,10 @@ add_test(NAME bounded_send COMMAND test_bounded_send)
 add_executable(test_fc_transport test_fc_transport.cpp)
 target_include_directories(test_fc_transport PRIVATE ${MAIN_DIR})
 add_test(NAME fc_transport COMMAND test_fc_transport)
+
+# Register catalog (#454): names only for verified fields, flag bits proven
+# against MaconImage, (addr, bit) unique, and the response bounded by the
+# list budget through the real transport (simulated clock and socket).
+add_executable(test_register_catalog test_register_catalog.cpp)
+target_link_libraries(test_register_catalog PRIVATE arctic_main_host)
+add_test(NAME register_catalog COMMAND test_register_catalog)

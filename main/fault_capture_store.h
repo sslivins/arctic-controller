@@ -69,7 +69,9 @@ public:
 };
 
 // Buckets: one per MaconFaultId (0..31), Unknown, and three state-change
-// pseudo-codes (provisional: their registers are unverified, #449).
+// pseudo-codes (provisional: their registers are unverified, #449). Freeze
+// protection is no longer triggered (#454) but stays defined so 3.17.x
+// captures on flash still list, decode and expire.
 constexpr uint8_t kCodeUnknown = 32;
 constexpr uint8_t kCodeLockoutSet = 33;
 constexpr uint8_t kCodeLockoutCleared = 34;
@@ -257,6 +259,7 @@ struct FileSummary {
     GroupSummary groups[kMaxGroups];
     uint16_t rec_ord[kMaxTripRecords];   // per slot: trip ordinal (kOrdinalUnknown: none)
     uint8_t rec_grp[kMaxTripRecords];    // per slot: group index (0xFF: not a trip record)
+    uint32_t rec_off[kMaxTripRecords];   // per slot: trip time, ms from base_mono
 };
 
 // The exact set of trip ordinals (1..65534) the stored files hold for one
@@ -345,6 +348,7 @@ struct FileInfo {
     Group groups[kMaxGroups];
     uint16_t rec_ord[kMaxTripRecords];
     uint8_t rec_grp[kMaxTripRecords];
+    uint32_t rec_off[kMaxTripRecords];   // trip time, ms from base_mono
 };
 
 class Store {
