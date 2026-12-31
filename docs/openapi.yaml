@@ -7761,6 +7761,12 @@ components:
         persistent:
           type: boolean
           description: Changes are written to flash (true only in `flash` mode).
+        has_store:
+          type: boolean
+          description: |
+            False only in `degraded` mode when not even a blank RAM store could be
+            mounted. Network features (Wi-Fi, web/API, Home Assistant, OTA) stay off
+            for that boot, so a client never sees `false` over the network.
         backup_available:
           type: boolean
           description: A boot snapshot exists and `GET /api/diagnostics/nvs-image` will serve it.

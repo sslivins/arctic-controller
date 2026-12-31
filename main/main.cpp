@@ -548,7 +548,13 @@ extern "C" void app_main(void)
 
     // Start WiFi initialization in background task (runs parallel to animation)
     // Internal stack: wifi_init_task writes NVS.
-    if (xTaskCreate(wifi_init_task, "wifi_init", 4096, NULL, 5, NULL) != pdPASS) {
+    // With no settings store at all (#461) the network stays off this boot:
+    // no Wi-Fi, so no web/API, Home Assistant or OTA. wifi_mgr_init() refuses
+    // too, so the touchscreen can't start it either.
+    if (!nvs_guard_has_store()) {
+        mclog::tagWarn(TAG, "No settings store: network features off this boot");
+        wifi_init_complete = true;
+    } else if (xTaskCreate(wifi_init_task, "wifi_init", 4096, NULL, 5, NULL) != pdPASS) {
         // Silent failure here means the device never joins WiFi and never says
         // why - the single most confusing way for this board to come up.
         ESP_LOGE(TAG, "Failed to create wifi_init task (largest free internal block=%u)",
@@ -557,7 +563,7 @@ extern "C" void app_main(void)
 
     // Start the WiFi health supervisor: recovers from prolonged connection loss
     // (reconnect, then reboot as a last resort). Passive while WiFi is healthy.
-    wifi_supervisor_start();
+    if (nvs_guard_has_store()) wifi_supervisor_start();
 
     // Start the persistent debug-log task now that the network stack is up: it
     // periodically snapshots the log tail to flash and emits netdiag lines
@@ -889,6 +895,13 @@ static void on_wifi_state_changed(wifi_mgr_state_t state, const char* ssid)
 
 static void on_status_bar_wifi_click(void)
 {
+    if (nvs_guard_show_no_store()) {
+        // No settings store (#461): WiFi is off this boot; explain instead.
+        bsp_display_lock(0);
+        settings_memory_ui_show_dialog();
+        bsp_display_unlock();
+        return;
+    }
     mclog::tagInfo(TAG, "Status bar WiFi clicked - opening WiFi settings directly");
     
     // WiFi manager is initialized at startup, but check just in case

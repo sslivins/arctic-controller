@@ -636,7 +636,7 @@ uint32_t arm_check(const Arm& a)
     return h;
 }
 
-const char* const kVariants[] = {"ram", "new_version", "no_store", "defaults_ui"};
+const char* const kVariants[] = {"ram", "new_version", "no_store", "defaults_ui", "no_store_ui"};
 
 const char* take_arm()
 {
@@ -720,7 +720,7 @@ bool run_fixture(const esp_partition_t* part)
     }
     s.metrics.snapshot_us = us_since(ts);
 
-    if (strcmp(v, "defaults_ui") == 0) {
+    if (strcmp(v, "defaults_ui") == 0 || strcmp(v, "no_store_ui") == 0) {
         // UI-only: Defaults mode on screen and in the API, but the store is a
         // RAM copy of the live settings so Wi-Fi and sign-in keep working for
         // screenshots. Not a test of the degraded runtime.
@@ -844,6 +844,11 @@ extern "C" nvs_store_mode_t nvs_guard_mode(void) { return s.mode; }
 extern "C" nvs_guard_reason_t nvs_guard_reason(void) { return s.reason; }
 extern "C" bool nvs_guard_persistent(void) { return s.mode == NVS_STORE_FLASH; }
 extern "C" bool nvs_guard_has_store(void) { return s.has_store; }
+extern "C" bool nvs_guard_show_no_store(void)
+{
+    if (!s.has_store) return true;
+    return s.fixture != nullptr && strcmp(s.fixture, "no_store_ui") == 0;
+}
 extern "C" bool nvs_guard_new_version(void) { return s.new_version; }
 extern "C" uint32_t nvs_guard_lost_count(void) { return s.lost; }
 extern "C" uint32_t nvs_guard_absent_count(void) { return s.absent; }

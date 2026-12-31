@@ -32,6 +32,27 @@ void menu_path(char* buf, size_t n, string_id_t a, string_id_t b, string_id_t c)
     }
 }
 
+bool no_store()
+{
+    return nvs_guard_show_no_store();
+}
+
+string_id_t group_string(const char* g)
+{
+    if (strcmp(g, "sign_in") == 0) return STR_SETTINGS_MEMORY_GROUP_SIGN_IN;
+    if (strcmp(g, "wifi") == 0) return STR_SETTINGS_MEMORY_GROUP_WIFI;
+    if (strcmp(g, "https_certificate") == 0) return STR_SETTINGS_MEMORY_GROUP_HTTPS;
+    if (strcmp(g, "integration_identity") == 0) return STR_SETTINGS_MEMORY_GROUP_HA;
+    return STR_COUNT;
+}
+
+// A settings backup is the boot snapshot; there is none in most Defaults boots.
+bool backup_available()
+{
+    size_t len = 0;
+    return nvs_guard_snapshot(&len) != nullptr;
+}
+
 string_id_t reason_string()
 {
     switch (nvs_guard_reason()) {
@@ -72,6 +93,7 @@ extern "C" lv_color_t settings_memory_ui_color(void)
 
 extern "C" const char* settings_memory_ui_title(void)
 {
+    if (no_store()) return i18n_get(STR_SETTINGS_MEMORY_BANNER_NO_STORE);
     return i18n_get(defaults_mode() ? STR_SETTINGS_MEMORY_BANNER_DEFAULTS
                                     : STR_SETTINGS_MEMORY_BANNER_RAM);
 }
@@ -130,19 +152,40 @@ extern "C" void settings_memory_ui_show_dialog(void)
 {
     if (!settings_memory_ui_active()) return;
     const bool defaults = defaults_mode();
+    const bool none = defaults && no_store();
+    // RAM mode claims "read correctly" only when nothing was lost or set aside.
+    const bool complete =
+        nvs_guard_lost_count() == 0 && nvs_guard_dropped_group_count() == 0;
 
+    string_id_t body = STR_SETTINGS_MEMORY_BODY_RAM;
+    if (none) {
+        body = STR_SETTINGS_MEMORY_BODY_NO_STORE;
+    } else if (defaults) {
+        body = STR_SETTINGS_MEMORY_BODY_DEFAULTS;
+    } else if (!complete) {
+        body = STR_SETTINGS_MEMORY_BODY_RAM_PARTIAL;
+    }
     lv_obj_t* dlg = ui_dialog_create_ex(
-        settings_memory_ui_title(),
-        i18n_get(defaults ? STR_SETTINGS_MEMORY_BODY_DEFAULTS : STR_SETTINGS_MEMORY_BODY_RAM),
+        settings_memory_ui_title(), i18n_get(body),
         UI_DIALOG_LAYOUT_CENTER, "settings_memory_dialog", "settings_memory_dialog_panel");
     ui_dialog_set_title_color(dlg, settings_memory_ui_color());
 
     char line[320];
     char path[160];
-    if (defaults) {
-        if (nvs_guard_new_version()) {
-            ui_dialog_add_text(dlg, i18n_get(STR_SETTINGS_MEMORY_BODY_NEWER));
+    if (defaults && nvs_guard_new_version()) {
+        ui_dialog_add_text(dlg, i18n_get(STR_SETTINGS_MEMORY_BODY_NEWER));
+        // A restart can roll back to the older image, which may wipe them.
+        lv_obj_t* warn = ui_dialog_add_text(dlg, i18n_get(STR_SETTINGS_MEMORY_NEWER_WARNING));
+        if (warn) {
+            lv_obj_set_style_text_color(warn, UI_COLOR_ERROR, LV_PART_MAIN);
+            lv_obj_set_user_data(warn, (void*)"settings_memory_newer_warning");
         }
+    }
+    if (!defaults) {
+        ui_dialog_add_text(dlg, i18n_get(backup_available() ? STR_SETTINGS_MEMORY_REPAIR_BACKUP
+                                                            : STR_SETTINGS_MEMORY_REPAIR));
+    }
+    if (defaults && !none) {
         // "Until it's repaired:" and the three steps as one block.
         char steps[900];
         size_t used = 0;
@@ -163,8 +206,9 @@ extern "C" void settings_memory_ui_show_dialog(void)
         ui_dialog_add_text(dlg, i18n_get(STR_SETTINGS_MEMORY_BODY_DEFAULTS_END));
     }
 
-    // Installer line: the reason in words, plus how many settings didn't load.
-    char reason[200];
+    // Installer line: the reason in words, how many settings didn't load and
+    // which groups were set aside.
+    char reason[300];
     snprintf(reason, sizeof(reason), "%s", i18n_get(reason_string()));
     if (!defaults && nvs_guard_lost_count() > 0) {
         char lost[96];
@@ -172,6 +216,19 @@ extern "C" void settings_memory_ui_show_dialog(void)
                  static_cast<unsigned>(nvs_guard_lost_count()));
         const size_t r = strlen(reason);
         snprintf(reason + r, sizeof(reason) - r, ". %s", lost);
+    }
+    if (!defaults && nvs_guard_dropped_group_count() > 0) {
+        char groups[160] = "";
+        for (uint32_t i = 0; i < nvs_guard_dropped_group_count(); ++i) {
+            const string_id_t id = group_string(nvs_guard_dropped_group(i));
+            if (id == STR_COUNT) continue;
+            const size_t g = strlen(groups);
+            snprintf(groups + g, sizeof(groups) - g, "%s%s", g ? ", " : "", i18n_get(id));
+        }
+        char dropped[200];
+        snprintf(dropped, sizeof(dropped), i18n_get(STR_SETTINGS_MEMORY_DROPPED_FMT), groups);
+        const size_t r = strlen(reason);
+        snprintf(reason + r, sizeof(reason) - r, ". %s", dropped);
     }
     snprintf(line, sizeof(line), i18n_get(STR_SETTINGS_MEMORY_DETAILS_FMT), reason);
     lv_obj_t* details = ui_dialog_add_text(dlg, line);
@@ -185,7 +242,7 @@ extern "C" void settings_memory_ui_show_dialog(void)
     }
 
     const bool wifi_down = wifi_mgr_get_state() != WIFI_MGR_STATE_CONNECTED;
-    const bool offer_wifi = defaults && wifi_down && s_open_wifi;
+    const bool offer_wifi = defaults && !none && wifi_down && s_open_wifi;
     // Close is the filled action unless "Set Up WiFi" is offered beside it.
     ui_dialog_add_action(dlg, i18n_get(STR_CLOSE), "settings_memory_close",
                          offer_wifi ? UI_DIALOG_ACTION_SECONDARY : UI_DIALOG_ACTION_PRIMARY,
@@ -199,9 +256,11 @@ extern "C" void settings_memory_ui_show_dialog(void)
 extern "C" void settings_memory_ui_add_factory_reset_notice(lv_obj_t* dialog)
 {
     if (!dialog || !settings_memory_ui_active()) return;
-    char text[400];
-    snprintf(text, sizeof(text), LV_SYMBOL_WARNING "  %s",
-             i18n_get(STR_FACTORY_RESET_SETTINGS_MEMORY_NOTICE));
+    char text[520];
+    snprintf(text, sizeof(text), LV_SYMBOL_WARNING "  %s%s%s",
+             i18n_get(STR_FACTORY_RESET_SETTINGS_MEMORY_NOTICE),
+             backup_available() ? " " : "",
+             backup_available() ? i18n_get(STR_FACTORY_RESET_SETTINGS_MEMORY_BACKUP) : "");
     lv_obj_t* label = ui_dialog_add_text(dialog, text);
     if (!label) return;
     lv_obj_set_style_text_color(label, UI_COLOR_WARNING, LV_PART_MAIN);

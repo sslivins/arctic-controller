@@ -2142,7 +2142,9 @@
       new_version: "Saved by a newer firmware version",
       critical_check_failed: "Memory reads were inconsistent"
     };
-    const SM_FACTORY_NOTICE = "Your saved settings are still stored and may be recoverable. A factory reset erases them for good. Download a settings backup first (Settings backup, above).";
+    const SM_FACTORY_NOTICE = "Your saved settings are still stored and may be recoverable. A factory reset erases them for good.";
+    const SM_FACTORY_NOTICE_BACKUP = " Download a settings backup first (Settings backup, above).";
+    function smFactoryNotice() { return SM_FACTORY_NOTICE + (settingsBackupAvailable() ? SM_FACTORY_NOTICE_BACKUP : ""); }
     function nvsRecovery() { return state.status?.nvs_recovery || {}; }
     function nvsMode() { return nvsRecovery().mode || state.auth.nvsMode || "flash"; }
     function settingsMemoryActive() { const m = nvsMode(); return m === "ram" || m === "degraded"; }
@@ -2160,12 +2162,19 @@
     }
     function settingsMemoryBody() {
       if (nvsMode() === "ram") {
-        return `<p>The controller's settings memory is damaged. Your settings were read correctly and the heat pump is working normally, but changes you make now will be lost when the controller restarts. Nothing has been erased.</p>
-          <p>Ask your installer to repair it. Download a settings backup first${settingsBackupAvailable() ? " with the button below" : ", in the web interface under Settings → System"}.</p>`;
+        const r = nvsRecovery();
+        const complete = !(r.lost > 0) && !(r.dropped_groups && r.dropped_groups.length);
+        const read = complete ? "Your settings were read correctly"
+          : "Most of your settings were read, but some couldn't be (see Details)";
+        const backup = settingsBackupAvailable() ? " Download a settings backup first with the button below."
+          : (state.auth.loggedIn ? "" : " Download a settings backup first: sign in, then open Settings → System.");
+        return `<p>The controller's settings memory is damaged. ${read} and the heat pump is working normally, but changes you make now will be lost when the controller restarts. Nothing has been erased.</p>
+          <p>Ask your installer to repair it.${backup}</p>`;
       }
       const newer = nvsRecovery().reason === "new_version" || nvsRecovery().new_version;
       return `<p>The controller's settings memory is damaged and couldn't be read, so the controller started with default settings. The heat pump keeps running. Your saved settings are still stored and have not been erased.</p>
-        ${newer ? `<p>They were saved by a newer firmware version. Installing that version again should bring them back.</p>` : ""}
+        ${newer ? `<p>They were saved by a newer firmware version. Installing that version again should bring them back.</p>
+        <div class="notice bad" data-testid="settings-memory-newer-warning"><strong>Don't restart the controller or install an older version.</strong> The older firmware still on this controller may erase these settings for good when it starts, and a restart may switch back to it.</div>` : ""}
         <p>Until it's repaired:</p><ul>
           <li>WiFi: set it up again in Settings → WiFi.</li>
           <li>Web interface: open Settings → Security → Show One-Time Code, then enter the code in the web interface to choose a password.</li>
@@ -2181,6 +2190,10 @@
         <div class="btn-row" style="margin-top:8px"><button type="button" class="btn" data-action="settings-backup">Try again</button>
         <button type="button" class="btn" data-action="settings-backup-dismiss">Dismiss</button></div></div>` : "";
     }
+    // Plain HTTP (no certificate installed): the download crosses the network unencrypted.
+    function settingsBackupHttpWarning() {
+      return location.protocol === "http:" ? `<div class="notice bad" data-testid="settings-backup-http"><strong>This connection isn't encrypted.</strong> Anyone on your network could read the file as it downloads. Download it only on a network you trust, or install a certificate first (Settings → Security).</div>` : "";
+    }
     function settingsBackupButton() {
       return `<button type="button" class="btn" data-action="settings-backup" data-testid="settings-backup-download"${state.smBackupBusy ? " disabled" : ""}>${state.smBackupBusy ? "Preparing…" : "Download settings backup"}</button>`;
     }
@@ -2189,6 +2202,7 @@
       const el = showOverlay(`<div class="confirm-dialog sm-dialog" role="dialog" aria-modal="true" aria-labelledby="sm-title" data-testid="settings-memory-dialog">
         <h3 id="sm-title">${esc(SM_TITLE[nvsMode()])}</h3>${settingsMemoryBody()}
         <p class="sm-details" data-testid="settings-memory-details"><strong>Details:</strong> ${esc(settingsMemoryDetailsLine())}</p>
+        ${settingsBackupAvailable() ? `<div class="notice" data-testid="settings-backup-secrets"><strong>The backup contains passwords.</strong> It includes your WiFi password and sign-in keys. Only share it with someone you trust.</div>${settingsBackupHttpWarning()}` : ""}
         <div class="sm-backup-slot">${settingsBackupAvailable() ? settingsBackupError() : ""}</div>
         <div class="btn-row"><button type="button" class="btn${settingsBackupAvailable() ? "" : " primary"}" data-action="settings-memory-close">Close</button>
           ${settingsBackupAvailable() ? settingsBackupButton() : ""}</div></div>`);
@@ -2708,7 +2722,7 @@
       return `<div class="grid"><section class="card"><h2>Authentication</h2>
         <div class="notice">Web login and API-key authentication are always required.</div>
         <h3 style="margin-top:24px">Credentials</h3><form data-form="credentials" data-gate><div class="field"><label>Username</label><input name="username" autocapitalize="none" autocorrect="off" spellcheck="false" value="${esc(state.security.username || "arctic")}"></div>
-          <div class="field"><label>New password</label><input name="password" type="password" minlength="8" autocomplete="new-password"></div><button class="btn" type="submit">Save credentials</button></form>
+          <div class="field"><label>New password</label><input name="password" type="password" minlength="8" autocomplete="new-password"></div>${nvsMode() === "degraded" ? `<div class="field"><label for="sec_pairing_code">One-time code</label><input id="sec_pairing_code" name="pairing_code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required data-testid="security-pairing-code"><div class="metric-sub">The saved settings aren't loaded, so a change needs the code from the controller's screen: Settings &rarr; Security &rarr; Show One-Time Code.</div></div>` : ""}<button class="btn" type="submit">Save credentials</button></form>
         <h3 style="margin-top:24px">API key</h3><div class="field"><input readonly value="${esc(state.security.api_key || "")}"></div>
         <div class="btn-row"><button class="btn" data-action="copy-key">Copy</button><button class="btn danger" data-action="regenerate-key">Regenerate</button></div></section>
         <section class="card"><div class="card-head"><h2>TLS certificate</h2><span class="badge ${state.tls.https_active?"good":state.tls.https_failed?"bad":""}" data-tls-badge>${state.tls.https_active?"HTTPS":state.tls.https_failed?"HTTPS failed":state.tls.has_certs?"Restart required":"HTTP"}</span></div>
@@ -3044,10 +3058,10 @@
         ${settingsBackupAvailable() ? `<details class="fold" data-fold="settings-backup" ${foldOpen("settings-backup")}><summary>Settings backup</summary>
           <p>Download a copy of the controller's saved settings. Your installer or support can use it to recover them if the settings memory is damaged.</p>
           <div class="notice"><strong>This file contains passwords.</strong> It includes your WiFi password and the keys that Home Assistant and other apps use to sign in to this controller. Only share it with someone you trust, and never post it publicly.</div>
-          <p class="metric-sub">This is the copy from before the problem started. Changes made since then aren't in it.</p>
+          <p class="metric-sub">This is the copy taken when the controller last started. Changes made since then aren't in it.</p>${settingsBackupHttpWarning()}
           <p>${settingsBackupButton()}</p><div class="sm-backup-slot">${settingsBackupError()}</div></details>` : ""}
         <details class="fold danger" data-fold="factory-reset" ${foldOpen("factory-reset")}><summary>Factory reset</summary>
-          ${settingsMemoryActive() ? `<div class="notice" data-testid="factory-reset-settings-memory-notice">${esc(SM_FACTORY_NOTICE)}</div>` : ""}
+          ${settingsMemoryActive() ? `<div class="notice" data-testid="factory-reset-settings-memory-notice">${esc(smFactoryNotice())}</div>` : ""}
           <div class="notice bad">Permanently erases WiFi, settings, certificates, event history, and stored files.</div>
           <p><button class="btn danger" data-action="factory-reset">Erase and reset</button></p></details></section>`;
     }
@@ -4570,7 +4584,9 @@
         await loadSettings(); render();
       }
       if (type === "credentials") {
-        await mutate("/api/auth/credentials", jsonOptions("POST", { username: data.get("username"), password: data.get("password") }), "Credentials saved");
+        const credBody = { username: data.get("username"), password: data.get("password") };
+        if (data.get("pairing_code")) credBody.pairing_code = data.get("pairing_code");
+        await mutate("/api/auth/credentials", jsonOptions("POST", credBody), "Credentials saved");
         state.security.username = data.get("username");
         render();
       }

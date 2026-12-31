@@ -29,6 +29,7 @@
 #include "../heatpump_screen.h"
 #include "i18n/i18n.h"
 #include "../settings_memory_ui.h"
+#include "../nvs_guard.h"
 #include "fonts/fonts.h"
 #include "wifi_manager.h"
 #include <esp_log.h>
@@ -760,6 +761,16 @@ static void create_menu_list(void)
         state.list_container, LV_SYMBOL_IMAGE,
         i18n_get(STR_SETTINGS_WEB),
         "settings_web");
+
+    // No settings store (#461): the network is off this boot, so hide the
+    // network setup that couldn't work or be kept. The banner explains.
+    if (nvs_guard_show_no_store()) {
+        const int net_rows[] = {SETTINGS_WIFI, SETTINGS_SECURITY,
+                                SETTINGS_HOME_ASSISTANT, SETTINGS_WEB};
+        for (int r : net_rows) {
+            if (state.rows[r]) lv_obj_add_flag(state.rows[r], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 
     lv_obj_t* name_row = create_settings_row(
         state.list_container, LV_SYMBOL_EDIT,

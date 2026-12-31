@@ -11,8 +11,26 @@ a bad header.
 | Mode | When | Behaviour |
 |---|---|---|
 | `flash` | The mount succeeds (the normal case) | Unchanged from earlier releases. No snapshot is taken, and `GET /api/diagnostics/nvs-image` returns 404. |
-| `ram` | The flash mount returns `ESP_ERR_NVS_NO_FREE_PAGES` | The partition is copied to PSRAM with one spare page and mounted from there. Wi-Fi, sign-in, the HA pairing, TLS and settings work as before. Changes last until restart. Critical groups that fail a sanity check fall back to defaults in RAM. |
-| `degraded` | `NEW_VERSION_FOUND`, or the RAM mount fails | Runs on built-in defaults from a blank RAM store. Heat-pump control keeps running. The API and web stay locked except for the touchscreen pairing and recovery flow. The RS-485 role is the build's compiled default (master on production builds). |
+| `ram` | The flash mount returns `ESP_ERR_NVS_NO_FREE_PAGES` | The partition is copied to PSRAM with one spare page and mounted from there. Wi-Fi, sign-in, the HA pairing, TLS and settings work as before. Changes last until restart. Critical groups that fail a sanity check are cleared as a whole (all or nothing) and fall back to defaults in RAM. |
+| `degraded` | `NEW_VERSION_FOUND`, or the RAM mount fails | Runs on built-in defaults from a blank RAM store. Heat-pump control keeps running. The RS-485 role is the build's compiled default (master on production builds). See "Defaults mode" below. |
+| `degraded`, `has_store: false` | Even the blank RAM store can't be mounted | Same, but with no store at all: network features stay off (below). |
+
+## Defaults mode
+
+With a blank RAM store (`has_store: true`), the factory sign-in is never
+accepted. Every credential change needs the one-time code from the
+controller's screen (Settings → Security → Show One-Time Code), whether or
+not the caller has a session: first-time setup on the sign-in page, a later
+change from the web Security page (which shows a code field in this mode),
+and password recovery. Wi-Fi and the Home Assistant pairing are set up again
+on the touchscreen and last until restart.
+
+With no store at all (`has_store: false`), `wifi_mgr_init()` refuses and
+`app_main` starts neither Wi-Fi nor its supervisor, so there is no web/API,
+Home Assistant or OTA for that boot. The touchscreen hides the Wi-Fi,
+Security, Home Assistant and Web rows, the status-bar Wi-Fi icon opens the
+explanation, and the banner reads "Settings storage unavailable". Local
+control keeps working. The next restart tries the flash mount again.
 
 In `ram` and `degraded` modes:
 - the device and the web show a persistent warning;
@@ -25,8 +43,46 @@ In `ram` and `degraded` modes:
   without clearing anything. Other NVS writers write to the RAM store only.
 
 An admin can download the boot-time snapshot as a backup from
-`GET /api/diagnostics/nvs-image`. It needs a completed admin session, and the
-download is logged as an event.
+`GET /api/diagnostics/nvs-image`. It needs a completed admin session. The
+"Settings backup downloaded" event is recorded only after the last chunk is
+sent, from a short-lived internal-stack task (`nvs_bk_evt`), never from the
+PSRAM-stack `slow_req` worker; an aborted transfer records nothing. The
+snapshot is taken at boot after IDF's allowed mount attempts, so the web
+calls it "the copy taken when the controller last started".
+
+## What "settings couldn't be loaded" means
+
+`lost` = `absent` + `possibly_replaced` + `unidentified`, from a scan of the
+snapshot (`nvs_raw_scan`) compared with real reads from the RAM store, so
+IDF's own data-CRC checks run:
+- `absent`: a key in the snapshot that the RAM store doesn't serve;
+- `possibly_replaced`: the store serves a different value, or the newest
+  copy in the snapshot was damaged (an older copy may be served);
+- `unidentified`: damaged entries with no trustworthy name (counted, never
+  named).
+
+Keys of a dropped critical group are reported under `dropped_groups`, not
+`lost`. The device and web say "read correctly" only when both are empty.
+
+## RAM store write semantics
+
+`arctic_nvs_ram.cpp` behaves like NOR flash, but fail-atomic: a program
+that would turn any 0 bit back to 1 is refused as a whole with
+`ESP_ERR_FLASH_OP_FAIL`, the bytes are left unchanged, and the refusal is
+counted (`rejected_writes`). IDF never asks for one in normal operation;
+the harness pins this (`nor_sequence`) and checks that a long churn has
+zero refusals.
+
+## Sanity checks on critical groups
+
+- sign-in: the five required keys are all present and well-formed, or all
+  absent; the optional HA hash, clients and sessions pass the loader's own
+  checks (`auth_blobs.h`). Secrets are zeroized on every path.
+- Wi-Fi: SSID and password both present or both absent; SSID 1–32 bytes;
+  password open, an 8–63 character passphrase or 64 hex digits.
+- TLS: each PEM is given its own NUL (trailing NULs trimmed, as
+  `tls_manager` does) before the certificate and key are parsed and
+  checked as a pair. Uploaded PEMs may be stored without a trailing NUL.
 
 ## Accepted risks
 
@@ -48,6 +104,9 @@ download is logged as an event.
   at a rescue boot. In the normal `flash` mode there is no snapshot, so
   `GET /api/diagnostics/nvs-image` returns 404 and the backup section is
   hidden. Taking a backup in flash mode is planned for #461 stage 2.
+- **Newer-format settings.** The dialog warns not to restart or install an
+  older version: the older image still in the other slot may be 3.18 or
+  earlier, which would erase them.
 - **No repair yet.** Getting back to `flash` mode means rewriting flash.
   That's #461 stage 2: the repair, the dbglog journal and the destructive
   device test.
@@ -63,19 +122,28 @@ target, at the victim-erase boundary.
 
 ## Tests
 
-- `test/nvs_host/` (CI job `nvs-host-tests`) uses the real `nvs_guard.cpp`
-  and the vendored `nvs_flash` on the IDF Linux target. Its cases:
-  - `flash_ok`;
-  - `stock_no_free_pages`: stock IDF fails to mount the torn image;
-  - `freeing_is_repaired`;
-  - `torn_state`, `torn_bitmap`, `torn_data`: RAM mode, checked against an
-    independent pre-cut oracle, with zero flash programs or erases by the
-    firmware;
-  - `bad_wifi_group`;
-  - `new_version`;
-  - `bad_header_crc`;
-  - `erase_verify`: the vendored erase-verify fix.
-- Testfw fixtures (`POST /api/test/nvs-rescue-boot`) load a damaged image
-  from the testfw build into RAM, without touching live NVS. They're used to
-  check the RAM and defaults modes, the UI, the export and timings on a real
-  device.
+- `test/nvs_host/` (CI job `nvs-host-tests`, at least 29 cases) uses the
+  real `nvs_guard.cpp` and the vendored `nvs_flash` on the IDF Linux target.
+  `nvs_flash_init` is wrapped so each case compares flash at the mount
+  boundary (after IDF's own repairs) with flash after the rescue. It covers:
+  - the torn-GC states (`torn_state`, `torn_bitmap`, `torn_data`) against an
+    independent pre-cut oracle, with zero firmware programs or erases and a
+    real GC inside the RAM store;
+  - `new_version`, `bad_header_crc`, a corrupt non-critical value, a
+    duplicated blob, every critical group failing its check (all-or-nothing
+    clearing);
+  - fault paths: generic mount error, snapshot read and alloc, RAM mount,
+    critical clear, blank mount (no store), and a second boot;
+  - bounded work: the longest unyielded step and the yield count;
+  - `nor_sequence` and the vendored erase-verify fix (early mismatch,
+    retry, distinct read and erase errors).
+- Testfw fixtures (`POST /api/test/nvs-rescue-boot`) are armed in RTC
+  memory, never NVS. The live partition is only read:
+  - `ram`, `new_version`: a damaged image built from a copy of the live
+    settings, through the real rescue path;
+  - `no_store`: the blank mount fails; no network, restarts after 90 s;
+  - `defaults_ui`, `no_store_ui`: the Defaults or no-store screens over a
+    RAM copy of the live settings, so the unit stays reachable for
+    screenshots.
+  `GET /api/test/nvs-rescue-report` gives the live partition's SHA-256 at
+  boot, the served snapshot's SHA-256 and the rescue measurements.

@@ -57,8 +57,19 @@ nvs_guard_reason_t nvs_guard_reason(void);
 /** True only in FLASH mode: writes reach flash and survive a restart. */
 bool nvs_guard_persistent(void);
 
-/** False in DEGRADED when not even a blank RAM store could be mounted. */
+/**
+ * False in DEGRADED when not even a blank RAM store could be mounted. The
+ * unit then runs with network features off (Wi-Fi refuses to start, so no
+ * web/API, Home Assistant or OTA) and only local control.
+ */
 bool nvs_guard_has_store(void);
+
+/**
+ * What the screen shows: the no-store message. Same as !has_store, except
+ * that the testfw "no_store_ui" fixture shows it over a working store so the
+ * unit stays reachable for screenshots.
+ */
+bool nvs_guard_show_no_store(void);
 
 /** True when the flash mount hit NEW_VERSION_FOUND (OTA commit is held). */
 bool nvs_guard_new_version(void);
@@ -109,8 +120,9 @@ const char* nvs_guard_fixture(void);
 /**
  * testfw: arm a one-shot rescue boot (RTC memory, never NVS) and restart.
  * Variants: "ram" (real NO_FREE_PAGES image -> RAM mode), "new_version",
- * "no_store" (both DEGRADED; restart after 90 s), "defaults_ui" (DEGRADED UI
- * over a RAM copy of the live settings so the unit stays reachable).
+ * "no_store" (both DEGRADED; restart after 90 s; no_store has no network),
+ * "defaults_ui" / "no_store_ui" (DEGRADED UI over a RAM copy of the live
+ * settings so the unit stays reachable for screenshots).
  * Returns false for an unknown variant.
  */
 bool nvs_guard_test_arm(const char* variant);

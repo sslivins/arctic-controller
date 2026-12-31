@@ -2761,6 +2761,7 @@ static void add_nvs_recovery(cJSON* parent, bool full)
     cJSON_AddStringToObject(o, "reason", nvs_guard_reason_key(nvs_guard_reason()));
     cJSON_AddBoolToObject(o, "new_version", nvs_guard_new_version());
     cJSON_AddBoolToObject(o, "persistent", nvs_guard_persistent());
+    cJSON_AddBoolToObject(o, "has_store", nvs_guard_has_store());
     size_t snap_len = 0;
     cJSON_AddBoolToObject(o, "backup_available", nvs_guard_snapshot(&snap_len) != nullptr);
     cJSON_AddNumberToObject(o, "lost", nvs_guard_lost_count());
@@ -2784,8 +2785,8 @@ static void add_nvs_recovery(cJSON* parent, bool full)
             cJSON_AddNumberToObject(mj, "internal_free_after", m->internal_free_after);
             cJSON_AddNumberToObject(mj, "internal_largest_after", m->internal_largest_after);
             cJSON_AddNumberToObject(mj, "stack_hwm_bytes", m->stack_hwm_bytes);
-        cJSON_AddNumberToObject(mj, "max_step_us", m->max_step_us);
-        cJSON_AddNumberToObject(mj, "yields", m->yields);
+            cJSON_AddNumberToObject(mj, "max_step_us", m->max_step_us);
+            cJSON_AddNumberToObject(mj, "yields", m->yields);
         }
     }
     const char* fixture = nvs_guard_fixture();
@@ -9661,6 +9662,28 @@ static void nvs_image_filename(char* out, size_t n)
     }
 }
 
+// The event goes to the flash journal, which must not be written from the
+// slow_req worker (its stack is in PSRAM, and flash writes turn the cache
+// off). A short-lived task with an internal stack records it instead. At
+// most one is pending; a second download while it runs is logged only.
+static std::atomic<bool> s_backup_event_pending{false};
+
+static void backup_event_task(void*)
+{
+    event_log_record(EVENT_SETTINGS_BACKUP_DOWNLOADED, 0);
+    s_backup_event_pending.store(false);
+    vTaskDelete(nullptr);
+}
+
+static void queue_backup_event(void)
+{
+    if (s_backup_event_pending.exchange(true)) return;
+    if (xTaskCreate(backup_event_task, "nvs_bk_evt", 4096, nullptr, 3, nullptr) != pdPASS) {
+        s_backup_event_pending.store(false);
+        ESP_LOGW(TAG, "settings backup event not recorded (no memory for its task)");
+    }
+}
+
 static esp_err_t diagnostics_nvs_image_get_handler(httpd_req_t* req)
 {
     size_t len = 0;
@@ -9695,8 +9718,9 @@ static esp_err_t diagnostics_nvs_image_get_handler(httpd_req_t* req)
             return ESP_FAIL;   // headers are out; cutting the transfer is the signal
         }
     }
+    // Only a transfer that went out in full counts as a download.
     if (httpd_resp_send_chunk(req, NULL, 0) != ESP_OK) return ESP_FAIL;
-    event_log_record(EVENT_SETTINGS_BACKUP_DOWNLOADED, 0);
+    queue_backup_event();
     ESP_LOGI(TAG, "settings backup downloaded (%u bytes)", (unsigned)len);
     return ESP_OK;
 }
