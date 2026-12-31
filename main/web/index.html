@@ -864,6 +864,8 @@
     .sm-dialog .btn-row .btn { flex: 1 1 auto; }
     .sm-dialog .notice + .notice { margin-top: 10px; }
     .sm-dialog .sm-backup-slot + .btn-row { margin-top: 16px; }
+    .confirm-dialog.sm-dialog { max-height: 100%; overflow-y: auto; overscroll-behavior: contain; }
+    .sm-dialog .notice + p { margin-top: 10px; }
     .chev { color: var(--cp-text-muted); font-size: 22px; line-height: 1; flex: none; }
     .home-hero { --hero-tone: var(--cp-text-muted); display: flex; flex-direction: column; align-items: center;
       justify-content: center; gap: 6px; text-align: center; padding: 26px 20px 20px; min-height: 280px; }
@@ -2208,7 +2210,7 @@
         <div class="sm-backup-slot">${settingsBackupAvailable() ? settingsBackupError() : ""}</div>
         <div class="btn-row"><button type="button" class="btn${settingsBackupAvailable() ? "" : " primary"}" data-action="settings-memory-close">Close</button>
           ${settingsBackupAvailable() ? settingsBackupButton() : ""}</div></div>`);
-      el.querySelector('[data-action="settings-memory-close"]').focus();
+      el.querySelector('[data-action="settings-memory-close"]').focus({ preventScroll: true });
       el.addEventListener("click", event => { if (event.target === el) closeOverlay(); });
     }
     // Re-draws the backup controls in place (System page fold and/or open modal).
