@@ -42,6 +42,10 @@ download is logged as an event.
 - **Demo desk unit.** In `degraded` mode, a unit whose saved preference was
   LISTEN comes up with the compiled default (master). That's harmless on a
   desk unit with no bus.
+- **No backup in `flash` mode.** The export serves only the snapshot taken
+  at a rescue boot. In the normal `flash` mode there is no snapshot, so
+  `GET /api/diagnostics/nvs-image` returns 404 and the backup section is
+  hidden. Taking a backup in flash mode is planned for #461 stage 2.
 - **No repair yet.** Getting back to `flash` mode means rewriting flash.
   That's #461 stage 2: the repair, the dbglog journal and the destructive
   device test.
