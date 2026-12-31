@@ -67,7 +67,7 @@ def _prereq():
         pytest.skip("ARCTIC_API_KEY not set")
     e = ev()
     if not e["marker_write_enabled"]:
-        pytest.skip("write-disabled build: run test_write_disabled_build only")
+        pytest.skip("write-disabled build: run test_boot_evidence_hw_nowrite.py")
 
 
 def test_v1_readback_is_magic():
