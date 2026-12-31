@@ -636,7 +636,8 @@ uint32_t arm_check(const Arm& a)
     return h;
 }
 
-const char* const kVariants[] = {"ram", "new_version", "no_store", "defaults_ui", "no_store_ui"};
+const char* const kVariants[] = {"ram", "new_version", "no_store", "defaults_ui", "no_store_ui",
+                                 "ram_lost"};
 
 const char* take_arm()
 {
@@ -746,8 +747,19 @@ bool run_fixture(const esp_partition_t* part)
     if (strcmp(v, "no_store") == 0) {
         g_inject_blank_fail = true;
     } else {
-        if (strcmp(v, "ram") == 0) {
+        if (strcmp(v, "ram") == 0 || strcmp(v, "ram_lost") == 0) {
             nvs_raw::make_no_free_pages(img, len);
+            if (strcmp(v, "ram_lost") == 0) {
+                // One non-critical string damaged, so the report has a loss.
+                static const char* const keep[] = {"auth", "wifi_creds", "tls", "nvs.net80211",
+                                                   "phy", "boot_ev", "ota_commit"};
+                char what[40] = "";
+                if (!nvs_raw::corrupt_one_string(img, len, keep, sizeof(keep) / sizeof(keep[0]),
+                                                 what, sizeof(what))) {
+                    return reject_fixture("no string", img, nullptr);
+                }
+                ESP_LOGW(TAG, "Fixture: damaged the value of %s", what);
+            }
         } else {
             nvs_raw::make_newer_version(img, len);
         }

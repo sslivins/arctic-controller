@@ -7,6 +7,7 @@
 #include "esp_rom_crc.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -364,6 +365,39 @@ uint32_t make_no_free_pages(uint8_t* img, size_t size)
         ++converted;
     }
     return converted;
+}
+
+bool corrupt_one_string(uint8_t* img, size_t size, const char* const* keep, size_t n,
+                        char* name, size_t n_name)
+{
+    if (img == nullptr) return false;
+    Names* names = new (std::nothrow) Names();
+    if (names == nullptr) return false;
+    load_names(img, size, names);
+    bool done = false;
+    for (size_t off = 0; !done && off + kPageSize <= size; off += kPageSize) {
+        uint8_t* page = img + off;
+        if (!header_valid(page)) continue;
+        for (size_t i = 0; !done && i + 1 < kEntryCount; ++i) {
+            if (entry_state(page, i) != kEntryWritten) continue;
+            const uint8_t* e = page + kEntryDataOffset + i * kEntrySize;
+            if (rd32(e + 4) != entry_crc(e) || e[0] == 0 || e[1] != kTypeStr) continue;
+            const char* ns = names->n[e[0]];
+            const uint32_t len = static_cast<uint32_t>(e[24]) | (static_cast<uint32_t>(e[25]) << 8);
+            if (ns[0] == '\0' || e[2] < 2 || len < 2) continue;
+            bool kept = false;
+            for (size_t k = 0; k < n; ++k) kept = kept || strcmp(ns, keep[k]) == 0;
+            if (kept) continue;
+            page[kEntryDataOffset + (i + 1) * kEntrySize] ^= 0x01;
+            char key[16];
+            memcpy(key, e + 8, 15);
+            key[15] = '\0';
+            if (name && n_name) snprintf(name, n_name, "%s/%s", ns, key);
+            done = true;
+        }
+    }
+    delete names;
+    return done;
 }
 
 bool make_newer_version(uint8_t* img, size_t size)

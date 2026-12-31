@@ -4132,7 +4132,7 @@ static void nvs_fixture_restart_task(void*)
     vTaskDelete(nullptr);
 }
 
-// POST /api/test/nvs-rescue-boot {"variant":"ram|new_version|no_store|defaults_ui|no_store_ui"}
+// POST /api/test/nvs-rescue-boot {"variant":"ram|ram_lost|new_version|no_store|defaults_ui|no_store_ui"}
 static esp_err_t nvs_rescue_boot_post_handler(httpd_req_t* req)
 {
     if (!nvs_fixture_auth(req)) {
@@ -4156,7 +4156,7 @@ static esp_err_t nvs_rescue_boot_post_handler(httpd_req_t* req)
     cJSON_Delete(root);
     if (!armed) {
         send_json_error(req, "400 Bad Request",
-                        "variant must be ram, new_version, no_store, defaults_ui or no_store_ui");
+                        "variant must be ram, ram_lost, new_version, no_store, defaults_ui or no_store_ui");
         return ESP_OK;
     }
     httpd_resp_set_status(req, "202 Accepted");

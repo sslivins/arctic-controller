@@ -107,6 +107,15 @@ uint32_t make_no_free_pages(uint8_t* img, size_t size);
  */
 bool make_newer_version(uint8_t* img, size_t size);
 
+/**
+ * Test fixture: flips one byte of the value of the first intact string
+ * setting whose namespace is not in `keep` (n entries), so IDF's data-CRC
+ * check rejects it and the setting reads as absent. Writes "ns/key" to
+ * `name` (n_name bytes). Returns false if no string qualified.
+ */
+bool corrupt_one_string(uint8_t* img, size_t size, const char* const* keep, size_t n,
+                        char* name, size_t n_name);
+
 /** True if `s` (NUL-terminated within `max`) is 1..max-1 chars of [A-Za-z0-9_.-]. */
 bool safe_name(const char* s, size_t max);
 

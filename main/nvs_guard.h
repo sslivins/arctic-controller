@@ -122,7 +122,8 @@ const char* nvs_guard_fixture(void);
  * Variants: "ram" (real NO_FREE_PAGES image -> RAM mode), "new_version",
  * "no_store" (both DEGRADED; restart after 90 s; no_store has no network),
  * "defaults_ui" / "no_store_ui" (DEGRADED UI over a RAM copy of the live
- * settings so the unit stays reachable for screenshots).
+ * settings so the unit stays reachable for screenshots), "ram_lost" (as
+ * "ram", with one non-critical string damaged so one setting is lost).
  * Returns false for an unknown variant.
  */
 bool nvs_guard_test_arm(const char* variant);
