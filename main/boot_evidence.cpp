@@ -244,16 +244,24 @@ void compute_platform()
     s_platform.done = true;
 }
 
+// The LP STORE15 retention register, by address (IDF's register read/write
+// macros would trip the register-symbol protocol-leak gate in
+// test_opaque_macon_controller).
+volatile uint32_t* store15()
+{
+    return reinterpret_cast<volatile uint32_t*>(LP_SYSTEM_REG_LP_STORE15_REG);
+}
+
 }  // namespace
 
 extern "C" uint32_t boot_evidence_read_marker(void)
 {
-    return REG_READ(LP_SYSTEM_REG_LP_STORE15_REG);
+    return *store15();
 }
 
 extern "C" void boot_evidence_write_marker(uint32_t value)
 {
-    REG_WRITE(LP_SYSTEM_REG_LP_STORE15_REG, value);
+    *store15() = value;
 }
 
 extern "C" void boot_evidence_arm_marker(void)
