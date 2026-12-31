@@ -140,10 +140,13 @@ target, at the victim-erase boundary.
 - Testfw fixtures (`POST /api/test/nvs-rescue-boot`) are armed in RTC
   memory, never NVS. The live partition is only read:
   - `ram`, `new_version`: a damaged image built from a copy of the live
-    settings, through the real rescue path;
+    settings, through the real rescue path. `new_version` boots with a blank
+    store, so it has no WiFi and restarts after 90 s;
+  - `ram_lost`: as `ram`, with one non-critical string damaged, so one
+    setting is reported lost;
   - `no_store`: the blank mount fails; no network, restarts after 90 s;
-  - `defaults_ui`, `no_store_ui`: the Defaults or no-store screens over a
-    RAM copy of the live settings, so the unit stays reachable for
+  - `defaults_ui`, `no_store_ui`, `new_version_ui`: the Defaults, no-store
+    or newer-format Defaults screens over a RAM copy of the live settings, so the unit stays reachable for
     screenshots.
   `GET /api/test/nvs-rescue-report` gives the live partition's SHA-256 at
   boot, the served snapshot's SHA-256 and the rescue measurements.

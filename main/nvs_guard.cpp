@@ -637,7 +637,7 @@ uint32_t arm_check(const Arm& a)
 }
 
 const char* const kVariants[] = {"ram", "new_version", "no_store", "defaults_ui", "no_store_ui",
-                                 "ram_lost"};
+                                 "ram_lost", "new_version_ui"};
 
 const char* take_arm()
 {
@@ -721,7 +721,8 @@ bool run_fixture(const esp_partition_t* part)
     }
     s.metrics.snapshot_us = us_since(ts);
 
-    if (strcmp(v, "defaults_ui") == 0 || strcmp(v, "no_store_ui") == 0) {
+    if (strcmp(v, "defaults_ui") == 0 || strcmp(v, "no_store_ui") == 0 ||
+        strcmp(v, "new_version_ui") == 0) {
         // UI-only: Defaults mode on screen and in the API, but the store is a
         // RAM copy of the live settings so Wi-Fi and sign-in keep working for
         // screenshots. Not a test of the degraded runtime.
@@ -737,7 +738,8 @@ bool run_fixture(const esp_partition_t* part)
         s.snap = img;
         s.snap_len = len;
         s.mode = NVS_STORE_DEGRADED;
-        s.reason = NVS_GUARD_REASON_RAM_MOUNT_FAILED;
+        s.new_version = strcmp(v, "new_version_ui") == 0;
+        s.reason = s.new_version ? NVS_GUARD_REASON_NEW_VERSION : NVS_GUARD_REASON_RAM_MOUNT_FAILED;
         s.has_store = true;
         save_report(false);
         return true;
