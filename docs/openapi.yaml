@@ -5026,7 +5026,18 @@ paths:
                           sha256:
                             type: string
                             nullable: true
-                            description: SHA-256 appended to the flashed bootloader image.
+                            description: SHA-256 appended to the flashed bootloader image (recomputed and checked at boot).
+                          code_sha256:
+                            type: string
+                            nullable: true
+                            description: >-
+                              SHA-256 of the image up to the end of its last
+                              segment with the descriptor's build date/time
+                              zeroed: equal for bootloaders built from the same
+                              code at different times.
+                          build_date:
+                            type: string
+                            nullable: true
                           image_len:
                             type: integer
                           error:

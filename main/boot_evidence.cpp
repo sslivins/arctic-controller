@@ -19,6 +19,9 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_timer.h>
+#include <esp_flash.h>
+#include <esp_heap_caps.h>
+#include <psa/crypto.h>
 #include <nvs.h>
 #include <sdkconfig.h>
 #include <soc/soc.h>
@@ -51,9 +54,42 @@ struct Platform {
     bool bootloader_desc_ok = false;
     int bootloader_version = 0;
     char bootloader_idf[32] = {};
+    char bootloader_date[24] = {};
+    bool code_sha_ok = false;
+    uint8_t code_sha256[32] = {};  // image through the last segment, date_time zeroed
     int64_t step_us = 0;   // duration of the evidence step at boot
     int64_t hash_us = 0;   // of which: bootloader verification
 } s_platform;
+
+// SHA-256 of the bootloader image from its start to the end of its last
+// segment, with the build date/time in esp_bootloader_desc_t zeroed. Two
+// bootloaders built from the same code and config at different times have
+// different appended SHA-256s but the same code hash (#459 V0: compares the
+// desk unit with the Sun Peaks units).
+void compute_code_sha(const esp_partition_pos_t& pos, const esp_image_metadata_t& md)
+{
+    if (md.image.segment_count == 0) return;
+    const uint32_t last = md.image.segment_count - 1;
+    const uint32_t end = md.segment_data[last] + md.segments[last].data_len - pos.offset;
+    if (end > pos.size || end < 0x20 + sizeof(esp_bootloader_desc_t)) return;
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(end, MALLOC_CAP_SPIRAM);
+    if (buf == nullptr) return;
+    if (esp_flash_read(nullptr, buf, pos.offset, end) == ESP_OK) {
+        // The descriptor starts the first segment's data (image header 24 B +
+        // segment header 8 B); check its magic before touching it.
+        esp_bootloader_desc_t* d = (esp_bootloader_desc_t*)(buf + 0x20);
+        if (d->magic_byte == ESP_BOOTLOADER_DESC_MAGIC_BYTE) {
+            memset(d->date_time, 0, sizeof(d->date_time));
+            size_t out_len = 0;
+            if (psa_hash_compute(PSA_ALG_SHA_256, buf, end, s_platform.code_sha256,
+                                 sizeof(s_platform.code_sha256), &out_len) == PSA_SUCCESS &&
+                out_len == sizeof(s_platform.code_sha256)) {
+                s_platform.code_sha_ok = true;
+            }
+        }
+    }
+    heap_caps_free(buf);
+}
 
 uint8_t map_ota_state(esp_ota_img_states_t st)
 {
@@ -179,18 +215,20 @@ void compute_platform()
     s_platform.chip_revision = info.revision;
 
     // The flashed second-stage bootloader, identified by the SHA-256 appended
-    // to its image (verified by esp_image_get_metadata), not by the app's IDF
-    // version. Range: bootloader offset up to the partition table.
+    // to its image. esp_image_verify() recomputes the hash and checks it
+    // against the appended one, so "ok" means the identity is real.
+    // Range: bootloader offset up to the partition table.
     const esp_partition_pos_t pos = {
         .offset = CONFIG_BOOTLOADER_OFFSET_IN_FLASH,
         .size = CONFIG_PARTITION_TABLE_OFFSET - CONFIG_BOOTLOADER_OFFSET_IN_FLASH,
     };
     esp_image_metadata_t md = {};
-    esp_err_t err = esp_image_get_metadata(&pos, &md);
+    esp_err_t err = esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &md);
     if (err == ESP_OK && md.image.hash_appended) {
         memcpy(s_platform.bootloader_sha256, md.image_digest, sizeof(md.image_digest));
         s_platform.bootloader_len = md.image_len;
         s_platform.bootloader_ok = true;
+        compute_code_sha(pos, md);
     } else {
         s_platform.bootloader_err = (err == ESP_OK) ? ESP_ERR_NOT_SUPPORTED : err;
     }
@@ -201,6 +239,7 @@ void compute_platform()
         s_platform.bootloader_desc_ok = true;
         s_platform.bootloader_version = desc.version;
         strlcpy(s_platform.bootloader_idf, desc.idf_ver, sizeof(s_platform.bootloader_idf));
+        strlcpy(s_platform.bootloader_date, desc.date_time, sizeof(s_platform.bootloader_date));
     }
     s_platform.done = true;
 }
@@ -298,6 +337,11 @@ extern "C" cJSON* boot_evidence_create_json(void)
                 cJSON_AddStringToObject(bl, "status", "ok");
                 add_hex_bytes(bl, "sha256", s_platform.bootloader_sha256, 32);
                 cJSON_AddNumberToObject(bl, "image_len", s_platform.bootloader_len);
+                if (s_platform.code_sha_ok) {
+                    add_hex_bytes(bl, "code_sha256", s_platform.code_sha256, 32);
+                } else {
+                    cJSON_AddNullToObject(bl, "code_sha256");
+                }
             } else {
                 cJSON_AddStringToObject(bl, "status", "unknown");
                 cJSON_AddNullToObject(bl, "sha256");
@@ -306,9 +350,11 @@ extern "C" cJSON* boot_evidence_create_json(void)
             if (s_platform.bootloader_desc_ok) {
                 cJSON_AddNumberToObject(bl, "version", s_platform.bootloader_version);
                 cJSON_AddStringToObject(bl, "idf_version", s_platform.bootloader_idf);
+                cJSON_AddStringToObject(bl, "build_date", s_platform.bootloader_date);
             } else {
                 cJSON_AddNullToObject(bl, "version");
                 cJSON_AddNullToObject(bl, "idf_version");
+                cJSON_AddNullToObject(bl, "build_date");
             }
         }
         cJSON_AddNumberToObject(platform, "evidence_step_us", (double)s_platform.step_us);
