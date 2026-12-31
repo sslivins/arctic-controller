@@ -239,3 +239,27 @@ jobs:
           echo "Host build compiled:"
           find build-main-tests -name '*.o' -printf '  %f\n'
 
+
+  nvs-host-tests:
+    # #461: the real main/nvs_guard.cpp and the vendored components/nvs_flash
+    # on the ESP-IDF Linux target (flash emulator). Covers the torn-GC
+    # NO_FREE_PAGES rescue, zero flash writes in RAM/defaults mode, the
+    # newer-format and bad-CRC cases and the erase-verify fix. Same IDF image
+    # as the firmware build, so the nvs_flash override guard is checked too.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: espressif/idf:v6.1
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Build and run the NVS host harness
+        shell: bash
+        run: |
+          set -o pipefail
+          git config --global --add safe.directory '*'
+          . "$IDF_PATH/export.sh" >/dev/null
+          test/nvs_host/run_tests.sh | tee nvs_host.log
+          # run_tests.sh also fails if fewer than 10 cases ran.
+          grep -q '^nvs_host: [0-9]* passed, 0 failed$' nvs_host.log

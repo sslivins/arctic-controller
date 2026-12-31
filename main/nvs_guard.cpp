@@ -29,6 +29,20 @@
 #include <ctype.h>
 #include <string.h>
 
+#include "sdkconfig.h"
+
+// The RAM rescue path and nvs_raw_scan assume plaintext NVS with the current
+// duplicate-key rules. Revisit both before enabling either option.
+#if CONFIG_NVS_ENCRYPTION
+#error "nvs_guard: NVS encryption is not supported (the PSRAM snapshot and raw scan read plaintext pages)"
+#endif
+#if CONFIG_NVS_LEGACY_DUP_KEYS_COMPATIBILITY
+#error "nvs_guard: nvs_raw_scan resolves duplicate keys like IDF's default; legacy dup-key mode would disagree"
+#endif
+#if CONFIG_SECURE_FLASH_ENC_ENABLED
+#error "nvs_guard: flash encryption not supported; the snapshot and export assume readable raw flash"
+#endif
+
 static const char* TAG = "nvs_guard";
 
 static_assert(NVS_STORE_RAM == 1 && NVS_STORE_DEGRADED == 2,
