@@ -2161,7 +2161,7 @@
     function settingsMemoryBody() {
       if (nvsMode() === "ram") {
         return `<p>The controller's settings memory is damaged. Your settings were read correctly and the heat pump is working normally, but changes you make now will be lost when the controller restarts. Nothing has been erased.</p>
-          <p>Ask your installer to repair it. Download a settings backup first, in the web interface under Settings → System.</p>`;
+          <p>Ask your installer to repair it. Download a settings backup first${settingsBackupAvailable() ? " with the button below" : ", in the web interface under Settings → System"}.</p>`;
       }
       const newer = nvsRecovery().reason === "new_version" || nvsRecovery().new_version;
       return `<p>The controller's settings memory is damaged and couldn't be read, so the controller started with default settings. The heat pump keeps running. Your saved settings are still stored and have not been erased.</p>

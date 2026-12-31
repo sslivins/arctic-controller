@@ -5,6 +5,7 @@
 #include "sdkconfig.h"
 #include <cmath>
 #include "api_server.h"
+#include "filename_slug.h"
 #include "settings/settings_display_screen.h"
 #include "app_preferences.h"
 #include "http_response.h"
@@ -9637,20 +9638,9 @@ static bool nvs_image_auth_ok(httpd_req_t* req)
 
 static void nvs_image_filename(char* out, size_t n)
 {
-    char who[48] = "";
-    size_t w = 0;
-    for (const char* p = app_prefs_get_device_name(); p && *p && w + 1 < sizeof(who) - 8; ++p) {
-        const char c = *p;
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_') {
-            who[w++] = c;
-        } else if ((c == ' ' || c == '.') && w > 0 && who[w - 1] != '-') {
-            who[w++] = '-';
-        }
-    }
-    while (w > 0 && who[w - 1] == '-') --w;
-    who[w] = '\0';
-    if (w == 0) {
+    // Accents fold to ASCII ("Chalet Été" -> "Chalet-Ete"); MAC if nothing is left.
+    char who[40] = "";
+    if (filename_slug::make(app_prefs_get_device_name(), who, sizeof(who)) == 0) {
         uint8_t mac[6] = {0};
         if (wifi_mgr_get_mac_addr(mac)) {
             snprintf(who, sizeof(who), "%02x%02x%02x", mac[3], mac[4], mac[5]);

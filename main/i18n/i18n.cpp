@@ -1517,7 +1517,7 @@ static const char* const strings_fr[STR_COUNT] = {
     [STR_EVENT_SETTINGS_MEMORY_NEWER] = "Enregistrés par un micrologiciel plus récent ; réglages par défaut utilisés",
     [STR_SETTINGS_MEMORY_BANNER_RAM] = "Impossible d'enregistrer les réglages pour l'instant",
     [STR_SETTINGS_MEMORY_BANNER_DEFAULTS] = "Impossible de charger les réglages enregistrés",
-    [STR_SETTINGS_MEMORY_BODY_RAM] = "La mémoire des réglages du contrôleur est endommagée. Vos réglages ont été lus correctement et la pompe à chaleur fonctionne normalement, mais les modifications faites maintenant seront perdues au redémarrage du contrôleur. Rien n'a été effacé.\nDemandez à votre installateur de la réparer. Téléchargez d'abord une sauvegarde des réglages dans l'interface Web, sous Paramètres → Système.",
+    [STR_SETTINGS_MEMORY_BODY_RAM] = "La mémoire des réglages du contrôleur est endommagée. Vos réglages ont été lus correctement et la pompe à chaleur fonctionne normalement, mais les modifications faites maintenant seront perdues au redémarrage du contrôleur. Rien n'a été effacé.\nDemandez à votre installateur de la réparer. Téléchargez d'abord une sauvegarde des réglages dans l'interface Web, sous «\xC2\xA0Settings → System\xC2\xA0».",
     [STR_SETTINGS_MEMORY_BODY_DEFAULTS] = "La mémoire des réglages du contrôleur est endommagée et n'a pas pu être lue\xC2\xA0: le contrôleur a donc démarré avec les réglages par défaut. La pompe à chaleur continue de fonctionner. Vos réglages enregistrés sont toujours conservés et n'ont pas été effacés.",
     [STR_SETTINGS_MEMORY_BODY_NEWER] = "Ils ont été enregistrés par une version plus récente du micrologiciel. Réinstaller cette version devrait les restaurer.",
     [STR_SETTINGS_MEMORY_UNTIL_REPAIRED] = "Jusqu'à la réparation\xC2\xA0:",
@@ -1532,7 +1532,7 @@ static const char* const strings_fr[STR_COUNT] = {
     [STR_SETTINGS_MEMORY_REASON_UNREADABLE] = "Mémoire illisible",
     [STR_SETTINGS_MEMORY_LOST_FMT] = "%u réglages n'ont pas pu être chargés",
     [STR_SETTINGS_MEMORY_SET_UP_WIFI] = "Configurer le WiFi",
-    [STR_FACTORY_RESET_SETTINGS_MEMORY_NOTICE] = "Vos réglages enregistrés sont toujours conservés et pourraient être récupérés. Une réinitialisation les efface définitivement. Téléchargez d'abord une sauvegarde des réglages dans l'interface Web, sous Paramètres → Système.",
+    [STR_FACTORY_RESET_SETTINGS_MEMORY_NOTICE] = "Vos réglages enregistrés sont toujours conservés et pourraient être récupérés. Une réinitialisation les efface définitivement. Téléchargez d'abord une sauvegarde des réglages dans l'interface Web, sous «\xC2\xA0Settings → System\xC2\xA0».",
 };
 
 // Spanish strings
@@ -2274,7 +2274,7 @@ static const char* const strings_es[STR_COUNT] = {
     [STR_EVENT_SETTINGS_MEMORY_NEWER] = "Guardados por un firmware más reciente; usando ajustes predeterminados",
     [STR_SETTINGS_MEMORY_BANNER_RAM] = "Por ahora no se pueden guardar los ajustes",
     [STR_SETTINGS_MEMORY_BANNER_DEFAULTS] = "No se pudieron cargar los ajustes guardados",
-    [STR_SETTINGS_MEMORY_BODY_RAM] = "La memoria de ajustes del controlador está dañada. Sus ajustes se leyeron correctamente y la bomba de calor funciona con normalidad, pero los cambios que haga ahora se perderán cuando el controlador se reinicie. No se ha borrado nada.\nPida a su instalador que la repare. Antes, descargue una copia de los ajustes en la interfaz web, en Ajustes → Sistema.",
+    [STR_SETTINGS_MEMORY_BODY_RAM] = "La memoria de ajustes del controlador está dañada. Sus ajustes se leyeron correctamente y la bomba de calor funciona con normalidad, pero los cambios que haga ahora se perderán cuando el controlador se reinicie. No se ha borrado nada.\nPida a su instalador que la repare. Antes, descargue una copia de los ajustes en la interfaz web, en «Settings → System».",
     [STR_SETTINGS_MEMORY_BODY_DEFAULTS] = "La memoria de ajustes del controlador está dañada y no se pudo leer, así que el controlador arrancó con los ajustes predeterminados. La bomba de calor sigue funcionando. Sus ajustes guardados siguen almacenados y no se han borrado.",
     [STR_SETTINGS_MEMORY_BODY_NEWER] = "Los guardó una versión de firmware más reciente. Volver a instalar esa versión debería recuperarlos.",
     [STR_SETTINGS_MEMORY_UNTIL_REPAIRED] = "Hasta que se repare:",
@@ -2289,7 +2289,7 @@ static const char* const strings_es[STR_COUNT] = {
     [STR_SETTINGS_MEMORY_REASON_UNREADABLE] = "No se pudo leer la memoria",
     [STR_SETTINGS_MEMORY_LOST_FMT] = "No se pudieron cargar %u ajustes",
     [STR_SETTINGS_MEMORY_SET_UP_WIFI] = "Configurar WiFi",
-    [STR_FACTORY_RESET_SETTINGS_MEMORY_NOTICE] = "Sus ajustes guardados siguen almacenados y quizá se puedan recuperar. Un restablecimiento de fábrica los borra para siempre. Antes, descargue una copia de los ajustes en la interfaz web, en Ajustes → Sistema.",
+    [STR_FACTORY_RESET_SETTINGS_MEMORY_NOTICE] = "Sus ajustes guardados siguen almacenados y quizá se puedan recuperar. Un restablecimiento de fábrica los borra para siempre. Antes, descargue una copia de los ajustes en la interfaz web, en «Settings → System».",
 };
 
 // Language names in their own language (native names)

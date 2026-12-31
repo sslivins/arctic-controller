@@ -108,7 +108,8 @@ extern "C" lv_obj_t* ui_dialog_create_ex(const char* title,
     lv_obj_t* actions = lv_obj_create(panel);
     lv_obj_remove_style_all(actions);
     lv_obj_set_size(actions, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(actions, 16, LV_PART_MAIN);
     lv_obj_set_flex_align(actions, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(actions, 24, LV_PART_MAIN);
@@ -157,7 +158,14 @@ extern "C" lv_obj_t* ui_dialog_add_action(lv_obj_t* dialog,
     if (!actions) return nullptr;
 
     lv_obj_t* button = lv_button_create(actions);
-    lv_obj_set_size(button, 220, 68);
+    // At least 220x68; a longer label (FR/ES) widens the button instead of
+    // being clipped, and the row wraps if two no longer fit side by side.
+    lv_obj_set_size(button, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_min_width(button, 220, LV_PART_MAIN);
+    lv_obj_set_style_max_width(button, LV_PCT(100), LV_PART_MAIN);
+    lv_obj_set_style_min_height(button, 68, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(button, 24, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(button, 12, LV_PART_MAIN);
     lv_obj_set_style_radius(button, 12, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(button, 0, LV_PART_MAIN);
     lv_obj_set_style_bg_color(button,

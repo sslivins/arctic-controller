@@ -121,6 +121,10 @@ add_executable(test_i18n test_i18n.cpp)
 target_link_libraries(test_i18n PRIVATE arctic_main_host)
 add_test(NAME i18n COMMAND test_i18n)
 
+add_executable(test_filename_slug test_filename_slug.cpp)
+target_include_directories(test_filename_slug PRIVATE ${MAIN_DIR})
+add_test(NAME filename_slug COMMAND test_filename_slug)
+
 add_executable(test_nvs_fake test_nvs_fake.cpp)
 target_link_libraries(test_nvs_fake PRIVATE arctic_main_host)
 add_test(NAME nvs_fake COMMAND test_nvs_fake)

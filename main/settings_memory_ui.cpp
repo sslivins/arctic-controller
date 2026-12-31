@@ -86,7 +86,7 @@ extern "C" lv_obj_t* settings_memory_ui_create_banner(lv_obj_t* parent)
     lv_obj_t* banner = lv_obj_create(parent);
     lv_obj_set_size(banner, LV_PCT(100), LV_SIZE_CONTENT);
     lv_obj_set_style_min_height(banner, 76, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(banner, lv_color_hex(0x16213e), LV_PART_MAIN);  // card bg
+    lv_obj_set_style_bg_color(banner, UI_COLOR_PANEL, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(banner, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(banner, 2, LV_PART_MAIN);
     lv_obj_set_style_radius(banner, 12, LV_PART_MAIN);
@@ -143,7 +143,7 @@ extern "C" void settings_memory_ui_show_dialog(void)
         if (nvs_guard_new_version()) {
             ui_dialog_add_text(dlg, i18n_get(STR_SETTINGS_MEMORY_BODY_NEWER));
         }
-        // "Until it's repaired:" and the three steps as one left-aligned block.
+        // "Until it's repaired:" and the three steps as one block.
         char steps[900];
         size_t used = 0;
         auto add = [&](const char* s) {
@@ -159,7 +159,7 @@ extern "C" void settings_memory_ui_show_dialog(void)
         snprintf(line, sizeof(line), i18n_get(STR_SETTINGS_MEMORY_STEP_WEB_FMT), path);
         add(line);
         add(i18n_get(STR_SETTINGS_MEMORY_STEP_HA));
-        left_align(ui_dialog_add_text(dlg, steps));
+        ui_dialog_add_text(dlg, steps);
         ui_dialog_add_text(dlg, i18n_get(STR_SETTINGS_MEMORY_BODY_DEFAULTS_END));
     }
 
@@ -176,6 +176,13 @@ extern "C" void settings_memory_ui_show_dialog(void)
     snprintf(line, sizeof(line), i18n_get(STR_SETTINGS_MEMORY_DETAILS_FMT), reason);
     lv_obj_t* details = ui_dialog_add_text(dlg, line);
     if (details) lv_obj_set_user_data(details, (void*)"settings_memory_details");
+
+    // Left-align the whole body (message, steps, details), as the web does;
+    // only the title stays centred. Panel children: title, body..., actions.
+    if (lv_obj_t* panel = lv_obj_get_child(dlg, 0)) {
+        const uint32_t n = lv_obj_get_child_count(panel);
+        for (uint32_t i = 1; i + 1 < n; ++i) left_align(lv_obj_get_child(panel, i));
+    }
 
     const bool wifi_down = wifi_mgr_get_state() != WIFI_MGR_STATE_CONNECTED;
     const bool offer_wifi = defaults && wifi_down && s_open_wifi;
