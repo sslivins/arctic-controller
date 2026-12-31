@@ -40,6 +40,7 @@
 #include "heatpump_controller.h"
 #include "auth_manager.h"
 #include "nvs_guard.h"
+#include "psa/crypto.h"
 #include "ota_manager.h"
 #include "system_restart.h"
 #include <esp_partition.h>
@@ -4190,12 +4191,25 @@ static esp_err_t nvs_rescue_report_get_handler(httpd_req_t* req)
     cJSON_AddStringToObject(root, "mode_now", nvs_guard_mode_key(nvs_guard_mode()));
     const char* fixture = nvs_guard_fixture();
     if (fixture) cJSON_AddStringToObject(root, "fixture_now", fixture);
+    // The snapshot GET /api/diagnostics/nvs-image serves this boot. For the
+    // ram/new_version fixtures it is the damaged copy, so it differs from the
+    // live partition's SHA, which must stay unchanged before and after.
+    size_t snap_len = 0;
+    const uint8_t* snap = nvs_guard_snapshot(&snap_len);
+    size_t out_len = 0;
+    if (snap && psa_hash_compute(PSA_ALG_SHA_256, snap, snap_len, sha, sizeof(sha), &out_len) ==
+                    PSA_SUCCESS) {
+        hex32(hex, sha);
+        cJSON_AddStringToObject(root, "served_snapshot_sha256", hex);
+        cJSON_AddNumberToObject(root, "served_snapshot_bytes", snap_len);
+    }
     nvs_guard_test_report_t r;
     if (nvs_guard_test_report(&r)) {
         cJSON* rep = cJSON_AddObjectToObject(root, "report");
         cJSON_AddStringToObject(rep, "variant", r.variant);
         cJSON_AddStringToObject(rep, "mode", r.mode);
         cJSON_AddStringToObject(rep, "reason", r.reason);
+        if (r.rejected[0]) cJSON_AddStringToObject(rep, "rejected", r.rejected);
         cJSON_AddNumberToObject(rep, "lost", r.lost);
         cJSON_AddBoolToObject(rep, "auto_restarted", r.auto_restarted);
         cJSON_AddNumberToObject(rep, "uptime_s", r.uptime_s);
@@ -4210,6 +4224,8 @@ static esp_err_t nvs_rescue_report_get_handler(httpd_req_t* req)
         cJSON_AddNumberToObject(m, "internal_free_after", r.metrics.internal_free_after);
         cJSON_AddNumberToObject(m, "internal_largest_after", r.metrics.internal_largest_after);
         cJSON_AddNumberToObject(m, "stack_hwm_bytes", r.metrics.stack_hwm_bytes);
+        cJSON_AddNumberToObject(m, "max_step_us", r.metrics.max_step_us);
+        cJSON_AddNumberToObject(m, "yields", r.metrics.yields);
     }
     char* s = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);

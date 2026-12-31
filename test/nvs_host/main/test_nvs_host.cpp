@@ -28,6 +28,10 @@
 #include "nvs_guard.h"
 #include "nvs_partition.hpp"
 #include "nvs_raw_scan.h"
+#include "arctic_nvs_ram.h"
+#include "nvs_partition_manager.hpp"
+#include "nvs_storage.hpp"
+#include "psa/crypto.h"
 
 #include <time.h>
 
@@ -49,6 +53,7 @@ esp_err_t __real_esp_partition_read_raw(const esp_partition_t* p, size_t off, vo
 esp_err_t __real_esp_partition_write(const esp_partition_t* p, size_t off, const void* src, size_t len);
 esp_err_t __real_esp_partition_write_raw(const esp_partition_t* p, size_t off, const void* src,
                                          size_t len);
+esp_err_t __real_nvs_flash_init(void);
 }
 
 namespace {
@@ -68,6 +73,13 @@ struct Seam {
     size_t dirty_off = 0;
     esp_err_t erase_err = ESP_OK;
     esp_err_t read_err = ESP_OK;
+    // Mount boundary (nvs_flash_init returning). Ops before it are IDF's own
+    // mount repairs (allowed); the counters restart there, so any op counted
+    // afterwards came from the firmware.
+    bool at_boundary = false;
+    size_t idf_writes = 0, idf_erases = 0;
+    std::vector<uint8_t> boundary_image;
+    esp_err_t init_err = ESP_OK;  // forced mount result (generic mount error case)
 };
 Seam g;
 
@@ -127,6 +139,24 @@ extern "C" esp_err_t __wrap_esp_partition_write_raw(const esp_partition_t* p, si
         ++g.writes;
     }
     return __real_esp_partition_write_raw(p, off, src, len);
+}
+
+extern "C" esp_err_t __wrap_nvs_flash_init(void)
+{
+    esp_err_t err = __real_nvs_flash_init();
+    if (err == ESP_OK && g.init_err != ESP_OK) {
+        nvs_flash_deinit();  // a failed mount leaves nothing registered
+        err = g.init_err;
+    }
+    g.at_boundary = true;
+    g.idf_writes = g.writes;
+    g.idf_erases = g.erases;
+    g.writes = g.erases = 0;
+    const esp_partition_t* p =
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, "nvs");
+    g.boundary_image.resize(p->size);
+    __real_esp_partition_read_raw(p, 0, g.boundary_image.data(), p->size);
+    return err;
 }
 
 // ---------------------------------------------------------------------------
@@ -276,17 +306,82 @@ std::string blob_pattern(size_t n, unsigned seed)
     return s;
 }
 
+// Test-only EC P-256 pairs (generated for this harness, never used anywhere
+// else). Stored without a trailing NUL, as an upload may store them.
+const char kKeyA[] = R"(-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIMnBR+JVjo0n09u3TehpfuL3GgEOK6yw4DwWZ5F/THS8oAoGCCqGSM49
+AwEHoUQDQgAEcpkHudnHsMRjNcovolo9TMq/BmKOG1/QYYUT0D7l5lA/wqayFmWW
+VD/kWHiLq24eaqFiQJ55yaLtVUMsbRCmOg==
+-----END EC PRIVATE KEY-----
+)";
+const char kCertA[] = R"(-----BEGIN CERTIFICATE-----
+MIIBizCCATGgAwIBAgIUMX+2xlEHPlU4CSMLbfxWJUT6FXYwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPbnZzLWhvc3QtdGVzdC1hMCAXDTI2MTIzMTIxNTQyMFoYDzIx
+MjYxMjA3MjE1NDIwWjAaMRgwFgYDVQQDDA9udnMtaG9zdC10ZXN0LWEwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAARymQe52cewxGM1yi+iWj1Myr8GYo4bX9BhhRPQ
+PuXmUD/CprIWZZZUP+RYeIurbh5qoWJAnnnJou1VQyxtEKY6o1MwUTAdBgNVHQ4E
+FgQUOwr5dk7TxoUKUxupb/JWd8WT9yswHwYDVR0jBBgwFoAUOwr5dk7TxoUKUxup
+b/JWd8WT9yswDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEAwAyP
+SqHIZJ2jMZQRGRSH43GQuUG6sGxJfxJVU+LiOPsCIBX5UDThn8qGzA7kmkNr+WlF
+RRrl0Xm4PmkFUb7HzFKr
+-----END CERTIFICATE-----
+)";
+const char kKeyB[] = R"(-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIGNBnZb9xQREN4LAX1ZnyvEsFXHi9NpQZ8xosE2wI8/PoAoGCCqGSM49
+AwEHoUQDQgAEqT+Xj4ZcR/6/aGUiUTLPWbF2p4+jKKUweIK4JGLxGy9BNMRWyaH4
+0wJpiXcVgwfOxyt00Iv5qkHFtTbKrFwWfQ==
+-----END EC PRIVATE KEY-----
+)";
+
+enum class Auth { Good, NoPassHash, BadSessions };
+enum class Tls { None, Good, Mismatch };
+enum class Wifi { Good, EmptySsid, SsidOnly };
+
+struct Fx {
+    Auth auth = Auth::Good;
+    Tls tls = Tls::None;
+    Wifi wifi = Wifi::Good;
+    bool dup_blob = false;  // rewrite the multi-chunk blob once (two complete versions)
+};
+
+void set_u8(const char* ns, const char* key, uint8_t v)
+{
+    nvs_handle_t h;
+    CHECK(nvs_open(ns, NVS_READWRITE, &h) == ESP_OK, "open %s", ns);
+    CHECK(nvs_set_u8(h, key, v) == ESP_OK && nvs_commit(h) == ESP_OK, "%s/%s", ns, key);
+    nvs_close(h);
+}
+
 // Writes the settings a real unit has, plus a multi-chunk blob and churn, until
 // GC erases its first victim. Leaves the captured image in g.image.
-void build_gc_fixture(Oracle& o, bool bad_wifi)
+void build_gc_fixture(Oracle& o, const Fx& fx)
 {
     CHECK(nvs_flash_init() == ESP_OK, "fresh init");
+    // The full auth set auth_manager writes (web_en/api_en are u8 flags).
+    set_u8("auth", "web_en", 1);
+    set_u8("auth", "api_en", 1);
     CHECK(o.set("auth", "username", 's', "admin") == ESP_OK, "auth");
-    CHECK(o.set("auth", "pass_hash", 'b', blob_pattern(32, 1)) == ESP_OK, "auth");
+    if (fx.auth != Auth::NoPassHash) {
+        CHECK(o.set("auth", "pass_hash", 'b', blob_pattern(32, 1)) == ESP_OK, "auth");
+    }
     CHECK(o.set("auth", "api_key", 's', hexstr(32, 2)) == ESP_OK, "auth");
-    CHECK(o.set("wifi_creds", "ssid", 's', bad_wifi ? "" : "bench-ap") == ESP_OK, "wifi");
-    CHECK(o.set("wifi_creds", "password", 's', "correct horse") == ESP_OK, "wifi");
+    if (fx.auth == Auth::BadSessions) {
+        CHECK(o.set("auth", "sessions", 'b', blob_pattern(7, 9)) == ESP_OK, "auth");
+    }
+    CHECK(o.set("wifi_creds", "ssid", 's', fx.wifi == Wifi::EmptySsid ? "" : "bench-ap") == ESP_OK,
+          "wifi");
+    if (fx.wifi != Wifi::SsidOnly) {
+        CHECK(o.set("wifi_creds", "password", 's', "correct horse") == ESP_OK, "wifi");
+    }
+    if (fx.tls != Tls::None) {
+        CHECK(o.set("tls", "cert", 'b', std::string(kCertA, strlen(kCertA))) == ESP_OK, "tls");
+        const char* key = fx.tls == Tls::Good ? kKeyA : kKeyB;
+        CHECK(o.set("tls", "key", 'b', std::string(key, strlen(key))) == ESP_OK, "tls");
+    }
     CHECK(o.set("big", "blob", 'b', blob_pattern(6000, 3)) == ESP_OK, "blob");
+    if (fx.dup_blob) {
+        CHECK(o.set("big", "blob", 'b', blob_pattern(6000, 4)) == ESP_OK, "blob v2");
+    }
     for (int i = 0; i < 8; ++i) {
         char k[16];
         snprintf(k, sizeof(k), "p%d", i);
@@ -324,6 +419,13 @@ void build_gc_fixture(Oracle& o, bool bad_wifi)
     CHECK(ps.uninitialized == 0 && ps.freeing == 1, "fixture is not the no-free-page shape");
 }
 
+void build_gc_fixture(Oracle& o, bool bad_wifi)
+{
+    Fx fx;
+    if (bad_wifi) fx.wifi = Wifi::EmptySsid;
+    build_gc_fixture(o, fx);
+}
+
 uint32_t rd32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | static_cast<uint32_t>(p[3]) << 24; }
 void wr32(uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
 
@@ -351,34 +453,46 @@ std::vector<uint8_t> tear(std::vector<uint8_t> img, size_t victim_off, Tear t)
 
 // Boots the guard on `img` and checks the stage 1 promises. Returns the oracle verdict.
 Verdict boot_rescue(const std::vector<uint8_t>& img, const Oracle& o, nvs_store_mode_t want_mode,
-                    nvs_guard_reason_t want_reason)
+                    nvs_guard_reason_t want_reason, bool want_snapshot = true)
 {
     write_flash(img);
     g.writes = g.erases = 0;
+    g.at_boundary = false;
     nvs_guard_init();
+    CHECK(g.at_boundary, "nvs_flash_init was never called");
     const size_t init_writes = g.writes, init_erases = g.erases;
-    printf("  mode %s, reason %s; flash ops in failed init: %zu programs, %zu erases\n",
+    printf("  mode %s, reason %s; IDF mount: %zu programs, %zu erases; firmware after the "
+           "mount returned: %zu programs, %zu erases\n",
            nvs_guard_mode_key(nvs_guard_mode()), nvs_guard_reason_key(nvs_guard_reason()),
-           init_writes, init_erases);
+           g.idf_writes, g.idf_erases, init_writes, init_erases);
     CHECK(nvs_guard_mode() == want_mode, "mode %s", nvs_guard_mode_key(nvs_guard_mode()));
     CHECK(nvs_guard_reason() == want_reason, "reason %s", nvs_guard_reason_key(nvs_guard_reason()));
     CHECK(!nvs_guard_persistent(), "rescue must not be persistent");
 
-    // The export source is the flash as the failed mount left it, and flash
-    // never changes after that.
+    // The export source is the flash as the failed mount left it (captured at
+    // the boundary), and flash never changes after that.
     const std::vector<uint8_t> after_init = read_flash();
+    CHECK(after_init == g.boundary_image, "flash changed after the mount returned");
     size_t snap_len = 0;
     const uint8_t* snap = nvs_guard_snapshot(&snap_len);
-    CHECK(snap != nullptr && snap_len == after_init.size() &&
-              memcmp(snap, after_init.data(), snap_len) == 0,
-          "snapshot differs from flash");
-    CHECK(init_erases == 0, "the firmware erased the settings partition");
+    if (want_snapshot) {
+        CHECK(snap != nullptr && snap_len == after_init.size() &&
+                  memcmp(snap, after_init.data(), snap_len) == 0,
+              "snapshot differs from flash");
+    } else {
+        CHECK(snap == nullptr && snap_len == 0, "unexpected snapshot");
+    }
+    CHECK(init_erases == 0 && init_writes == 0,
+          "the firmware wrote or erased the settings partition after the mount failed");
 
     const nvs_guard_metrics_t* m = nvs_guard_metrics();
     printf("  metrics: total %" PRIu32 " us, snapshot %" PRIu32 " us, mount %" PRIu32
-           " us, PSRAM kept %" PRIu32 " B, lost %" PRIu32 ", groups reset %" PRIu32 "\n",
-           m->total_us, m->snapshot_us, m->mount_us, m->psram_retained, nvs_guard_lost_count(),
-           nvs_guard_dropped_group_count());
+           " us, longest step %" PRIu32 " us, %" PRIu32 " yields, PSRAM kept %" PRIu32
+           " B, lost %" PRIu32 " (absent %" PRIu32 ", possibly replaced %" PRIu32
+           ", unidentified %" PRIu32 "), groups reset %" PRIu32 "\n",
+           m->total_us, m->snapshot_us, m->mount_us, m->max_step_us, m->yields, m->psram_retained,
+           nvs_guard_lost_count(), nvs_guard_absent_count(), nvs_guard_replaced_count(),
+           nvs_guard_unidentified_count(), nvs_guard_dropped_group_count());
     for (uint32_t i = 0; i < nvs_guard_lost_name_count(); ++i) {
         printf("  not loaded: %s\n", nvs_guard_lost_name(i));
     }
@@ -394,11 +508,17 @@ Verdict boot_rescue(const std::vector<uint8_t>& img, const Oracle& o, nvs_store_
         for (int i = 0; i < 1000; ++i) {
             char k[16];
             snprintf(k, sizeof(k), "c%d", i % 30);
-            const std::string val = hexstr(100, i);
+            const std::string val = hexstr(400, i);
             if (nvs_set_str(h, k, val.c_str()) == ESP_OK && nvs_commit(h) == ESP_OK) ++ok;
         }
         nvs_close(h);
         CHECK(ok == 1000, "%d of 1000 RAM writes succeeded", ok);
+        arctic_nvs_ram_stats_t st = {};
+        CHECK(arctic_nvs_ram_get_stats("nvs", &st) == ESP_OK, "RAM stats");
+        printf("  RAM store: %" PRIu32 " programs, %" PRIu32 " erases, %" PRIu32 " refused\n",
+               st.writes, st.erases, st.rejected_writes);
+        CHECK(st.erases > 0, "the RAM store never garbage-collected");
+        CHECK(st.rejected_writes == 0, "IDF asked the RAM store to set a cleared bit");
     }
     CHECK(g.writes == 0 && g.erases == 0, "flash touched after the rescue: %zu programs, %zu erases",
           g.writes, g.erases);
@@ -548,6 +668,345 @@ void case_bad_header_crc()
 }
 
 // ---------------------------------------------------------------------------
+// Critical groups (nvs_guard.cpp check_critical_groups)
+// ---------------------------------------------------------------------------
+
+bool key_present(const char* ns, const char* key)
+{
+    nvs_handle_t h;
+    if (nvs_open(ns, NVS_READONLY, &h) != ESP_OK) return false;
+    nvs_type_t type;
+    const bool found = nvs_find_key(h, key, &type) == ESP_OK;
+    nvs_close(h);
+    return found;
+}
+
+bool group_dropped(const char* name)
+{
+    for (uint32_t i = 0; i < nvs_guard_dropped_group_count(); ++i) {
+        if (strcmp(nvs_guard_dropped_group(i), name) == 0) return true;
+    }
+    return false;
+}
+
+// Builds the torn-state fixture with `fx`, rescues it and checks that exactly
+// `dropped` (or no group) was reset, and that the rest came through intact.
+void group_case(const Fx& fx, const char* dropped)
+{
+    Oracle o;
+    build_gc_fixture(o, fx);
+    Verdict v = boot_rescue(tear(g.image, g.victim_off, Tear::State), o, NVS_STORE_RAM,
+                            NVS_GUARD_REASON_NO_FREE_PAGES);
+    CHECK(v.wrong == 0, "wrong values");
+    const uint32_t want = dropped ? 1 : 0;
+    CHECK(nvs_guard_dropped_group_count() == want, "%" PRIu32 " groups reset, want %" PRIu32,
+          nvs_guard_dropped_group_count(), want);
+    if (dropped) CHECK(group_dropped(dropped), "%s not reset", dropped);
+    // A reset group's keys are reported as the group, not as lost settings.
+    CHECK(nvs_guard_lost_count() == 0, "lost %" PRIu32, nvs_guard_lost_count());
+
+    const bool auth_kept = !group_dropped("sign_in");
+    for (const char* k : {"web_en", "api_en", "username", "api_key"}) {
+        CHECK(key_present("auth", k) == auth_kept, "auth/%s %s", k, auth_kept ? "missing" : "kept");
+    }
+    const bool wifi_kept = !group_dropped("wifi");
+    CHECK(key_present("wifi_creds", "ssid") == wifi_kept, "wifi ssid");
+    if (fx.tls != Tls::None) {
+        const bool tls_kept = !group_dropped("https_certificate");
+        CHECK(key_present("tls", "cert") == tls_kept && key_present("tls", "key") == tls_kept, "tls pair");
+    }
+    CHECK(key_present("big", "blob"), "non-critical settings kept");
+}
+
+void case_groups_valid()
+{
+    Fx fx;
+    fx.tls = Tls::Good;
+    group_case(fx, nullptr);
+}
+
+void case_auth_no_pass_hash()
+{
+    Fx fx;
+    fx.auth = Auth::NoPassHash;
+    group_case(fx, "sign_in");
+}
+
+void case_auth_bad_sessions()
+{
+    Fx fx;
+    fx.auth = Auth::BadSessions;
+    group_case(fx, "sign_in");
+}
+
+void case_tls_mismatch()
+{
+    Fx fx;
+    fx.tls = Tls::Mismatch;
+    group_case(fx, "https_certificate");
+}
+
+void case_wifi_ssid_only()
+{
+    Fx fx;
+    fx.wifi = Wifi::SsidOnly;
+    group_case(fx, "wifi");
+}
+
+// ---------------------------------------------------------------------------
+// Lost-settings report truthfulness (nvs_raw_scan + lost_visit)
+// ---------------------------------------------------------------------------
+
+size_t find_bytes(const std::vector<uint8_t>& img, const char* s, size_t n)
+{
+    size_t at = SIZE_MAX, count = 0;
+    for (size_t i = 0; i + n <= img.size(); ++i) {
+        if (memcmp(img.data() + i, s, n) == 0) {
+            at = i;
+            ++count;
+        }
+    }
+    CHECK(count == 1, "\"%s\" found %zu times", s, count);
+    return at;
+}
+
+bool lost_name_listed(const char* name)
+{
+    for (uint32_t i = 0; i < nvs_guard_lost_name_count(); ++i) {
+        if (strcmp(nvs_guard_lost_name(i), name) == 0) return true;
+    }
+    return false;
+}
+
+void case_corrupt_value()
+{
+    // One byte of a non-critical string's data flipped: IDF's data CRC check
+    // rejects it on read, so the setting is absent and must be reported.
+    Oracle o;
+    build_gc_fixture(o, false);
+    std::vector<uint8_t> img = tear(g.image, g.victim_off, Tear::State);
+    const size_t at = find_bytes(img, "pref-3", 7);
+    if (at != SIZE_MAX) img[at + 1] ^= 0x01;
+    boot_rescue(img, o, NVS_STORE_RAM, NVS_GUARD_REASON_NO_FREE_PAGES);
+    CHECK(nvs_guard_absent_count() == 1, "absent %" PRIu32, nvs_guard_absent_count());
+    CHECK(nvs_guard_replaced_count() == 0, "replaced %" PRIu32, nvs_guard_replaced_count());
+    CHECK(nvs_guard_lost_count() == 1, "lost %" PRIu32, nvs_guard_lost_count());
+    CHECK(lost_name_listed("prefs/p3"), "prefs/p3 not listed");
+    CHECK(!key_present("prefs", "p3"), "corrupt value still served");
+    CHECK(key_present("prefs", "p2") && key_present("prefs", "p4"), "neighbours kept");
+}
+
+// Marks every erased entry with key `key` WRITTEN again: the state a power cut
+// leaves when it lands after a rewrite's new copy, before the old one is
+// erased. Returns the number of entries revived.
+int revive_erased(std::vector<uint8_t>& img, const char* key)
+{
+    int n = 0;
+    for (size_t pg = 0; pg < img.size(); pg += 4096) {
+        uint8_t* page = img.data() + pg;
+        const uint32_t st = rd32(page);
+        if (st != nvs_raw::kPageActive && st != nvs_raw::kPageFull) continue;
+        for (int e = 0; e < 126; ++e) {
+            uint8_t& bm = page[nvs_raw::kEntryTableOffset + e / 4];
+            const int sh = (e % 4) * 2;
+            if (((bm >> sh) & 3) != nvs_raw::kEntryErased) continue;
+            const uint8_t* en = page + nvs_raw::kEntryDataOffset + e * nvs_raw::kEntrySize;
+            if (strncmp(reinterpret_cast<const char*>(en + 8), key, 16) != 0) continue;
+            bm = static_cast<uint8_t>((bm & ~(3 << sh)) | (nvs_raw::kEntryWritten << sh));
+            ++n;
+        }
+    }
+    return n;
+}
+
+void case_duplicated_blob()
+{
+    // Two complete versions of a multi-chunk blob. Whatever IDF serves, the
+    // report must call it replaced exactly when it is not the newest copy.
+    Oracle o;
+    Fx fx;
+    fx.dup_blob = true;
+    build_gc_fixture(o, fx);
+    std::vector<uint8_t> img = tear(g.image, g.victim_off, Tear::State);
+    const int revived = revive_erased(img, "blob");
+    printf("  revived %d erased blob entries\n", revived);
+    CHECK(revived >= 2, "the old blob version was not in the image");
+    boot_rescue(img, o, NVS_STORE_RAM, NVS_GUARD_REASON_NO_FREE_PAGES);
+
+    std::string got;
+    nvs_handle_t h;
+    size_t len = 0;
+    esp_err_t err = nvs_open("big", NVS_READONLY, &h);
+    if (err == ESP_OK) {
+        err = nvs_get_blob(h, "blob", nullptr, &len);
+        got.resize(len);
+        if (err == ESP_OK) err = nvs_get_blob(h, "blob", got.data(), &len);
+        nvs_close(h);
+    }
+    const std::string v1 = blob_pattern(6000, 3), v2 = blob_pattern(6000, 4);
+    const char* served = err != ESP_OK ? "nothing" : got == v2 ? "v2 (newest)" : got == v1 ? "v1 (old)" : "OTHER";
+    printf("  RAM store serves %s; report: absent %" PRIu32 ", replaced %" PRIu32 "\n", served,
+           nvs_guard_absent_count(), nvs_guard_replaced_count());
+    CHECK(err != ESP_OK || got == v1 || got == v2, "a mixed blob was served");
+    const bool listed = lost_name_listed("big/blob");
+    if (err == ESP_OK && got == v2) {
+        CHECK(!listed && nvs_guard_lost_count() == 0, "newest copy served but reported");
+    } else if (err == ESP_OK) {
+        CHECK(listed && nvs_guard_replaced_count() == 1, "old copy served but not reported");
+    } else {
+        CHECK(listed && nvs_guard_absent_count() == 1, "blob missing but not reported");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Failure paths (nvs_guard_faults) and a second boot
+// ---------------------------------------------------------------------------
+
+struct FaultCase {
+    nvs_guard_faults_t faults;
+    nvs_store_mode_t mode;
+    nvs_guard_reason_t reason;
+    bool snapshot;
+    bool store;
+};
+
+void fault_case(const FaultCase& fc, bool newer)
+{
+    Oracle o;
+    std::vector<uint8_t> img;
+    if (newer) {
+        CHECK(nvs_flash_init() == ESP_OK, "init");
+        o.set("auth", "username", 's', "admin");
+        nvs_flash_deinit();
+        img = read_flash();
+        CHECK(nvs_raw::make_newer_version(img.data(), img.size()), "make newer");
+    } else {
+        // The clear fault needs a group that fails its check.
+        Fx fx;
+        if (fc.faults.critical_clear) fx.wifi = Wifi::SsidOnly;
+        build_gc_fixture(o, fx);
+        img = tear(g.image, g.victim_off, Tear::State);
+    }
+    nvs_guard_faults = fc.faults;
+    boot_rescue(img, o, fc.mode, fc.reason, fc.snapshot);
+    CHECK(nvs_guard_has_store() == fc.store, "has_store %d", nvs_guard_has_store());
+    CHECK(nvs_guard_new_version() == newer, "new_version flag %d", nvs_guard_new_version());
+    if (fc.store && fc.mode == NVS_STORE_DEGRADED) {
+        CHECK(!key_present("auth", "username"), "defaults store has the saved username");
+    }
+    // IDF's own mount may repair before it fails (allowed); nothing after.
+    CHECK(read_flash() == g.boundary_image, "flash changed after the mount returned");
+}
+
+nvs_guard_faults_t F(bool snap_alloc, bool snap_read, bool ram_alloc, bool ram_mount, bool crit,
+                     bool blank_alloc, bool blank_mount)
+{
+    nvs_guard_faults_t f = {};
+    f.snap_alloc = snap_alloc;
+    f.snap_read = snap_read;
+    f.ram_alloc = ram_alloc;
+    f.ram_mount = ram_mount;
+    f.critical_clear = crit;
+    f.blank_alloc = blank_alloc;
+    f.blank_mount = blank_mount;
+    return f;
+}
+
+constexpr auto kD = NVS_STORE_DEGRADED;
+
+void case_generic_mount_error()
+{
+    // Any error other than the two approved ones: no snapshot, defaults.
+    Oracle o;
+    CHECK(nvs_flash_init() == ESP_OK, "init");
+    o.set("auth", "username", 's', "admin");
+    nvs_flash_deinit();
+    const std::vector<uint8_t> img = read_flash();
+    g.init_err = ESP_ERR_NVS_CORRUPT_KEY_PART;
+    boot_rescue(img, o, kD, NVS_GUARD_REASON_MOUNT_ERROR, false);
+    g.init_err = ESP_OK;
+    CHECK(nvs_guard_has_store(), "blank store");
+    CHECK(!nvs_guard_new_version(), "new_version flag");
+    CHECK(read_flash() == img, "flash changed");
+}
+
+void case_second_boot()
+{
+    // The same damaged flash on two boots in a row: same rescue both times,
+    // and the flash never changes.
+    Oracle o;
+    build_gc_fixture(o, false);
+    const std::vector<uint8_t> img = tear(g.image, g.victim_off, Tear::State);
+    boot_rescue(img, o, NVS_STORE_RAM, NVS_GUARD_REASON_NO_FREE_PAGES);
+    const std::vector<uint8_t> first_boundary = g.boundary_image;
+    nvs_guard_host_reset();
+    printf("  second boot\n");
+    g.at_boundary = false;
+    g.writes = g.erases = 0;
+    nvs_guard_init();
+    CHECK(g.at_boundary && g.writes == 0 && g.erases == 0, "second boot touched flash");
+    CHECK(nvs_guard_mode() == NVS_STORE_RAM, "second boot mode %s", nvs_guard_mode_key(nvs_guard_mode()));
+    const bool same = g.boundary_image == first_boundary;
+    printf("  second IDF mount: %zu programs, %zu erases; flash %s the first boot's\n", g.idf_writes,
+           g.idf_erases, same ? "same as" : "differs from");
+    CHECK(read_flash() == g.boundary_image, "flash changed after the second mount returned");
+    CHECK(same, "IDF's mount repaired again on the second boot");
+    Verdict v = check_oracle(o, false);
+    CHECK(v.wrong == 0 && v.absent == 0 && v.stale == 0, "second boot values");
+}
+
+// ---------------------------------------------------------------------------
+// RAM store NOR semantics (components/nvs_flash/src/arctic_nvs_ram.cpp)
+// ---------------------------------------------------------------------------
+
+#ifndef ESP_ERR_FLASH_OP_FAIL
+#define ESP_ERR_FLASH_OP_FAIL (ESP_ERR_FLASH_BASE + 1)
+#endif
+
+void case_nor_sequence()
+{
+    // Normal use (mount, GC, 1,000 writes) never asks for a 0->1 bit (checked
+    // in boot_rescue). A write that would is refused whole, bytes unchanged.
+    Oracle o;
+    build_gc_fixture(o, false);
+    boot_rescue(tear(g.image, g.victim_off, Tear::State), o, NVS_STORE_RAM,
+                NVS_GUARD_REASON_NO_FREE_PAGES);
+    nvs::Storage* st = nvs::NVSPartitionManager::get_instance()->lookup_storage_from_name("nvs");
+    CHECK(st != nullptr, "RAM storage");
+    if (st == nullptr) return;
+    nvs::Partition* part = const_cast<nvs::Partition*>(st->getPart());
+    uint8_t before[32], after[32], want[32];
+    CHECK(part->read_raw(0, before, sizeof(before)) == ESP_OK, "read");
+    arctic_nvs_ram_stats_t s0 = {}, s1 = {};
+    arctic_nvs_ram_get_stats("nvs", &s0);
+
+    // Same bytes, except byte 4 gets a 1 where the page has a 0 (sequence no.
+    // bytes are never all-FF on a used page) and byte 0 clears a bit.
+    memcpy(want, before, sizeof(want));
+    want[0] &= 0xfe;
+    size_t one = SIZE_MAX;
+    for (size_t i = 4; i < sizeof(want) && one == SIZE_MAX; ++i) {
+        if (want[i] != 0xff) one = i;
+    }
+    CHECK(one != SIZE_MAX, "page header is all FF");
+    if (one == SIZE_MAX) return;
+    want[one] = 0xff;
+    const esp_err_t err = part->write_raw(0, want, sizeof(want));
+    CHECK(part->read_raw(0, after, sizeof(after)) == ESP_OK, "read back");
+    arctic_nvs_ram_get_stats("nvs", &s1);
+    printf("  0->1 write: %s; refused %" PRIu32 " -> %" PRIu32 "\n", esp_err_to_name(err),
+           s0.rejected_writes, s1.rejected_writes);
+    CHECK(err == ESP_ERR_FLASH_OP_FAIL, "0->1 write returned %s", esp_err_to_name(err));
+    CHECK(memcmp(before, after, sizeof(before)) == 0, "a refused write changed bytes");
+    CHECK(s1.rejected_writes == s0.rejected_writes + 1, "refusal not counted");
+    CHECK(s1.writes == s0.writes, "refused write counted as applied");
+
+    // Clearing bits only is a normal program.
+    uint8_t clr[4] = {before[28], before[29], before[30], before[31]};
+    CHECK(part->write_raw(28, clr, sizeof(clr)) == ESP_OK, "identical rewrite refused");
+}
+
+// ---------------------------------------------------------------------------
 // Vendored erase-verify fix (components/nvs_flash/src/nvs_partition.cpp)
 // ---------------------------------------------------------------------------
 
@@ -600,6 +1059,34 @@ const Case kCases[] = {
     {"new_version", case_new_version},
     {"bad_header_crc", case_bad_header_crc},
     {"erase_verify", case_erase_verify},
+    {"groups_valid", case_groups_valid},
+    {"auth_no_pass_hash", case_auth_no_pass_hash},
+    {"auth_bad_sessions", case_auth_bad_sessions},
+    {"tls_mismatch", case_tls_mismatch},
+    {"wifi_ssid_only", case_wifi_ssid_only},
+    {"corrupt_value", case_corrupt_value},
+    {"duplicated_blob", case_duplicated_blob},
+    {"generic_mount_error", case_generic_mount_error},
+    {"second_boot", case_second_boot},
+    {"nor_sequence", case_nor_sequence},
+    {"fault_snap_alloc",
+     [] { fault_case({F(1, 0, 0, 0, 0, 0, 0), kD, NVS_GUARD_REASON_SNAPSHOT_FAILED, false, true}, false); }},
+    {"fault_snap_read",
+     [] { fault_case({F(0, 1, 0, 0, 0, 0, 0), kD, NVS_GUARD_REASON_SNAPSHOT_FAILED, false, true}, false); }},
+    {"fault_ram_alloc",
+     [] { fault_case({F(0, 0, 1, 0, 0, 0, 0), kD, NVS_GUARD_REASON_RAM_MOUNT_FAILED, true, true}, false); }},
+    {"fault_ram_mount",
+     [] { fault_case({F(0, 0, 0, 1, 0, 0, 0), kD, NVS_GUARD_REASON_RAM_MOUNT_FAILED, true, true}, false); }},
+    {"fault_critical_clear",
+     [] { fault_case({F(0, 0, 0, 0, 1, 0, 0), kD, NVS_GUARD_REASON_CRITICAL_CHECK_FAILED, true, true}, false); }},
+    {"fault_no_store_alloc",
+     [] { fault_case({F(0, 0, 1, 0, 0, 1, 0), kD, NVS_GUARD_REASON_RAM_MOUNT_FAILED, true, false}, false); }},
+    {"fault_no_store_mount",
+     [] { fault_case({F(0, 0, 0, 1, 0, 0, 1), kD, NVS_GUARD_REASON_RAM_MOUNT_FAILED, true, false}, false); }},
+    {"fault_new_version_no_snapshot",
+     [] { fault_case({F(1, 0, 0, 0, 0, 0, 0), kD, NVS_GUARD_REASON_NEW_VERSION, false, true}, true); }},
+    {"fault_new_version_no_store",
+     [] { fault_case({F(0, 0, 0, 0, 0, 0, 1), kD, NVS_GUARD_REASON_NEW_VERSION, true, false}, true); }},
 };
 
 }  // namespace
@@ -611,6 +1098,7 @@ extern "C" void app_main(void)
         for (const Case& c : kCases) printf("%s\n", c.name);
         exit(want ? 0 : 2);
     }
+    psa_crypto_init();  // mbedtls_pk_check_pair (TLS group check) needs PSA
     for (const Case& c : kCases) {
         if (strcmp(c.name, want) == 0) {
             printf("case %s\n", c.name);

@@ -19,9 +19,9 @@ extern "C" {
 
 /** Program/erase counters for one RAM store (for tests and diagnostics). */
 typedef struct {
-    uint32_t writes;            ///< write/write_raw calls that changed or could change bytes
+    uint32_t writes;            ///< write/write_raw calls applied
     uint32_t erases;            ///< erase_range calls
-    uint32_t zero_to_one_bits;  ///< writes that asked to set a bit already cleared (ignored, as on NOR flash)
+    uint32_t rejected_writes;   ///< writes refused whole because they asked to set a cleared bit
 } arctic_nvs_ram_stats_t;
 
 /**
@@ -29,7 +29,9 @@ typedef struct {
  *
  * - `size` must be a non-zero multiple of 4096. `buf` stays owned by the
  *   caller and must outlive the mount (until arctic_nvs_ram_unmount()).
- * - Writes behave like NOR flash: a program can only clear bits (dst &= src),
+ * - Writes behave like NOR flash: a program can only clear bits (dst &= src);
+ *   a write that would set a cleared bit fails whole (ESP_ERR_FLASH_OP_FAIL,
+ *   nothing changed),
  *   erase sets 4096-byte sectors to 0xFF.
  * - Takes the NVS lock for the registration. At most two RAM stores exist at
  *   once.

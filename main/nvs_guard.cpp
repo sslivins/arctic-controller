@@ -12,6 +12,7 @@
 
 #include "arctic_nvs_ram.h"
 #include "nvs_raw_scan.h"
+#include "auth_blobs.h"
 
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
@@ -24,6 +25,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "mbedtls/pk.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/x509_crt.h"
 
 #include <ctype.h>
@@ -44,6 +46,14 @@
 #endif
 
 static const char* TAG = "nvs_guard";
+
+// Host-harness fault injection (test/nvs_host); compiled out of firmware.
+#ifdef NVS_GUARD_HOST_TEST
+#define FAULT(name) (nvs_guard_faults.name)
+#else
+#define FAULT(name) false
+#endif
+
 
 static_assert(NVS_STORE_RAM == 1 && NVS_STORE_DEGRADED == 2,
               "event_log.h EVENT_SETTINGS_MEMORY_* mode values");
@@ -69,7 +79,11 @@ struct State {
     uint8_t* ram = nullptr;    // the mounted RAM store, if any
     size_t ram_len = 0;
     size_t ram_alloc = 0;      // bytes allocated for `ram` (may exceed ram_len)
-    uint32_t lost = 0;
+    uint32_t lost = 0;          // absent + replaced + unidentified (+1 if the scan was cut short)
+    uint32_t absent = 0;        // in the snapshot, not served by the RAM store
+    uint32_t replaced = 0;      // served, but possibly an older value
+    uint32_t unidentified = 0;  // damaged entries with no trustworthy name
+    bool scan_complete = true;
     uint32_t lost_names = 0;
     char lost_name[kMaxLostNames][kNameLen] = {};
     uint32_t dropped = 0;
@@ -102,27 +116,43 @@ uint32_t us_since(int64_t t0)
 
 enum class Check { Present, Absent, Bad };
 
-Check str_check(nvs_handle_t h, const char* key, size_t min_len, size_t max_len,
-                bool (*ok_char)(const char* s, size_t n))
+// Reads a whole string (with its NUL) into buf. Bad on any read error, a
+// length outside [min_len, max_len] or an embedded NUL.
+Check str_read(nvs_handle_t h, const char* key, char* buf, size_t cap, size_t min_len,
+               size_t max_len, size_t* out_len)
 {
     size_t len = 0;
     esp_err_t err = nvs_get_str(h, key, nullptr, &len);
     if (err == ESP_ERR_NVS_NOT_FOUND) return Check::Absent;
-    if (err != ESP_OK || len == 0 || len - 1 < min_len || len - 1 > max_len) return Check::Bad;
-    char buf[96];
-    if (len > sizeof(buf)) return Check::Bad;
+    if (err != ESP_OK || len == 0 || len > cap || len - 1 < min_len || len - 1 > max_len) {
+        return Check::Bad;
+    }
     if (nvs_get_str(h, key, buf, &len) != ESP_OK) return Check::Bad;
     if (strnlen(buf, len) != len - 1) return Check::Bad;
-    if (ok_char && !ok_char(buf, len - 1)) return Check::Bad;
+    *out_len = len - 1;
     return Check::Present;
 }
 
-bool printable(const char* p, size_t n)
+// Reads a whole blob of at most `cap` bytes into buf (the full contents, so
+// every chunk is read and CRC-checked by IDF, not just the index).
+Check blob_read(nvs_handle_t h, const char* key, void* buf, size_t cap, size_t* out_len)
 {
-    for (size_t i = 0; i < n; ++i) {
-        if (p[i] < 0x20 || p[i] > 0x7e) return false;
-    }
-    return true;
+    size_t len = 0;
+    esp_err_t err = nvs_get_blob(h, key, nullptr, &len);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return Check::Absent;
+    if (err != ESP_OK || len > cap) return Check::Bad;
+    size_t got = len;
+    if (nvs_get_blob(h, key, buf, &got) != ESP_OK || got != len) return Check::Bad;
+    *out_len = len;
+    return Check::Present;
+}
+
+Check u8_bool(nvs_handle_t h, const char* key)
+{
+    uint8_t v = 0;
+    esp_err_t err = nvs_get_u8(h, key, &v);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return Check::Absent;
+    return err == ESP_OK && v <= 1 ? Check::Present : Check::Bad;
 }
 
 bool hex(const char* p, size_t n)
@@ -133,13 +163,80 @@ bool hex(const char* p, size_t n)
     return true;
 }
 
-bool any_bytes(const char*, size_t) { return true; }
-
-bool wifi_password(const char* p, size_t n)
+// The "auth" namespace as auth_mgr_init() leaves it: web_en, api_en,
+// username, pass_hash and api_key are written together on every first boot
+// and never erased, so either all five are present and well-formed or the
+// group is unusable. The optional blobs (ha_hash, ha_clients, sessions) must
+// pass the loader's own checks (auth_blobs.h) when present.
+bool auth_group_ok(nvs_handle_t h)
 {
-    if (n == 0) return true;                 // open network
-    if (n == 64) return hex(p, n);           // raw PSK
-    return n >= 8 && n <= 63 && printable(p, n);
+    char str[AUTH_MAX_USERNAME_LEN + 1];
+    size_t n = 0;
+    uint8_t hash[auth_blobs::kPassHashLen];
+    const Check web = u8_bool(h, "web_en");
+    const Check api = u8_bool(h, "api_en");
+    const Check user = str_read(h, "username", str, sizeof(str), 1, AUTH_MAX_USERNAME_LEN, &n);
+    bool ok = user != Check::Present || auth_blobs::username_valid(str, n);
+    const Check pass = blob_read(h, "pass_hash", hash, sizeof(hash), &n);
+    ok = ok && (pass != Check::Present || n == sizeof(hash));
+    char key[AUTH_API_KEY_LEN + 1];
+    const Check akey = str_read(h, "api_key", key, sizeof(key), 0, AUTH_API_KEY_LEN, &n);
+    ok = ok && (akey != Check::Present || auth_blobs::api_key_valid(key, n));
+    mbedtls_platform_zeroize(hash, sizeof(hash));
+    mbedtls_platform_zeroize(key, sizeof(key));
+    if (!ok) return false;
+
+    const Check required[] = {web, api, user, pass, akey};
+    int present = 0;
+    for (Check c : required) {
+        if (c == Check::Bad) return false;
+        if (c == Check::Present) ++present;
+    }
+    // Optional members only make sense next to a complete required set.
+    uint8_t ha[auth_blobs::kPassHashLen];
+    const Check ha_hash = blob_read(h, "ha_hash", ha, sizeof(ha), &n);
+    mbedtls_platform_zeroize(ha, sizeof(ha));
+    if (ha_hash == Check::Bad || (ha_hash == Check::Present && n != sizeof(ha))) return false;
+
+    auth_blobs::stored_clients_t clients;
+    memset(&clients, 0, sizeof(clients));
+    const Check cl = blob_read(h, "ha_clients", &clients, sizeof(clients), &n);
+    const bool clients_ok = cl == Check::Absent || (cl == Check::Present && auth_blobs::clients_valid(&clients, n));
+    mbedtls_platform_zeroize(&clients, sizeof(clients));
+    if (!clients_ok) return false;
+
+    auth_blobs::stored_sessions_t sess;
+    memset(&sess, 0, sizeof(sess));
+    const Check se = blob_read(h, "sessions", &sess, sizeof(sess), &n);
+    const bool sessions_ok = se == Check::Absent || (se == Check::Present && auth_blobs::sessions_valid(&sess, n));
+    mbedtls_platform_zeroize(&sess, sizeof(sess));
+    if (!sessions_ok) return false;
+
+    const bool any_optional = ha_hash == Check::Present || cl == Check::Present || se == Check::Present;
+    if (present == 0) return !any_optional;  // namespace with nothing usable in it
+    return present == 5;
+}
+
+// wifi_mgr_save_credentials() writes ssid and password together (an explicit
+// "" for open networks), and the forget path erases both. One without the
+// other is a torn group: never let a lone SSID come up as an open network.
+// Password: open (""), an 8..63-byte passphrase, or 64 hex digits (raw PSK).
+bool wifi_group_ok(nvs_handle_t h)
+{
+    char ssid[33];
+    char pass[65];
+    size_t sn = 0, pn = 0;
+    const Check sc = str_read(h, "ssid", ssid, sizeof(ssid), 1, 32, &sn);
+    const Check pc = str_read(h, "password", pass, sizeof(pass), 0, 64, &pn);
+    bool ok = sc != Check::Bad && pc != Check::Bad && sc == pc;
+    if (ok && pc == Check::Present) {
+        ok = pn == 0 || (pn >= 8 && pn <= 63) || (pn == 64 && hex(pass, pn));
+        for (size_t i = 0; ok && i < pn && pn < 64; ++i) {
+            ok = static_cast<unsigned char>(pass[i]) >= 0x20 && pass[i] != 0x7f;
+        }
+    }
+    mbedtls_platform_zeroize(pass, sizeof(pass));
+    return ok;
 }
 
 Check blob_size(nvs_handle_t h, const char* key, size_t* out_len)
@@ -151,65 +248,6 @@ Check blob_size(nvs_handle_t h, const char* key, size_t* out_len)
     *out_len = len;
     return Check::Present;
 }
-
-Check blob_exact(nvs_handle_t h, const char* key, size_t want)
-{
-    size_t len = 0;
-    Check c = blob_size(h, key, &len);
-    if (c == Check::Present && len != want) return Check::Bad;
-    return c;
-}
-
-// auth_manager.cpp: stored_clients_t = 8-byte header + count * 86, version 1,
-// at most AUTH_INTEGRATION_MAX_CLIENTS (4).
-Check ha_clients(nvs_handle_t h)
-{
-    size_t len = 0;
-    Check c = blob_size(h, "ha_clients", &len);
-    if (c != Check::Present) return c;
-    if (len < 8 || len > 8 + 4 * 86 || (len - 8) % 86 != 0) return Check::Bad;
-    uint8_t hdr[8];
-    size_t hl = sizeof(hdr);
-    uint8_t full[8 + 4 * 86];
-    size_t fl = len;
-    if (nvs_get_blob(h, "ha_clients", full, &fl) != ESP_OK || fl != len) return Check::Bad;
-    memcpy(hdr, full, hl);
-    if (hdr[0] != 1 || hdr[1] > 4 || len != 8 + static_cast<size_t>(hdr[1]) * 86) return Check::Bad;
-    return Check::Present;
-}
-
-// auth_manager.cpp: stored_sessions_t = version, count, count * 40.
-Check sessions(nvs_handle_t h)
-{
-    size_t len = 0;
-    Check c = blob_size(h, "sessions", &len);
-    if (c != Check::Present) return c;
-    if (len < 2 || len > 2 + 4 * 40) return Check::Bad;
-    uint8_t buf[2 + 4 * 40];
-    size_t bl = len;
-    if (nvs_get_blob(h, "sessions", buf, &bl) != ESP_OK || bl != len) return Check::Bad;
-    if (buf[0] != 1 || buf[1] > 4 || len != 2 + static_cast<size_t>(buf[1]) * 40) return Check::Bad;
-    return Check::Present;
-}
-
-bool auth_group_ok(nvs_handle_t h)
-{
-    if (str_check(h, "username", 1, 32, printable) == Check::Bad) return false;
-    if (blob_exact(h, "pass_hash", 32) == Check::Bad) return false;
-    if (str_check(h, "api_key", 32, 32, hex) == Check::Bad) return false;
-    if (blob_exact(h, "ha_hash", 32) == Check::Bad) return false;
-    if (ha_clients(h) == Check::Bad) return false;
-    if (sessions(h) == Check::Bad) return false;
-    return true;
-}
-
-bool wifi_group_ok(nvs_handle_t h)
-{
-    if (str_check(h, "ssid", 1, 32, any_bytes) == Check::Bad) return false;
-    if (str_check(h, "password", 0, 64, wifi_password) == Check::Bad) return false;
-    return true;
-}
-
 // Both or neither; when present the certificate must parse and match the key.
 bool tls_pair_ok(nvs_handle_t h, const char* cert_key, const char* key_key)
 {
@@ -220,22 +258,32 @@ bool tls_pair_ok(nvs_handle_t h, const char* cert_key, const char* key_key)
     if (cc != Check::Present || kc != Check::Present) return false;
     if (cl == 0 || cl > 4000 || kl == 0 || kl > 2000) return false;  // TLS_MAX_*_LEN
 
-    uint8_t* buf = psram_alloc(cl + kl);
+    // Each PEM gets its own NUL: uploads store the text with or without one
+    // (tls_manager.cpp pem_dup normalises the same way before parsing).
+    const size_t total = cl + 1 + kl + 1;
+    uint8_t* buf = psram_alloc(total);
     if (buf == nullptr) return false;
-    bool ok = nvs_get_blob(h, cert_key, buf, &cl) == ESP_OK &&
-              nvs_get_blob(h, key_key, buf + cl, &kl) == ESP_OK;
-    if (ok) {
+    memset(buf, 0, total);
+    uint8_t* kbuf = buf + cl + 1;
+    size_t cg = cl, kg = kl;
+    bool ok = nvs_get_blob(h, cert_key, buf, &cg) == ESP_OK && cg == cl &&
+              nvs_get_blob(h, key_key, kbuf, &kg) == ESP_OK && kg == kl;
+    while (cl > 0 && buf[cl - 1] == '\0') --cl;
+    while (kl > 0 && kbuf[kl - 1] == '\0') --kl;
+    if (ok && cl > 0 && kl > 0) {
         mbedtls_x509_crt crt;
         mbedtls_pk_context pk;
         mbedtls_x509_crt_init(&crt);
         mbedtls_pk_init(&pk);
-        ok = mbedtls_x509_crt_parse(&crt, buf, cl) == 0 &&
-             mbedtls_pk_parse_key(&pk, buf + cl, kl, nullptr, 0) == 0 &&
+        ok = mbedtls_x509_crt_parse(&crt, buf, cl + 1) == 0 &&
+             mbedtls_pk_parse_key(&pk, kbuf, kl + 1, nullptr, 0) == 0 &&
              mbedtls_pk_check_pair(&crt.pk, &pk) == 0;
         mbedtls_pk_free(&pk);
         mbedtls_x509_crt_free(&crt);
+    } else {
+        ok = false;
     }
-    memset(buf, 0, cl + kl);
+    mbedtls_platform_zeroize(buf, total);
     heap_caps_free(buf);
     return ok;
 }
@@ -277,6 +325,7 @@ bool check_critical_groups()
         if (ok) continue;
 
         ESP_LOGW(TAG, "Saved %s settings failed a sanity check; using defaults for them", g.name);
+        if (FAULT(critical_clear)) return false;
         err = nvs_open_from_partition(kLabel, g.ns, NVS_READWRITE, &h);
         if (err != ESP_OK) return false;
         for (const char* const* k = g.keys; *k; ++k) {
@@ -292,79 +341,190 @@ bool check_critical_groups()
 }
 
 // ---------------------------------------------------------------------------
-// Lost-settings report: CRC-valid keys in the snapshot that the RAM store no
-// longer has. The names come from the damaged image, so only names made of
-// [A-Za-z0-9_.-] are shown; the rest are counted. A key IDF kept may still be
-// an older copy of the value; that is the accepted risk in #461.
+// Lost-settings report. nvs_raw::scan_keys() resolves every setting in the
+// snapshot (newest intact copy, and whether a damaged or incomplete copy is
+// newer). Each is compared with what the RAM store serves:
+//   - not served:                              absent
+//   - served, but a newer copy is damaged:     possibly replaced (old value)
+//   - served, value differs from newest intact: possibly replaced
+// Damaged entries whose namespace or name can't be trusted are only counted.
+// Names come from the damaged image, so only [A-Za-z0-9_.-] names are shown.
+// Keys of a critical group that was reset are reported as that group instead.
 // ---------------------------------------------------------------------------
 
-struct LostCtx {
-    uint32_t* seen;  // FNV-1a hashes of reported (ns, key), to count each once
-    size_t seen_n;
-    size_t seen_cap;
-};
-
-uint32_t fnv(const char* a, const char* b)
+bool in_dropped_group(const char* ns, const char* key)
 {
-    uint32_t h = 2166136261u;
-    for (const char* p = a; *p; ++p) { h ^= static_cast<uint8_t>(*p); h *= 16777619u; }
-    h ^= '/'; h *= 16777619u;
-    for (const char* p = b; *p; ++p) { h ^= static_cast<uint8_t>(*p); h *= 16777619u; }
-    return h;
-}
-
-bool lost_visit(const nvs_raw::KeyEntry& e, void* vctx)
-{
-    LostCtx* ctx = static_cast<LostCtx*>(vctx);
-    const uint32_t h = fnv(e.ns, e.key);
-    for (size_t i = 0; i < ctx->seen_n; ++i) {
-        if (ctx->seen[i] == h) return true;
-    }
-    if (ctx->seen_n < ctx->seen_cap) ctx->seen[ctx->seen_n++] = h;
-
-    bool present = false;
-    if (e.ns[0] != '\0') {
-        nvs_handle_t nh = 0;
-        if (nvs_open_from_partition(kLabel, e.ns, NVS_READONLY, &nh) == ESP_OK) {
-            nvs_type_t t;
-            present = nvs_find_key(nh, e.key, &t) == ESP_OK;
-            nvs_close(nh);
+    for (uint32_t i = 0; i < s.dropped; ++i) {
+        for (const Group& g : kGroups) {
+            if (strcmp(g.name, s.dropped_group[i]) != 0 || strcmp(g.ns, ns) != 0) continue;
+            for (const char* const* k = g.keys; *k; ++k) {
+                if (strcmp(*k, key) == 0) return true;
+            }
         }
     }
-    if (present) return true;
-    ++s.lost;
-    if (e.printable && s.lost_names < kMaxLostNames) {
-        snprintf(s.lost_name[s.lost_names++], kNameLen, "%.15s/%.15s", e.ns, e.key);
+    return false;
+}
+
+enum class Served { Absent, Same, Different };
+
+// Reads the RAM store's value of k (a real read, so IDF's data-CRC check
+// runs) and compares it with the snapshot's newest intact copy.
+Served served_value(nvs_handle_t h, const nvs_raw::KeyReport& k)
+{
+    auto verdict = [&](esp_err_t err, const void* v, size_t n) {
+        if (err == ESP_ERR_NVS_NOT_FOUND) return Served::Absent;
+        if (err != ESP_OK || !k.has_intact) return Served::Different;
+        return n == k.value_size && nvs_raw::value_crc(v, n) == k.value_crc ? Served::Same
+                                                                            : Served::Different;
+    };
+    if (k.type == nvs_raw::kTypeStr || k.type == nvs_raw::kTypeBlob ||
+        k.type == nvs_raw::kTypeBlobIdx) {
+        const bool str = k.type == nvs_raw::kTypeStr;
+        size_t len = 0;
+        esp_err_t err = str ? nvs_get_str(h, k.key, nullptr, &len)
+                            : nvs_get_blob(h, k.key, nullptr, &len);
+        if (err != ESP_OK) return verdict(err, nullptr, 0);
+        uint8_t* buf = psram_alloc(len ? len : 1);
+        if (buf == nullptr) return Served::Different;  // can't confirm it
+        err = str ? nvs_get_str(h, k.key, reinterpret_cast<char*>(buf), &len)
+                  : nvs_get_blob(h, k.key, buf, &len);
+        const Served r = verdict(err, buf, len);
+        heap_caps_free(buf);
+        return r;
     }
+    uint8_t v[8] = {};
+    esp_err_t err = ESP_ERR_NVS_TYPE_MISMATCH;
+    switch (k.type) {
+        case 0x01: err = nvs_get_u8(h, k.key, v); break;
+        case 0x11: err = nvs_get_i8(h, k.key, reinterpret_cast<int8_t*>(v)); break;
+        case 0x02: err = nvs_get_u16(h, k.key, reinterpret_cast<uint16_t*>(v)); break;
+        case 0x12: err = nvs_get_i16(h, k.key, reinterpret_cast<int16_t*>(v)); break;
+        case 0x04: err = nvs_get_u32(h, k.key, reinterpret_cast<uint32_t*>(v)); break;
+        case 0x14: err = nvs_get_i32(h, k.key, reinterpret_cast<int32_t*>(v)); break;
+        case 0x08: err = nvs_get_u64(h, k.key, reinterpret_cast<uint64_t*>(v)); break;
+        case 0x18: err = nvs_get_i64(h, k.key, reinterpret_cast<int64_t*>(v)); break;
+        default: break;
+    }
+    return verdict(err, v, k.type & 0x0f);
+}
+
+void note_lost(const nvs_raw::KeyReport& k)
+{
+    if (k.printable && s.lost_names < kMaxLostNames) {
+        snprintf(s.lost_name[s.lost_names++], kNameLen, "%.15s/%.15s", k.ns, k.key);
+    }
+}
+
+bool lost_visit(const nvs_raw::KeyReport& k, void*)
+{
+    if (in_dropped_group(k.ns, k.key)) return true;
+    nvs_handle_t h = 0;
+    Served sv = Served::Absent;
+    if (nvs_open_from_partition(kLabel, k.ns, NVS_READONLY, &h) == ESP_OK) {
+        sv = served_value(h, k);
+        nvs_close(h);
+    }
+    if (sv == Served::Same && !k.newer_damaged) return true;  // newest intact copy loaded
+    if (sv == Served::Absent) {
+        ++s.absent;
+    } else {
+        ++s.replaced;
+    }
+    note_lost(k);
     return true;
 }
 
 void report_lost()
 {
-    LostCtx ctx{};
-    ctx.seen_cap = 2048;
-    ctx.seen = static_cast<uint32_t*>(heap_caps_malloc(ctx.seen_cap * sizeof(uint32_t),
-                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (ctx.seen == nullptr) ctx.seen_cap = 0;
-    nvs_raw::for_each_key(s.snap, s.snap_len, lost_visit, &ctx);
-    heap_caps_free(ctx.seen);
+    nvs_raw::ScanStats st;
+    nvs_raw::scan_keys(s.snap, s.snap_len, lost_visit, nullptr, &st);
+    s.unidentified = st.unidentified;
+    s.scan_complete = st.complete;
+    s.lost = s.absent + s.replaced + s.unidentified + (st.complete ? 0 : 1);
 }
-
 // ---------------------------------------------------------------------------
 // Mounting
 // ---------------------------------------------------------------------------
 
 bool g_inject_blank_fail = false;  // testfw "no_store"
 
+// Bounded steps: the snapshot read and the PSRAM copies run in 4 KiB pieces
+// and give way to other tasks every kYieldEvery pieces, so no single step
+// holds the CPU (or, for flash reads, the cache) for more than one page.
+constexpr size_t kYieldEvery = 8;
+
+void note_step(int64_t t)
+{
+    const uint32_t d = us_since(t);
+    if (d > s.metrics.max_step_us) s.metrics.max_step_us = d;
+}
+
+void maybe_yield(size_t page)
+{
+    if ((page + 1) % kYieldEvery == 0) {
+        vTaskDelay(1);
+        ++s.metrics.yields;
+    }
+}
+
+bool read_partition(const esp_partition_t* part, uint8_t* dst, size_t len)
+{
+    for (size_t off = 0, i = 0; off < len; off += kPage, ++i) {
+        const int64_t t = esp_timer_get_time();
+        const esp_err_t err = esp_partition_read_raw(part, off, dst + off, kPage);
+        note_step(t);
+        if (err != ESP_OK) return false;
+        maybe_yield(i);
+    }
+    return true;
+}
+
+void copy_yielding(uint8_t* dst, const uint8_t* src, size_t len)
+{
+    for (size_t off = 0, i = 0; off < len; off += kPage, ++i) {
+        const int64_t t = esp_timer_get_time();
+        memcpy(dst + off, src + off, len - off < kPage ? len - off : kPage);
+        note_step(t);
+        maybe_yield(i);
+    }
+}
+
+void free_snapshot()
+{
+    heap_caps_free(s.snap);
+    s.snap = nullptr;
+    s.snap_len = 0;
+}
+
+// Copies the partition into PSRAM after an approved mount error. Read only.
+bool take_snapshot(const esp_partition_t* part)
+{
+    const int64_t ts = esp_timer_get_time();
+    s.snap_len = part->size;
+    s.snap = FAULT(snap_alloc) ? nullptr : psram_alloc(s.snap_len);
+    const bool ok = s.snap != nullptr && !FAULT(snap_read) &&
+                    read_partition(part, s.snap, s.snap_len);
+    s.metrics.snapshot_us = us_since(ts);
+    if (!ok) {
+        ESP_LOGE(TAG, "Could not copy the settings partition");
+        free_snapshot();
+    }
+    return ok;
+}
+
 void degrade_to_blank()
 {
     s.mode = NVS_STORE_DEGRADED;
-    if (s.ram != nullptr && arctic_nvs_ram_is_mounted(kLabel)) {
-        arctic_nvs_ram_unmount(kLabel);
+    if (arctic_nvs_ram_is_mounted(kLabel) && arctic_nvs_ram_unmount(kLabel) != ESP_OK) {
+        // The old RAM store is still registered over s.ram: leave its buffer
+        // alone and run with no usable store (network stays off).
+        s.has_store = false;
+        ESP_LOGE(TAG, "Could not unmount the RAM settings store: control and touchscreen only");
+        return;
     }
     const size_t blank_len = kExpectedSize;
     if (s.ram == nullptr) {
-        s.ram = psram_alloc(blank_len + kPage);
+        s.ram = FAULT(blank_alloc) ? nullptr : psram_alloc(blank_len + kPage);
         s.ram_alloc = s.ram ? blank_len + kPage : 0;
     }
     if (s.ram == nullptr || g_inject_blank_fail) {
@@ -374,7 +534,7 @@ void degrade_to_blank()
     }
     s.ram_len = blank_len;
     memset(s.ram, 0xff, s.ram_len);
-    esp_err_t err = arctic_nvs_ram_mount(kLabel, s.ram, s.ram_len);
+    esp_err_t err = FAULT(blank_mount) ? ESP_FAIL : arctic_nvs_ram_mount(kLabel, s.ram, s.ram_len);
     if (err != ESP_OK) {
         s.has_store = false;
         ESP_LOGE(TAG, "Blank settings store failed to mount (%s): control and touchscreen only",
@@ -385,36 +545,23 @@ void degrade_to_blank()
     ESP_LOGW(TAG, "Running on built-in defaults; nothing is saved this boot");
 }
 
-// The flash mount failed with `err`; `img` (snap_len bytes) is what the
-// partition held. Never touches flash.
-void rescue(esp_err_t err, int64_t t0)
+// NO_FREE_PAGES with a snapshot in hand: mount a separate RAM copy of it
+// (never the snapshot itself, which stays immutable for the export).
+void mount_ram_copy()
 {
-    if (err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        s.new_version = true;
-        s.reason = NVS_GUARD_REASON_NEW_VERSION;
-        degrade_to_blank();
-        return;
-    }
-    if (err != ESP_ERR_NVS_NO_FREE_PAGES) {
-        s.reason = NVS_GUARD_REASON_MOUNT_ERROR;
-        degrade_to_blank();
-        return;
-    }
-
-    s.reason = NVS_GUARD_REASON_NO_FREE_PAGES;
     s.ram_len = s.snap_len + kPage;  // one spare page so NVS can garbage-collect
-    s.ram = psram_alloc(s.ram_len);
+    s.ram = FAULT(ram_alloc) ? nullptr : psram_alloc(s.ram_len);
     s.ram_alloc = s.ram ? s.ram_len : 0;
     if (s.ram == nullptr) {
         s.reason = NVS_GUARD_REASON_RAM_MOUNT_FAILED;
         degrade_to_blank();
         return;
     }
-    memcpy(s.ram, s.snap, s.snap_len);
+    copy_yielding(s.ram, s.snap, s.snap_len);
     memset(s.ram + s.snap_len, 0xff, kPage);
 
     const int64_t tm = esp_timer_get_time();
-    err = arctic_nvs_ram_mount(kLabel, s.ram, s.ram_len);
+    esp_err_t err = FAULT(ram_mount) ? ESP_FAIL : arctic_nvs_ram_mount(kLabel, s.ram, s.ram_len);
     s.metrics.mount_us = us_since(tm);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "RAM copy of the settings failed to mount: %s", esp_err_to_name(err));
@@ -430,10 +577,37 @@ void rescue(esp_err_t err, int64_t t0)
     }
     s.mode = NVS_STORE_RAM;
     report_lost();
-    (void)t0;
     ESP_LOGW(TAG, "Running from a RAM copy of the settings: changes last until restart "
                   "(%u not loaded, %u groups reset)",
              static_cast<unsigned>(s.lost), static_cast<unsigned>(s.dropped));
+}
+
+// The flash mount failed with `err`. Never writes or erases flash. Only the
+// two approved errors take a snapshot (unless the fixture supplied one); any
+// other error goes straight to built-in defaults.
+void handle_mount_failure(const esp_partition_t* part, esp_err_t err, bool have_snapshot)
+{
+    if (err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        // The OTA hold depends on this flag alone, not on the snapshot or
+        // the blank store working.
+        s.new_version = true;
+        s.reason = NVS_GUARD_REASON_NEW_VERSION;
+        if (!have_snapshot) take_snapshot(part);  // for the backup download only
+        degrade_to_blank();
+        return;
+    }
+    if (err != ESP_ERR_NVS_NO_FREE_PAGES) {
+        s.reason = NVS_GUARD_REASON_MOUNT_ERROR;
+        degrade_to_blank();
+        return;
+    }
+    s.reason = NVS_GUARD_REASON_NO_FREE_PAGES;
+    if (!have_snapshot && !take_snapshot(part)) {
+        s.reason = NVS_GUARD_REASON_SNAPSHOT_FAILED;
+        degrade_to_blank();
+        return;
+    }
+    mount_ram_copy();
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +658,7 @@ void save_report(bool restarted)
     strncpy(r.variant, s.fixture ? s.fixture : "", sizeof(r.variant) - 1);
     strncpy(r.mode, nvs_guard_mode_key(s.mode), sizeof(r.mode) - 1);
     strncpy(r.reason, nvs_guard_reason_key(s.reason), sizeof(r.reason) - 1);
+    strncpy(r.rejected, s_report.rejected, sizeof(r.rejected) - 1);
     r.metrics = s.metrics;
     r.lost = s.lost;
     memcpy(r.nvs_sha256_at_boot, s_report.nvs_sha256_at_boot, sizeof(r.nvs_sha256_at_boot));
@@ -503,78 +678,118 @@ void restart_task(void*)
     esp_restart();
 }
 
+// The fixture could not be set up: free what it took and boot normally.
+bool reject_fixture(const char* why, uint8_t* img, uint8_t* tmp)
+{
+    ESP_LOGE(TAG, "Fixture boot '%s' rejected: %s; booting normally", s.fixture, why);
+    if (arctic_nvs_ram_is_mounted(kLabel)) arctic_nvs_ram_unmount(kLabel);
+    heap_caps_free(tmp);
+    heap_caps_free(img);
+    if (s.ram != img && s.ram != tmp) heap_caps_free(s.ram);
+    s.snap = nullptr;
+    s.snap_len = 0;
+    s.ram = nullptr;
+    s.ram_len = s.ram_alloc = 0;
+    s.mode = NVS_STORE_FLASH;
+    s.reason = NVS_GUARD_REASON_NONE;
+    s.has_store = true;
+    memset(s_report.rejected, 0, sizeof(s_report.rejected));
+    strncpy(s_report.rejected, why, sizeof(s_report.rejected) - 1);
+    save_report(false);
+    return false;
+}
+
 // Build the fixture image and run the same rescue path the field would.
-// Returns true if it handled the boot.
-bool run_fixture(const esp_partition_t* part, int64_t t0)
+// Returns true if it handled the boot; false means "boot normally".
+bool run_fixture(const esp_partition_t* part)
 {
     const char* v = take_arm();
     if (v == nullptr) return false;
     s.fixture = v;
+    memset(s_report.rejected, 0, sizeof(s_report.rejected));
     ESP_LOGW(TAG, "Test fixture boot '%s': the live settings partition is only read", v);
 
     memset(s_report.nvs_sha256_at_boot, 0, sizeof(s_report.nvs_sha256_at_boot));
     esp_partition_get_sha256(part, s_report.nvs_sha256_at_boot);
 
-    s.snap_len = part->size;
-    s.snap = psram_alloc(s.snap_len);
-    if (s.snap == nullptr || esp_partition_read_raw(part, 0, s.snap, s.snap_len) != ESP_OK) {
-        s.reason = NVS_GUARD_REASON_SNAPSHOT_FAILED;
-        degrade_to_blank();
-        save_report(false);
-        return true;
+    const size_t len = part->size;
+    uint8_t* img = psram_alloc(len);
+    const int64_t ts = esp_timer_get_time();
+    if (img == nullptr || !read_partition(part, img, len)) {
+        return reject_fixture("read", img, nullptr);
     }
+    s.metrics.snapshot_us = us_since(ts);
 
     if (strcmp(v, "defaults_ui") == 0) {
         // UI-only: Defaults mode on screen and in the API, but the store is a
         // RAM copy of the live settings so Wi-Fi and sign-in keep working for
         // screenshots. Not a test of the degraded runtime.
-        s.ram_len = s.snap_len + kPage;
+        s.ram_len = len + kPage;
         s.ram = psram_alloc(s.ram_len);
-        s.ram_alloc = s.ram ? s.ram_len : 0;
-        if (s.ram) {
-            memcpy(s.ram, s.snap, s.snap_len);
-            memset(s.ram + s.snap_len, 0xff, kPage);
+        if (s.ram == nullptr) return reject_fixture("alloc", img, nullptr);
+        s.ram_alloc = s.ram_len;
+        copy_yielding(s.ram, img, len);
+        memset(s.ram + len, 0xff, kPage);
+        if (arctic_nvs_ram_mount(kLabel, s.ram, s.ram_len) != ESP_OK) {
+            return reject_fixture("mount", img, nullptr);
         }
+        s.snap = img;
+        s.snap_len = len;
         s.mode = NVS_STORE_DEGRADED;
         s.reason = NVS_GUARD_REASON_RAM_MOUNT_FAILED;
-        s.has_store = s.ram && arctic_nvs_ram_mount(kLabel, s.ram, s.ram_len) == ESP_OK;
+        s.has_store = true;
         save_report(false);
         return true;
     }
 
-    esp_err_t err = ESP_ERR_NVS_NO_FREE_PAGES;
-    if (strcmp(v, "ram") == 0) {
-        nvs_raw::make_no_free_pages(s.snap, s.snap_len);
-    } else if (strcmp(v, "new_version") == 0) {
-        nvs_raw::make_newer_version(s.snap, s.snap_len);
-    } else {  // no_store
+    esp_err_t err = ESP_ERR_NVS_NEW_VERSION_FOUND;
+    if (strcmp(v, "no_store") == 0) {
         g_inject_blank_fail = true;
-        err = ESP_ERR_NVS_NEW_VERSION_FOUND;
-    }
-    if (!g_inject_blank_fail) {
-        // Stand-in for the flash mount: IDF's loader over the damaged image.
-        err = arctic_nvs_ram_mount(kLabel, s.snap, s.snap_len);
-        if (err == ESP_OK) {
-            arctic_nvs_ram_unmount(kLabel);  // fixture didn't take: run normally from RAM
-            s.ram = s.snap;
-            s.ram_len = s.snap_len;
-            s.mode = NVS_STORE_RAM;
-            s.reason = NVS_GUARD_REASON_NONE;
-            s.has_store = arctic_nvs_ram_mount(kLabel, s.ram, s.ram_len) == ESP_OK;
-            save_report(false);
-            return true;
+    } else {
+        if (strcmp(v, "ram") == 0) {
+            nvs_raw::make_no_free_pages(img, len);
+        } else {
+            nvs_raw::make_newer_version(img, len);
         }
+        // Stand-in for the flash mount: IDF's loader over a throwaway copy
+        // of the damaged image (the loader may write to what it mounts).
+        uint8_t* tmp = psram_alloc(len);
+        if (tmp == nullptr) return reject_fixture("alloc", img, nullptr);
+        copy_yielding(tmp, img, len);
+        err = arctic_nvs_ram_mount(kLabel, tmp, len);
+        if (err == ESP_OK) return reject_fixture("image mounted", img, tmp);
+        heap_caps_free(tmp);
     }
-    s.metrics.snapshot_us = us_since(t0);
-    rescue(err, t0);
+    // The damaged image is what "flash" held: it becomes the snapshot.
+    s.snap = img;
+    s.snap_len = len;
+    handle_mount_failure(part, err, true);
     if (s.mode == NVS_STORE_DEGRADED) {
-        xTaskCreate(restart_task, "nvs_fix_rst", 3072, nullptr, 1, nullptr);
+        save_report(false);
+        if (xTaskCreate(restart_task, "nvs_fix_rst", 3072, nullptr, 1, nullptr) != pdPASS) {
+            ESP_LOGE(TAG, "Fixture restart task failed; restarting now");
+            esp_restart();
+        }
     }
     return true;
 }
 #endif
 
 }  // namespace
+
+#ifdef NVS_GUARD_HOST_TEST
+nvs_guard_faults_t nvs_guard_faults = {};
+
+extern "C" void nvs_guard_host_reset(void)
+{
+    if (arctic_nvs_ram_is_mounted(kLabel)) arctic_nvs_ram_unmount(kLabel);
+    if (s.ram != s.snap) heap_caps_free(s.ram);
+    heap_caps_free(s.snap);
+    s = State{};
+    g_inject_blank_fail = false;
+    nvs_guard_faults = {};
+}
+#endif
 
 extern "C" void nvs_guard_init(void)
 {
@@ -588,11 +803,11 @@ extern "C" void nvs_guard_init(void)
         ESP_LOGE(TAG, "Settings partition missing or unexpected; not mounting it");
         s.reason = NVS_GUARD_REASON_UNSUPPORTED_GEOMETRY;
         degrade_to_blank();
-        return;
+        goto done;
     }
 
 #ifdef CONFIG_TEST_ENDPOINTS
-    if (run_fixture(part, t0)) goto done;
+    if (run_fixture(part)) goto done;
 #endif
     {
         esp_err_t err = nvs_flash_init();
@@ -603,22 +818,7 @@ extern "C" void nvs_guard_init(void)
                       "written this boot.", esp_err_to_name(err));
         // Nothing is registered after a failed nvs_flash_init (IDF deletes the
         // storage and the partition object), so "nvs" is free for a RAM store.
-        s.snap_len = part->size;
-        s.snap = psram_alloc(s.snap_len);
-        const int64_t ts = esp_timer_get_time();
-        if (s.snap == nullptr || esp_partition_read_raw(part, 0, s.snap, s.snap_len) != ESP_OK) {
-            ESP_LOGE(TAG, "Could not copy the settings partition");
-            heap_caps_free(s.snap);
-            s.snap = nullptr;
-            s.snap_len = 0;
-            s.new_version = err == ESP_ERR_NVS_NEW_VERSION_FOUND;
-            s.reason = s.new_version ? NVS_GUARD_REASON_NEW_VERSION
-                                     : NVS_GUARD_REASON_SNAPSHOT_FAILED;
-            degrade_to_blank();
-            goto done;
-        }
-        s.metrics.snapshot_us = us_since(ts);
-        rescue(err, t0);
+        handle_mount_failure(part, err, false);
     }
 
 done:
@@ -628,23 +828,27 @@ done:
     s.metrics.internal_free_after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     s.metrics.internal_largest_after = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     s.metrics.stack_hwm_bytes = uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t);
-    ESP_LOGW(TAG, "Settings store: %s (%s) in %u ms, PSRAM kept %u B, internal free %u -> %u",
+    ESP_LOGW(TAG, "Settings store: %s (%s) in %u ms (longest step %u us), PSRAM kept %u B, "
+                  "internal free %u -> %u",
              nvs_guard_mode_key(s.mode), nvs_guard_reason_key(s.reason),
              static_cast<unsigned>(s.metrics.total_us / 1000),
+             static_cast<unsigned>(s.metrics.max_step_us),
              static_cast<unsigned>(s.metrics.psram_retained),
              static_cast<unsigned>(s.metrics.internal_free_before),
              static_cast<unsigned>(s.metrics.internal_free_after));
 #ifdef CONFIG_TEST_ENDPOINTS
-    if (s.fixture) save_report(false);
+    if (s.fixture && s_report.rejected[0] == '\0') save_report(false);
 #endif
 }
-
 extern "C" nvs_store_mode_t nvs_guard_mode(void) { return s.mode; }
 extern "C" nvs_guard_reason_t nvs_guard_reason(void) { return s.reason; }
 extern "C" bool nvs_guard_persistent(void) { return s.mode == NVS_STORE_FLASH; }
 extern "C" bool nvs_guard_has_store(void) { return s.has_store; }
 extern "C" bool nvs_guard_new_version(void) { return s.new_version; }
 extern "C" uint32_t nvs_guard_lost_count(void) { return s.lost; }
+extern "C" uint32_t nvs_guard_absent_count(void) { return s.absent; }
+extern "C" uint32_t nvs_guard_replaced_count(void) { return s.replaced; }
+extern "C" uint32_t nvs_guard_unidentified_count(void) { return s.unidentified; }
 extern "C" uint32_t nvs_guard_lost_name_count(void) { return s.lost_names; }
 extern "C" const char* nvs_guard_lost_name(uint32_t i)
 {

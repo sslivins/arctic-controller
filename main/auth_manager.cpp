@@ -3,6 +3,7 @@
  * Authentication Manager - Session and API Key Implementation
  */
 #include "auth_manager.h"
+#include "auth_blobs.h"
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
@@ -43,25 +44,10 @@ typedef struct {
     uint8_t token_hash[32];
 } integration_client_t;
 
-// Blob: header, then `count` records. Only active clients are written.
-static constexpr uint8_t CLIENTS_BLOB_VERSION = 1;
-typedef struct __attribute__((packed)) {
-    uint32_t id;
-    uint8_t scope;
-    char name[AUTH_INTEGRATION_NAME_MAX + 1];
-    int64_t created_at;
-    int64_t last_used_at;
-    uint8_t token_hash[32];
-} stored_client_t;
-typedef struct __attribute__((packed)) {
-    uint8_t version;
-    uint8_t count;
-    uint16_t reserved;
-    uint32_t next_id;
-    stored_client_t clients[AUTH_INTEGRATION_MAX_CLIENTS];
-} stored_clients_t;
-static_assert(sizeof(stored_client_t) == 86, "stored client layout is persisted");
-static_assert(offsetof(stored_clients_t, clients) == 8, "stored clients header is persisted");
+// Persisted layouts and validators: auth_blobs.h (shared with nvs_guard).
+using auth_blobs::stored_client_t;
+using auth_blobs::stored_clients_t;
+static constexpr uint8_t CLIENTS_BLOB_VERSION = auth_blobs::kClientsVersion;
 
 // Last-used times are written back at most this often, so a busy client does
 // not wear the flash. Up to this much recency is lost on a reboot.
@@ -82,16 +68,9 @@ typedef struct {
 
 // Sessions are saved so a reboot (an OTA update, a power cut) does not sign
 // every browser out. Blob: version, count, then `count` records.
-static constexpr uint8_t SESSIONS_BLOB_VERSION = 1;
-typedef struct __attribute__((packed)) {
-    int64_t created_at;
-    uint8_t token_hash[32];
-} stored_session_t;
-typedef struct __attribute__((packed)) {
-    uint8_t version;
-    uint8_t count;
-    stored_session_t sessions[AUTH_MAX_SESSIONS];
-} stored_sessions_t;
+static constexpr uint8_t SESSIONS_BLOB_VERSION = auth_blobs::kSessionsVersion;
+using auth_blobs::stored_session_t;
+using auth_blobs::stored_sessions_t;
 
 // Local state
 static struct {
@@ -232,19 +211,9 @@ static void load_integration_clients(nvs_handle_t nvs)
     size_t len = sizeof(stored);
     esp_err_t err = nvs_get_blob(nvs, NVS_KEY_INTEGRATION_CLIENTS, &stored, &len);
     if (err == ESP_OK) {
-        const size_t header = offsetof(stored_clients_t, clients);
-        bool ok = len >= header && stored.version == CLIENTS_BLOB_VERSION &&
-                  stored.count <= AUTH_INTEGRATION_MAX_CLIENTS &&
-                  len == header + stored.count * sizeof(stored_client_t);
+        bool ok = auth_blobs::clients_valid(&stored, len);
         for (int i = 0; ok && i < stored.count; ++i) {
             stored_client_t* record = &stored.clients[i];
-            record->name[AUTH_INTEGRATION_NAME_MAX] = '\0';
-            ok = record->id != 0 && record->scope <= AUTH_INTEGRATION_SCOPE_CONTROL &&
-                 auth_mgr_integration_name_valid(record->name) &&
-                 find_client_by_name(state.clients, record->name) < 0;
-            if (!ok) {
-                break;
-            }
             integration_client_t* client = &state.clients[i];
             client->active = true;
             client->id = record->id;
@@ -587,10 +556,7 @@ static void load_sessions(void)
     nvs_close(nvs);
     if (err != ESP_OK) return;
 
-    const size_t header = offsetof(stored_sessions_t, sessions);
-    if (len < header || blob.version != SESSIONS_BLOB_VERSION ||
-        blob.count > AUTH_MAX_SESSIONS ||
-        len != header + blob.count * sizeof(stored_session_t)) {
+    if (!auth_blobs::sessions_valid(&blob, len)) {
         ESP_LOGW(TAG, "Ignoring unreadable saved sessions (len=%u)", (unsigned)len);
         return;
     }
@@ -1004,24 +970,7 @@ bool auth_mgr_parse_integration_scope(const char* text,
 
 bool auth_mgr_integration_name_valid(const char* name)
 {
-    if (name == NULL) {
-        return false;
-    }
-    const size_t len = strlen(name);
-    if (len == 0 || len > AUTH_INTEGRATION_NAME_MAX) {
-        return false;
-    }
-    bool visible = false;
-    for (size_t i = 0; i < len; ++i) {
-        const unsigned char c = (unsigned char)name[i];
-        if (c < 0x20 || c == 0x7F || c == '"' || c == '\\') {
-            return false;
-        }
-        if (c != ' ') {
-            visible = true;
-        }
-    }
-    return visible;
+    return auth_blobs::name_valid(name);
 }
 
 bool auth_mgr_has_integration_token(void)

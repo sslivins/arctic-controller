@@ -21,4 +21,4 @@ for c in $(NVS_CASE=list "$bin" | grep -E '^[a-z_]+$'); do
     fi
 done
 echo "nvs_host: $pass passed, $fail failed"
-[ "$fail" -eq 0 ] && [ "$pass" -ge 10 ]
+[ "$fail" -eq 0 ] && [ "$pass" -ge 29 ]

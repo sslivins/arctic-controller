@@ -14,6 +14,11 @@
 #include "nvs_platform.hpp"
 #include "partition.hpp"
 
+// spi_flash_mmap.h's value; that header isn't available on the Linux target.
+#ifndef ESP_ERR_FLASH_OP_FAIL
+#define ESP_ERR_FLASH_OP_FAIL (ESP_ERR_FLASH_BASE + 1)
+#endif
+
 #ifdef CONFIG_NVS_BDL_STACK
 #error "arctic_nvs_ram: the RAM store is written for the non-BDL NVS stack"
 #endif
@@ -49,22 +54,25 @@ public:
         return read_raw(src_offset, dst, len);
     }
 
-    // NOR program: bits can only go from 1 to 0. A request to set a cleared
-    // bit is ignored for that bit, exactly as the flash chip and IDF's Linux
-    // partition emulator behave. It is counted, never asserted: a damaged
-    // image can lead NVS to issue one, and real flash would not fail it.
+    // NOR program: bits can only go from 1 to 0. A request that would set a
+    // cleared bit is refused as a whole (plan v3 R3): nothing in the range
+    // changes and the call returns ESP_ERR_FLASH_OP_FAIL, which IDF's NVS
+    // handles like a failed flash write (the page is retired, no assert).
+    // IDF's own write sequence (header, state words, bitmap, entries) only
+    // ever clears bits; test/nvs_host pins that sequence.
     esp_err_t write_raw(size_t dst_offset, const void* src, size_t len) override
     {
         if (!in_bounds(dst_offset, len) || (len && src == nullptr)) return ESP_ERR_INVALID_ARG;
         const uint8_t* s = static_cast<const uint8_t*>(src);
         uint8_t* d = buf + dst_offset;
-        bool zero_to_one = false;
         for (size_t i = 0; i < len; ++i) {
-            if (s[i] & static_cast<uint8_t>(~d[i])) zero_to_one = true;
-            d[i] &= s[i];
+            if (s[i] & static_cast<uint8_t>(~d[i])) {
+                ++stats.rejected_writes;
+                return ESP_ERR_FLASH_OP_FAIL;
+            }
         }
+        for (size_t i = 0; i < len; ++i) d[i] &= s[i];
         ++stats.writes;
-        if (zero_to_one) ++stats.zero_to_one_bits;
         return ESP_OK;
     }
 

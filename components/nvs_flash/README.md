@@ -22,11 +22,17 @@ Background: sslivins/arctic-controller #460 (flash power-loss audit) and #461
    Upstream issue: to be filed (the fix is two lines and self-contained).
 2. **`src/arctic_nvs_ram.cpp`, `include/arctic_nvs_ram.h`** (new): a
    RAM-backed NVS store. It registers a PSRAM buffer as the NVS partition
-   through IDF's private `nvs::Partition` interface, with NOR semantics
-   (program clears bits, erase sets 4 KiB to 0xFF). `main/nvs_guard.cpp` uses
+   through IDF's private `nvs::Partition` interface, with NOR semantics:
+   a program clears bits (`dst &= src`), and a program that asks to set a
+   cleared bit is refused whole with `ESP_ERR_FLASH_OP_FAIL` and nothing
+   changed (plan v3 R3; counted in `rejected_writes`). Erase sets 4 KiB to
+   0xFF. The `nor_sequence` host case pins IDF's write sequence (no refused
+   write through mounts, 1,000 writes and RAM garbage collection). `main/nvs_guard.cpp` uses
    it when the flash mount returns `ESP_ERR_NVS_NO_FREE_PAGES` or
    `ESP_ERR_NVS_NEW_VERSION_FOUND`: the firmware then never erases or writes
-   the flash NVS partition, and changes last until the next restart.
+   the flash NVS partition, and changes last until the next restart. The one
+   explicit exception is factory reset, which calls `nvs_flash_erase()`
+   because the user asked for it (see `docs/nvs-recovery.md`).
 3. **`CMakeLists.txt`**: includes the guard and builds `arctic_nvs_ram.cpp`.
 
 `main/nvs_guard.cpp` refuses to build with NVS encryption, legacy duplicate-key

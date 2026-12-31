@@ -59,13 +59,12 @@ void ota_commit_eval(void);
 const char* ota_commit_status(void);
 
 /**
- * Commissioned latch as used for commit decisions (#461). A flag that was read
- * wins; a missing flag means "not commissioned" only when the settings were
- * loaded from flash, otherwise it is assumed commissioned. Pure, for tests.
+ * True once this device has ever reached the network, persisted across boots.
+ * Also true when the latch can't be trusted: unreadable, or missing from
+ * settings that didn't load from flash (#461). Only a latch that is known
+ * clear (missing from settings loaded from flash) is false.
+ * Decision table: ota_commit_policy.h.
  */
-bool ota_commit_effective_commissioned(bool settings_persistent, bool flag_known, bool flag_value);
-
-/** True once this device has ever reached the network, persisted across boots. */
 bool ota_commit_is_commissioned(void);
 
 /** True while the testfw commit hold keeps a pending image uncommitted. */

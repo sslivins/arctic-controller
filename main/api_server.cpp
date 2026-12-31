@@ -2784,6 +2784,8 @@ static void add_nvs_recovery(cJSON* parent, bool full)
             cJSON_AddNumberToObject(mj, "internal_free_after", m->internal_free_after);
             cJSON_AddNumberToObject(mj, "internal_largest_after", m->internal_largest_after);
             cJSON_AddNumberToObject(mj, "stack_hwm_bytes", m->stack_hwm_bytes);
+        cJSON_AddNumberToObject(mj, "max_step_us", m->max_step_us);
+        cJSON_AddNumberToObject(mj, "yields", m->yields);
         }
     }
     const char* fixture = nvs_guard_fixture();

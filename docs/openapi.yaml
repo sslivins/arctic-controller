@@ -1185,7 +1185,7 @@ paths:
                     example: "ota_0"
                   commit_status:
                     type: string
-                    enum: [committed, not_pending, waiting_for_ui, waiting_for_network, waiting_for_network_grace]
+                    enum: [committed, not_pending, waiting_for_ui, waiting_for_network, waiting_for_network_grace, held, held_nvs_new_version]
                     description: |
                       Why an unverified image has not yet committed itself.
 
@@ -1209,6 +1209,19 @@ paths:
 
                       `not_pending` means there is nothing to commit — the
                       running image is already valid.
+
+                      `held_nvs_new_version` (#461): the settings were written
+                      by a newer firmware, so this older image is never marked
+                      valid, whatever the network state; a restart rolls back to
+                      the image that can read them. This depends only on the
+                      mount error, not on whether a backup copy or the Defaults
+                      store could be set up. `held` is the test-firmware commit
+                      hold.
+
+                      `commissioned` is true when the latch is set and also when
+                      it can't be trusted (unreadable, or settings not loaded from
+                      flash); only a latch that is known clear allows the
+                      UI-only commit after the grace period.
                     example: "committed"
                   commissioned:
                     type: boolean
@@ -7725,13 +7738,14 @@ components:
       enum: [flash, ram, degraded]
       description: |
         Where the controller's settings live this boot (#461). `flash` is
-        normal. `ram`: the settings partition couldn't be mounted for writing
-        (full with no free page, or written by newer firmware), so the saved
-        settings run from a RAM copy and changes are lost on restart.
-        `degraded`: even the RAM copy couldn't be used; built-in defaults.
-        In `ram` and `degraded` the firmware never erases or writes the
-        settings partition.
-    NvsRecovery:
+        normal. `ram`: the settings partition was full with no free page
+        (`no_free_pages`), so the saved settings run from a RAM copy and
+        changes are lost on restart. `degraded`: built-in defaults, changes
+        also lost on restart. That covers settings written by a newer
+        firmware (`new_version`), any other mount error, and a RAM copy that
+        couldn't be used. In `ram` and `degraded` the firmware never erases
+        or writes the settings partition. The one exception is a factory
+        reset, which the owner asks for and which erases it.    NvsRecovery:
       type: object
       description: Settings-memory state (full form; `/api/auth/status` carries only `mode`).
       properties:
@@ -7752,7 +7766,21 @@ components:
           description: A boot snapshot exists and `GET /api/diagnostics/nvs-image` will serve it.
         lost:
           type: integer
-          description: Settings that couldn't be loaded into the RAM copy.
+          description: |
+            Settings in the boot copy that the RAM store doesn't serve as they
+            were: `absent` + `possibly_replaced` + `unidentified`. 0 means every
+            setting loaded as its newest intact copy.
+        absent:
+          type: integer
+          description: Settings in the boot copy that didn't load at all.
+        possibly_replaced:
+          type: integer
+          description: |
+            Settings that loaded, but a newer copy in the boot copy is damaged or
+            differs, so the value may be an older one.
+        unidentified:
+          type: integer
+          description: Damaged entries whose namespace or name can't be trusted (counted, not named).
         lost_names:
           type: array
           items: {type: string}
@@ -7773,6 +7801,10 @@ components:
             internal_free_after: {type: integer}
             internal_largest_after: {type: integer}
             stack_hwm_bytes: {type: integer}
+            max_step_us:
+              type: integer
+              description: Longest single unyielded step (one 4 KiB flash read or PSRAM copy).
+            yields: {type: integer, description: Times the rescue gave way to other tasks.}
         fixture:
           type: string
           description: Test firmware only; the rescue-boot fixture variant in use.

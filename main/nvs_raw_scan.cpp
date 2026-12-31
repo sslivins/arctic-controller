@@ -6,6 +6,7 @@
 
 #include "esp_rom_crc.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 
@@ -97,18 +98,56 @@ PageSummary summarize(const uint8_t* img, size_t size)
     return s;
 }
 
-size_t for_each_key(const uint8_t* img, size_t size,
-                    bool (*fn)(const KeyEntry& e, void* ctx), void* ctx)
+uint32_t value_crc(const void* data, size_t len)
 {
-    if (img == nullptr || fn == nullptr) return 0;
+    return esp_rom_crc32_le(0xffffffffu, static_cast<const uint8_t*>(data), (uint32_t)len);
+}
 
-    // Pass 1: namespace index -> name (entries in namespace 0, type U8).
-    // Heap, not stack: 4 KB is too much for the boot task's stack.
-    static constexpr size_t kMaxNs = 255;
-    struct Names { char n[kMaxNs][16]; };
-    Names* names = new (std::nothrow) Names();
-    if (names == nullptr) return 0;
-    auto& ns_names = names->n;
+namespace {
+
+constexpr size_t kMaxNs = 255;
+constexpr uint8_t kChunkAny = 0xff;
+
+struct Names { char n[kMaxNs][16]; };
+
+// One written entry of a key (namespace entries excluded).
+struct Raw {
+    uint32_t seq;
+    uint16_t idx;        // entry index within the page
+    uint8_t ns;
+    uint8_t type;
+    uint8_t chunk;       // chunkIndex (blob data), kChunkAny otherwise
+    bool intact;
+    char key[16];
+    uint32_t data_off;   // image offset of the value bytes
+    uint32_t size;       // value bytes (blob index: total blob size)
+    uint32_t crc;        // value CRC (primitives computed, variable-length from the entry)
+    uint8_t chunk_count; // blob index only
+    uint8_t chunk_start; // blob index only
+};
+
+bool newer(const Raw& a, const Raw& b)
+{
+    return a.seq != b.seq ? a.seq > b.seq : a.idx > b.idx;
+}
+
+bool variable_length(uint8_t type)
+{
+    return type == kTypeStr || type == kTypeBlob || type == kTypeBlobData;
+}
+
+bool primitive(uint8_t type)
+{
+    switch (type) {
+        case 0x01: case 0x11: case 0x02: case 0x12:
+        case 0x04: case 0x14: case 0x08: case 0x18: return true;
+    }
+    return false;
+}
+
+// Namespace index -> name, from intact namespace entries (namespace 0, U8).
+void load_names(const uint8_t* img, size_t size, Names* names)
+{
     for (size_t off = 0; off + kPageSize <= size; off += kPageSize) {
         const uint8_t* page = img + off;
         if (!header_valid(page)) continue;
@@ -119,41 +158,195 @@ size_t for_each_key(const uint8_t* img, size_t size,
             if (e[0] != 0 || e[1] != kTypeU8) continue;
             const uint8_t idx = e[24];
             if (idx == 0 || idx >= kMaxNs) continue;
-            memcpy(ns_names[idx], e + 8, 15);
-            ns_names[idx][15] = '\0';
+            memcpy(names->n[idx], e + 8, 15);
+            names->n[idx][15] = '\0';
         }
     }
+}
 
-    // Pass 2: keys.
-    size_t reported = 0;
+// Walks every written entry of every valid page. For each one that belongs to
+// a key, fills a Raw and calls add(raw). Unidentifiable damage is counted.
+template <typename F>
+void walk(const uint8_t* img, size_t size, const Names& names, ScanStats* st, F add)
+{
     for (size_t off = 0; off + kPageSize <= size; off += kPageSize) {
         const uint8_t* page = img + off;
         if (!header_valid(page)) continue;
+        const uint32_t seq = rd32(page + kHdrSeq);
         size_t i = 0;
         while (i < kEntryCount) {
-            const uint8_t st = entry_state(page, i);
+            if (entry_state(page, i) != kEntryWritten) { ++i; continue; }
             const uint8_t* e = page + kEntryDataOffset + i * kEntrySize;
-            if (st != kEntryWritten || rd32(e + 4) != entry_crc(e)) { ++i; continue; }
+            Raw r{};
+            r.seq = seq;
+            r.idx = (uint16_t)i;
+            r.ns = e[0];
+            r.type = e[1];
+            r.chunk = kChunkAny;
+            memcpy(r.key, e + 8, 16);
+            size_t step = 1;
+            bool ok = rd32(e + 4) == entry_crc(e);
             const uint8_t span = e[2];
-            const size_t step = (span >= 1 && i + span <= kEntryCount) ? span : 1;
-            const uint8_t ns = e[0], type = e[1];
-            if (ns != 0 && ns != 0xff && type != kTypeBlobData) {
-                KeyEntry k{};
-                memcpy(k.ns, ns_names[ns], sizeof(k.ns));
-                memcpy(k.key, e + 8, 15);
-                k.key[15] = '\0';
-                k.type = type;
-                k.printable = safe_name(k.ns, sizeof(k.ns)) && safe_name(k.key, sizeof(k.key));
-                ++reported;
-                if (!fn(k, ctx)) { delete names; return reported; }
+            if (ok && variable_length(r.type)) {
+                const uint16_t dsize = (uint16_t)(e[24] | (e[25] << 8));
+                ok = span >= 1 && i + span <= kEntryCount && dsize <= (span - 1) * kEntrySize;
+                if (ok) {
+                    step = span;
+                    r.data_off = (uint32_t)(off + kEntryDataOffset + (i + 1) * kEntrySize);
+                    r.size = dsize;
+                    r.crc = rd32(e + 28);
+                    ok = value_crc(img + r.data_off, dsize) == r.crc;
+                    if (r.type == kTypeBlobData) r.chunk = e[3];
+                }
+            } else if (ok && r.type == kTypeBlobIdx) {
+                ok = span == 1;
+                r.size = rd32(e + 24);
+                r.chunk_count = e[28];
+                r.chunk_start = e[29];
+            } else if (ok && primitive(r.type)) {
+                ok = span == 1;
+                r.data_off = (uint32_t)((e + 24) - img);
+                r.size = r.type & 0x0f;
+                r.crc = value_crc(e + 24, r.size);
+            } else if (ok) {
+                ok = false;  // unknown type: IDF drops it
             }
+            r.intact = ok;
             i += step;
+
+            if (r.ns == 0 || r.ns == 0xff) {
+                if (!ok && r.ns == 0) ++st->unidentified;  // a damaged namespace entry
+                continue;
+            }
+            const bool named = names.n[r.ns][0] != '\0' && memchr(r.key, '\0', 16) != nullptr &&
+                               r.key[0] != '\0';
+            if (!ok && (!named || !safe_name(r.key, sizeof(r.key)))) {
+                ++st->unidentified;
+                continue;
+            }
+            if (!named) continue;  // intact but its namespace is gone: IDF can't reach it either
+            if (!ok) ++st->damaged_entries;
+            add(r);
         }
     }
+}
+
+bool same_key(const Raw& a, const Raw& b)
+{
+    return a.ns == b.ns && strncmp(a.key, b.key, 16) == 0;
+}
+
+// Sort key: (ns, key) then newest first.
+bool order(const Raw& a, const Raw& b)
+{
+    if (a.ns != b.ns) return a.ns < b.ns;
+    const int c = strncmp(a.key, b.key, 16);
+    if (c != 0) return c < 0;
+    return newer(a, b);
+}
+
+// Fills k from the copies [first, last) of one key, sorted newest first.
+void resolve(const uint8_t* img, const Raw* first, const Raw* last, KeyReport* k)
+{
+    const Raw* best = nullptr;  // newest intact complete copy (scalar, string, or blob index)
+    const bool is_blob = [&] {
+        for (const Raw* r = first; r != last; ++r) {
+            if (r->type == kTypeBlobIdx || r->type == kTypeBlobData) return true;
+        }
+        return false;
+    }();
+    uint32_t blob_crc = 0;
+    if (!is_blob) {
+        for (const Raw* r = first; r != last && best == nullptr; ++r) {
+            if (r->intact) best = r;
+        }
+    } else {
+        for (const Raw* r = first; r != last && best == nullptr; ++r) {
+            if (!r->intact || r->type != kTypeBlobIdx) continue;
+            // Every chunk start..start+count-1: the newest intact copy of each.
+            uint32_t total = 0;
+            uint32_t crc = 0xffffffffu;
+            bool complete = true;
+            for (uint32_t c = 0; c < r->chunk_count && complete; ++c) {
+                const uint8_t want = (uint8_t)(r->chunk_start + c);
+                const Raw* chunk = nullptr;
+                for (const Raw* d = first; d != last; ++d) {
+                    if (d->type == kTypeBlobData && d->intact && d->chunk == want) { chunk = d; break; }
+                }
+                if (chunk == nullptr) { complete = false; break; }
+                total += chunk->size;
+                crc = esp_rom_crc32_le(crc, img + chunk->data_off, chunk->size);
+            }
+            if (complete && total == r->size) {
+                best = r;
+                blob_crc = crc;
+            }
+        }
+    }
+
+    memset(k, 0, sizeof(*k));
+    memcpy(k->key, first->key, 15);
+    k->type = is_blob ? kTypeBlobIdx : (best ? best->type : first->type);
+    k->has_intact = best != nullptr;
+    if (best) {
+        k->value_size = best->size;
+        k->value_crc = is_blob ? blob_crc : best->crc;
+    }
+    // Anything newer than the chosen copy that isn't part of it means an
+    // update the image doesn't fully hold: the intact copy may be the old value.
+    for (const Raw* r = first; r != last; ++r) {
+        if (best != nullptr && !newer(*r, *best)) continue;
+        if (best != nullptr && is_blob && r->type == kTypeBlobData && r->intact &&
+            (uint8_t)(r->chunk - best->chunk_start) < best->chunk_count) {
+            continue;  // a chunk of the chosen blob (GC can move chunks after their index)
+        }
+        k->newer_damaged = true;
+        break;
+    }
+}
+
+}  // namespace
+
+size_t scan_keys(const uint8_t* img, size_t size,
+                 bool (*fn)(const KeyReport& k, void* ctx), void* ctx, ScanStats* stats)
+{
+    ScanStats local;
+    ScanStats* st = stats ? stats : &local;
+    *st = ScanStats{};
+    if (img == nullptr || fn == nullptr) return 0;
+
+    // Heap, not stack: 4 KB of names is too much for the boot task's stack.
+    Names* names = new (std::nothrow) Names();
+    if (names == nullptr) return 0;
+    load_names(img, size, names);
+
+    size_t n = 0;
+    ScanStats count_pass;
+    walk(img, size, *names, &count_pass, [&](const Raw&) { ++n; });
+    Raw* raws = n ? new (std::nothrow) Raw[n] : nullptr;
+    if (n && raws == nullptr) { delete names; return 0; }
+    size_t filled = 0;
+    walk(img, size, *names, st, [&](const Raw& r) { if (filled < n) raws[filled++] = r; });
+    std::sort(raws, raws + filled, order);
+
+    size_t reported = 0;
+    for (size_t i = 0; i < filled;) {
+        size_t j = i + 1;
+        while (j < filled && same_key(raws[i], raws[j])) ++j;
+        KeyReport k;
+        resolve(img, raws + i, raws + j, &k);
+        memcpy(k.ns, names->n[raws[i].ns], sizeof(k.ns));
+        k.printable = safe_name(k.ns, sizeof(k.ns)) && safe_name(k.key, sizeof(k.key));
+        ++reported;
+        ++st->keys;
+        if (!fn(k, ctx)) break;
+        i = j;
+    }
+    st->complete = true;
+    delete[] raws;
     delete names;
     return reported;
 }
-
 uint32_t make_no_free_pages(uint8_t* img, size_t size)
 {
     if (img == nullptr) return 0;

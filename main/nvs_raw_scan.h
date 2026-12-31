@@ -49,12 +49,31 @@ struct PageSummary {
     bool any_seq = false;
 };
 
-/** One CRC-valid, written key entry (not namespace or blob-data entries). */
-struct KeyEntry {
-    char ns[16];    // namespace name, "" if its index has no valid entry
-    char key[16];   // NUL-terminated, at most 15 chars
-    uint8_t type;
-    bool printable;  // ns and key are both [A-Za-z0-9_.-], so safe to show
+/**
+ * One stored setting (namespace + key) as the raw image holds it, after
+ * comparing every copy of it. Copies are ordered by page sequence number,
+ * then entry index (IDF writes the new copy before erasing the old one).
+ *
+ * An entry is "damaged" when its entry CRC, its span/header or its data CRC
+ * is wrong. A blob counts as intact only if its index entry and every data
+ * chunk it lists are intact and the sizes add up.
+ */
+struct KeyReport {
+    char ns[16];          // namespace name ("" if its namespace entry is gone)
+    char key[16];         // NUL-terminated, at most 15 chars
+    uint8_t type;         // kTypeBlobIdx for multi-chunk blobs
+    bool printable;       // ns and key are both [A-Za-z0-9_.-], so safe to show
+    bool has_intact;      // an intact, complete copy exists
+    bool newer_damaged;   // a damaged or incomplete copy is newer than the newest intact one
+    uint32_t value_size;  // newest intact copy: bytes (string length includes the NUL)
+    uint32_t value_crc;   // esp_rom_crc32_le(0xffffffff, value bytes) of that copy
+};
+
+struct ScanStats {
+    uint32_t keys = 0;             // settings reported
+    uint32_t damaged_entries = 0;  // damaged entries attributed to a setting
+    uint32_t unidentified = 0;     // damaged entries whose namespace or name can't be trusted
+    bool complete = false;         // false if the scan ran out of memory
 };
 
 uint32_t page_header_crc(const uint8_t* page);
@@ -62,14 +81,17 @@ uint32_t entry_crc(const uint8_t* entry);
 
 PageSummary summarize(const uint8_t* img, size_t size);
 
-/**
- * Calls fn for each CRC-valid written key entry. Duplicates (an older copy of
- * a key) are reported as often as they appear. Returns the number reported.
- * fn may return false to stop early.
- */
-size_t for_each_key(const uint8_t* img, size_t size,
-                    bool (*fn)(const KeyEntry& e, void* ctx), void* ctx);
+/** CRC the scan uses for value bytes (same as IDF's data CRC). */
+uint32_t value_crc(const void* data, size_t len);
 
+/**
+ * Calls fn once per setting found in the image (see KeyReport). Damaged
+ * entries whose namespace index or name isn't recognisable are only counted
+ * (stats->unidentified); no name is invented for them. fn may return false
+ * to stop early. Returns the number of settings reported.
+ */
+size_t scan_keys(const uint8_t* img, size_t size,
+                 bool (*fn)(const KeyReport& k, void* ctx), void* ctx, ScanStats* stats);
 /**
  * Test fixture: turns every uninitialised (free) page into an empty FULL page
  * with a fresh sequence number and a valid header, so IDF's mount finds no

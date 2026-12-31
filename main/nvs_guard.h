@@ -68,9 +68,16 @@ const char* nvs_guard_mode_key(nvs_store_mode_t mode);
 /** "none", "no_free_pages", "new_version", ... */
 const char* nvs_guard_reason_key(nvs_guard_reason_t reason);
 
-/** Settings that were in the saved copy but did not load (see nvs_guard.cpp). */
+/**
+ * Settings in the saved copy that the RAM store doesn't serve as they were:
+ * absent + possibly replaced (an older value) + damaged entries with no
+ * trustworthy name. 0 means every setting loaded as its newest intact copy.
+ */
 uint32_t nvs_guard_lost_count(void);
-/** Up to 8 names "namespace/key"; index >= count returns NULL. */
+uint32_t nvs_guard_absent_count(void);
+uint32_t nvs_guard_replaced_count(void);
+uint32_t nvs_guard_unidentified_count(void);
+/** Up to 8 names "namespace/key" (absent or replaced); index >= count returns NULL. */
 uint32_t nvs_guard_lost_name_count(void);
 const char* nvs_guard_lost_name(uint32_t index);
 /** Critical groups cleared from the RAM copy because they failed sanity checks. */
@@ -89,6 +96,8 @@ typedef struct {
     uint32_t internal_free_after;
     uint32_t internal_largest_after;
     uint32_t stack_hwm_bytes;    ///< boot task stack high-water after the rescue
+    uint32_t max_step_us;        ///< longest unyielded step (one 4 KiB read or copy)
+    uint32_t yields;             ///< times the rescue gave way to other tasks
 } nvs_guard_metrics_t;
 
 const nvs_guard_metrics_t* nvs_guard_metrics(void);
@@ -111,14 +120,28 @@ typedef struct {
     char variant[16];
     char mode[12];
     char reason[24];
+    char rejected[16];               ///< why the fixture fell back to a normal boot, or ""
     nvs_guard_metrics_t metrics;
     uint32_t lost;
-    uint8_t nvs_sha256_at_boot[32];  ///< live flash partition, read before anything else
+    uint8_t nvs_sha256_at_boot[32];  ///< live flash partition, read before anything else.
+                                     ///< The served snapshot's own SHA (it differs for
+                                     ///< ram/new_version, which damage their copy) is
+                                     ///< computed by the report endpoint.
     bool auto_restarted;
     uint32_t uptime_s;               ///< when the report was last updated
 } nvs_guard_test_report_t;
 
 bool nvs_guard_test_report(nvs_guard_test_report_t* out);
+#endif
+
+#ifdef NVS_GUARD_HOST_TEST
+/** Host harness (test/nvs_host) fault injection; not in firmware. */
+typedef struct {
+    bool snap_alloc, snap_read, ram_alloc, ram_mount, critical_clear, blank_alloc, blank_mount;
+} nvs_guard_faults_t;
+extern nvs_guard_faults_t nvs_guard_faults;
+/** Unmount any RAM store, free the buffers and forget this boot (second boot). */
+void nvs_guard_host_reset(void);
 #endif
 
 #ifdef __cplusplus

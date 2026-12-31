@@ -2,6 +2,7 @@
 #include "sdkconfig.h"
 
 #include "ota_manager.h"
+#include "ota_commit_policy.h"
 #include "nvs_guard.h"
 #include "wifi_manager.h"
 
@@ -132,36 +133,28 @@ static void persist_commissioned(void)
 
 void ota_commit_init(void)
 {
+    using namespace ota_commit_policy;
     nvs_handle_t nvs;
-    bool known = false;
+    Read read = Read::Error;
+    uint8_t v = 0;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
     if (err == ESP_OK) {
-        uint8_t v = 0;
-        if (nvs_get_u8(nvs, NVS_KEY_COMMISSIONED, &v) == ESP_OK) {
-            s_commissioned = (v != 0);
-            known = true;
-        }
+        err = nvs_get_u8(nvs, NVS_KEY_COMMISSIONED, &v);
         nvs_close(nvs);
     }
-    s_commissioned = ota_commit_effective_commissioned(
-        nvs_guard_persistent(), known, s_commissioned);
+    if (err == ESP_OK) {
+        read = Read::Ok;
+    } else if (err == ESP_ERR_NVS_NOT_FOUND) {
+        read = Read::NotFound;
+    }
+    const Flag flag = classify(nvs_guard_persistent(), read, v);
+    s_commissioned = commissioned(flag);
 #ifdef CONFIG_TEST_ENDPOINTS
     load_hold();
 #endif
     ESP_LOGI(TAG, "Commit criteria armed (commissioned=%s%s)", s_commissioned ? "yes" : "no",
-             known || nvs_guard_persistent() ? "" : ", assumed: settings not loaded");
+             flag == Flag::Unknown ? ", assumed: latch unreadable or settings not loaded" : "");
 }
-
-bool ota_commit_effective_commissioned(bool settings_persistent, bool flag_known, bool flag_value)
-{
-    // With the settings loaded from flash a missing flag means a unit that
-    // has never been on a network. Without them (#461) a missing flag says
-    // nothing, so assume commissioned: an image then needs the network to
-    // commit and can't take the UI-only path on a unit that is in the field.
-    if (flag_known) return flag_value;
-    return !settings_persistent;
-}
-
 void ota_commit_note_ui_ready(void)
 {
     s_ui_ready = true;
@@ -218,69 +211,43 @@ void ota_commit_eval(void)
         persist_commissioned();
     }
 
-    if (!ota_mgr_is_pending_verify()) {
-        s_status = "not_pending";
-        return;
-    }
-
+    const bool pending = ota_mgr_is_pending_verify();
     const int64_t now = esp_timer_get_time();
-    if (s_first_eval_us == 0) {
+    if (pending && s_first_eval_us == 0) {
         s_first_eval_us = now;
         s_next_nag_us = now + NAG_INTERVAL_US;
     }
-    if (!s_logged_pending) {
+    if (pending && !s_logged_pending) {
         s_logged_pending = true;
         ESP_LOGW(TAG, "OTA_PENDING_VERIFY firmware is unverified; commit requires %s",
                  s_commissioned ? "UI + network reachability" : "UI (device not yet commissioned)");
     }
 
-    if (!s_ui_ready) {
-        s_status = "waiting_for_ui";
+    ota_commit_policy::Inputs in{};
+    in.pending = pending;
+    in.ui_ready = s_ui_ready;
+    in.test_hold = pending && s_ui_ready && ota_commit_hold_active();
+    in.nvs_new_version = nvs_guard_new_version();
+    in.network_seen = s_network_seen;
+    in.commissioned = s_commissioned;
+    in.grace_over = pending && now - s_first_eval_us >= UNCOMMISSIONED_GRACE_US;
+    const ota_commit_policy::Decision d = ota_commit_policy::decide(in);
+
+    if (d.commit) {
+        commit(s_network_seen ? "ui+network" : "ui-only:never-commissioned");
         return;
     }
-
-    if (ota_commit_hold_active()) {
-        s_status = "held";
-        return;
-    }
-
-    // The settings were written by a newer firmware (#461): this image is
-    // older than the one that wrote them, so never mark it valid. A restart
-    // rolls back to the image that can read them.
-    if (nvs_guard_new_version()) {
-        s_status = "held_nvs_new_version";
-        if (now >= s_next_nag_us) {
-            s_next_nag_us = now + NAG_INTERVAL_US;
-            ESP_LOGW(TAG, "OTA_COMMIT_HELD settings are from a newer firmware; this image stays "
-                          "unverified and a restart rolls back");
-        }
-        return;
-    }
-
-    if (s_network_seen) {
-        commit("ui+network");
-        return;
-    }
-
-    if (!s_commissioned) {
-        // Never been on a network in its life. Give a short grace for DHCP so
-        // a device that can connect gets the strong criterion, then accept UI
-        // alone rather than stranding a genuinely standalone unit.
-        if (now - s_first_eval_us < UNCOMMISSIONED_GRACE_US) {
-            s_status = "waiting_for_network_grace";
-            return;
-        }
-        commit("ui-only:never-commissioned");
-        return;
-    }
-
-    // Commissioned but not reachable on this boot. Stay pending — deliberately
-    // forever. No forced reboot: if the network returns in an hour we commit
-    // then, and if the device reboots first the bootloader rolls this image
-    // back, which is exactly the desired outcome for an image that broke
-    // networking.
-    s_status = "waiting_for_network";
-    if (now >= s_next_nag_us) {
+    s_status = d.status;
+    if (now < s_next_nag_us) return;
+    if (strcmp(d.status, "held_nvs_new_version") == 0) {
+        s_next_nag_us = now + NAG_INTERVAL_US;
+        ESP_LOGW(TAG, "OTA_COMMIT_HELD settings are from a newer firmware; this image stays "
+                      "unverified and a restart rolls back");
+    } else if (strcmp(d.status, "waiting_for_network") == 0) {
+        // Commissioned (or unknown) but not reachable on this boot. Stay
+        // pending, deliberately forever: no forced reboot. If the network
+        // returns we commit then; if the device reboots first the bootloader
+        // rolls this image back.
         s_next_nag_us = now + NAG_INTERVAL_US;
         ESP_LOGW(TAG,
                  "OTA_COMMIT_BLOCKED no network since boot (%lld s); firmware stays unverified "
