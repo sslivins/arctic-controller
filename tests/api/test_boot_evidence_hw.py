@@ -133,15 +133,28 @@ def test_v6_rwdt_system():
 
 
 def test_v7_rwdt_rtc_resets_lp_domain():
-    before = ev()["pin"]
-    e = hw_reset("rwdt_rtc")
-    cur = e["current"]
-    assert cur["raw_reset"] == 0x10, cur
-    # RESET_RTC includes the LP domain: record what STORE15 held, whatever it is.
-    print(f"V7 rwdt_rtc store15_pre={cur['store15_pre']}")
-    # 0x10 is never a pin candidate.
-    assert e["pin"]["hits"] == before["hits"]
-    assert e["pin"]["records"] == before["records"]
+    # Observed on .134 (ESP32-P4 rev 1.3): an RTC watchdog RESET_RTC clears the
+    # LP domain (STORE15 reads 0) and the next boot reports raw 0x07, not 0x10:
+    # the same signature as the field power blips. Run both the spinning and
+    # the non-spinning variant so the IWDT can't be what produced the 0x07.
+    for kind in ("rwdt_rtc", "rwdt_rtc_nospin"):
+        before = ev()
+        e = hw_reset(kind)
+        cur = e["current"]
+        print(f"V7 {kind}: raw=0x{cur['raw_reset']:02x} store15_pre={cur['store15_pre']}")
+        assert cur["store15_pre"] == "0x00000000", cur  # LP domain was reset
+        assert cur["raw_reset"] in (0x07, 0x10), cur
+        assert cur["readback_ok"] is True, cur
+        prev = before["current"]
+        if cur["raw_reset"] == 0x07 and prev["ota_state"] in ("valid", "undefined"):
+            # Indistinguishable from a power loss: Stage 1 pins (or counts) it.
+            assert e["pin"]["pinned"] is True
+            if before["pin"]["pinned"]:
+                assert e["pin"]["hits"] == before["pin"]["hits"] + 1
+                assert e["pin"]["records"] == before["pin"]["records"]
+        else:
+            assert e["pin"]["hits"] == before["pin"]["hits"]
+            assert e["pin"]["records"] == before["pin"]["records"]
 
 
 def test_v9_ring_wraps_and_restarts_dont_count():

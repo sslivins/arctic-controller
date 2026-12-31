@@ -3773,7 +3773,7 @@ static esp_err_t ui_stall_post_handler(httpd_req_t* req)
 // stage 0 back to an interrupt before it fires. Answers 202 first.
 // ============================================================================
 
-enum class HwResetKind : uint8_t { Mwdt, RwdtSystem, RwdtRtc, Restart };
+enum class HwResetKind : uint8_t { Mwdt, RwdtSystem, RwdtRtc, RwdtRtcNoSpin, Restart };
 
 struct HwResetArgs {
     HwResetKind kind;
@@ -3793,6 +3793,18 @@ static void hw_reset_task(void*)
              (unsigned long)boot_evidence_read_marker());
     if (a.kind == HwResetKind::Restart) {
         esp_restart();
+    }
+    if (a.kind == HwResetKind::RwdtRtcNoSpin) {
+        // Arm the RTC watchdog's RESET_RTC and carry on: shows whether that
+        // action resets the HP system at all or only the LP domain (#459 V7).
+        wdt_hal_context_t ctx = RWDT_HAL_CONTEXT_DEFAULT();
+        wdt_hal_write_protect_disable(&ctx);
+        wdt_hal_config_stage(&ctx, WDT_STAGE0, 50000, WDT_STAGE_ACTION_RESET_RTC);
+        wdt_hal_enable(&ctx);
+        wdt_hal_feed(&ctx);
+        wdt_hal_write_protect_enable(&ctx);
+        vTaskDelete(nullptr);
+        return;
     }
     static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     portENTER_CRITICAL(&mux);
@@ -3840,6 +3852,7 @@ static esp_err_t hw_reset_post_handler(httpd_req_t* req)
         if (strcmp(kind->valuestring, "mwdt") == 0) a.kind = HwResetKind::Mwdt;
         else if (strcmp(kind->valuestring, "rwdt_system") == 0) a.kind = HwResetKind::RwdtSystem;
         else if (strcmp(kind->valuestring, "rwdt_rtc") == 0) a.kind = HwResetKind::RwdtRtc;
+        else if (strcmp(kind->valuestring, "rwdt_rtc_nospin") == 0) a.kind = HwResetKind::RwdtRtcNoSpin;
         else if (strcmp(kind->valuestring, "restart") == 0) a.kind = HwResetKind::Restart;
         else ok = false;
     }

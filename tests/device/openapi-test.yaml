@@ -1371,8 +1371,11 @@ paths:
         Optionally sets the LP STORE15 reset marker, then resets the chip so the
         next boot reports an exact raw reset code: `mwdt` (interrupt watchdog
         stage 0 = RESET_SYSTEM, raw 0x07), `rwdt_system` (0x09), `rwdt_rtc`
-        (0x10, also resets the LP domain) or `restart` (esp_restart). Answers
-        202 before resetting. Manual validation only; never run in CI.
+        (RTC watchdog RESET_RTC: resets the LP domain; on the P4 the next boot
+        reports raw 0x07 with STORE15 cleared, not 0x10), `rwdt_rtc_nospin`
+        (the same reset armed without masking interrupts) or `restart`
+        (esp_restart). Answers 202 before resetting. Manual validation only;
+        never run in CI.
       requestBody:
         required: true
         content:
@@ -1383,7 +1386,7 @@ paths:
               properties:
                 kind:
                   type: string
-                  enum: [mwdt, rwdt_system, rwdt_rtc, restart]
+                  enum: [mwdt, rwdt_system, rwdt_rtc, rwdt_rtc_nospin, restart]
                 marker:
                   type: string
                   description: "`keep` (default), `clear`, or a hex value such as `0x12345678`."
