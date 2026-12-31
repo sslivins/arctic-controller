@@ -64,6 +64,9 @@
 #include "status_bar.h"
 #include "display_idle.h"
 #include <esp_timer.h>
+#include <hal/wdt_hal.h>
+#include <soc/timer_group_struct.h>
+#include "boot_evidence.h"
 #include "png_encoder.h"
 #include "screenshot_top_layer.h"
 #include "slow_request.h"
@@ -3759,6 +3762,171 @@ static esp_err_t ui_stall_post_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// ============================================================================
+// POST /api/test/hw-reset {"kind":"mwdt"|"rwdt_system"|"rwdt_rtc"|"restart",
+//                          "marker":"keep"|"clear"|"0x<hex>"}
+// Forces a specific hardware reset so the boot evidence (#459) can be checked
+// against exact raw reset codes:
+//   mwdt        - TIMG1 (interrupt watchdog) stage 0 set to RESET_SYSTEM -> 0x07
+//   rwdt_system - RTC watchdog stage 0 RESET_SYSTEM                     -> 0x09
+//   rwdt_rtc    - RTC watchdog stage 0 RESET_RTC (resets the LP domain) -> 0x10
+//   restart     - esp_restart()                                         -> 0x03/0x0C
+// `marker` first sets the LP STORE15 marker (default keep). The reset runs from
+// a task pinned to core 0, the core whose tick hook feeds and reconfigures the
+// interrupt watchdog, inside a critical section, so nothing can feed it or put
+// stage 0 back to an interrupt before it fires. Answers 202 first.
+// ============================================================================
+
+enum class HwResetKind : uint8_t { Mwdt, RwdtSystem, RwdtRtc, RwdtRtcNoSpin, Restart };
+
+struct HwResetArgs {
+    HwResetKind kind;
+    bool set_marker;
+    uint32_t marker;
+};
+
+// One reset in flight: set when a request is accepted, never cleared on
+// success (the device resets). Each task gets its own copy of the arguments,
+// so a later request can't change what an accepted one does.
+static portMUX_TYPE s_hw_reset_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_hw_reset_in_flight = false;
+
+static void hw_reset_task(void* arg)
+{
+    const HwResetArgs a = *static_cast<const HwResetArgs*>(arg);
+    free(arg);
+    // Let the 202 reach the client.
+    vTaskDelay(pdMS_TO_TICKS(400));
+    if (a.set_marker) boot_evidence_write_marker(a.marker);
+    ESP_LOGW(TAG, "test: hw-reset kind=%d marker=0x%08lx", (int)a.kind,
+             (unsigned long)boot_evidence_read_marker());
+    if (a.kind == HwResetKind::Restart) {
+        esp_restart();
+    }
+    if (a.kind == HwResetKind::RwdtRtcNoSpin) {
+        // Arm the RTC watchdog's RESET_RTC and carry on: shows whether that
+        // action resets the HP system at all or only the LP domain (#459 V7).
+        wdt_hal_context_t ctx = RWDT_HAL_CONTEXT_DEFAULT();
+        wdt_hal_write_protect_disable(&ctx);
+        wdt_hal_config_stage(&ctx, WDT_STAGE0, 50000, WDT_STAGE_ACTION_RESET_RTC);
+        wdt_hal_enable(&ctx);
+        wdt_hal_feed(&ctx);
+        wdt_hal_write_protect_enable(&ctx);
+        vTaskDelete(nullptr);
+        return;
+    }
+    static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    portENTER_CRITICAL(&mux);
+    if (a.kind == HwResetKind::Mwdt) {
+        wdt_hal_context_t ctx = {};
+        ctx.inst = WDT_MWDT1;
+        ctx.mwdt_dev = &TIMERG1;
+        wdt_hal_write_protect_disable(&ctx);
+        // IWDT ticks are microseconds (int_wdt.c programs its timeouts in us).
+        wdt_hal_config_stage(&ctx, WDT_STAGE0, 100000, WDT_STAGE_ACTION_RESET_SYSTEM);
+        wdt_hal_config_stage(&ctx, WDT_STAGE1, 100000, WDT_STAGE_ACTION_RESET_SYSTEM);
+        wdt_hal_feed(&ctx);
+        wdt_hal_write_protect_enable(&ctx);
+    } else {
+        wdt_hal_context_t ctx = RWDT_HAL_CONTEXT_DEFAULT();
+        const wdt_stage_action_t act = (a.kind == HwResetKind::RwdtRtc)
+                                           ? WDT_STAGE_ACTION_RESET_RTC
+                                           : WDT_STAGE_ACTION_RESET_SYSTEM;
+        wdt_hal_write_protect_disable(&ctx);
+        // RTC slow clock ticks (~136 kHz on the P4): ~0.4 s.
+        wdt_hal_config_stage(&ctx, WDT_STAGE0, 50000, act);
+        wdt_hal_enable(&ctx);
+        wdt_hal_feed(&ctx);
+        wdt_hal_write_protect_enable(&ctx);
+    }
+    for (;;) {
+        // Spin with interrupts off on this core until the watchdog fires.
+    }
+}
+
+// Destructive: unlike most test endpoints this one needs the API key.
+static bool hw_reset_authorized(httpd_req_t* req)
+{
+    if (auth_mgr_credentials_change_required()) return false;
+    char key[AUTH_API_KEY_LEN + 1] = {0};
+    if (httpd_req_get_hdr_value_str(req, "X-API-Key", key, sizeof(key)) != ESP_OK) return false;
+    return auth_mgr_validate_api_key(key);
+}
+
+static esp_err_t hw_reset_post_handler(httpd_req_t* req)
+{
+    if (!hw_reset_authorized(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    CHECK_SESSION_LOCK(req);
+    cJSON* body = nullptr;
+    if (!read_small_json(req, &body) || !body) {
+        cJSON_Delete(body);
+        send_json_error(req, "400 Bad Request", "Body must be {\"kind\":...,\"marker\":...}");
+        return ESP_OK;
+    }
+    const cJSON* kind = cJSON_GetObjectItem(body, "kind");
+    const cJSON* marker = cJSON_GetObjectItem(body, "marker");
+    HwResetArgs a = {HwResetKind::Restart, false, 0};
+    bool ok = cJSON_IsString(kind);
+    if (ok) {
+        if (strcmp(kind->valuestring, "mwdt") == 0) a.kind = HwResetKind::Mwdt;
+        else if (strcmp(kind->valuestring, "rwdt_system") == 0) a.kind = HwResetKind::RwdtSystem;
+        else if (strcmp(kind->valuestring, "rwdt_rtc") == 0) a.kind = HwResetKind::RwdtRtc;
+        else if (strcmp(kind->valuestring, "rwdt_rtc_nospin") == 0) a.kind = HwResetKind::RwdtRtcNoSpin;
+        else if (strcmp(kind->valuestring, "restart") == 0) a.kind = HwResetKind::Restart;
+        else ok = false;
+    }
+    if (ok && marker != nullptr) {
+        if (!cJSON_IsString(marker)) {
+            ok = false;
+        } else if (strcmp(marker->valuestring, "keep") == 0) {
+            a.set_marker = false;
+        } else if (strcmp(marker->valuestring, "clear") == 0) {
+            a.set_marker = true;
+            a.marker = 0;
+        } else {
+            char* end = nullptr;
+            const unsigned long v = strtoul(marker->valuestring, &end, 16);
+            ok = end != marker->valuestring && *end == '\0';
+            a.set_marker = true;
+            a.marker = (uint32_t)v;
+        }
+    }
+    cJSON_Delete(body);
+    if (!ok) {
+        send_json_error(req, "400 Bad Request",
+                        "kind must be mwdt, rwdt_system, rwdt_rtc or restart; "
+                        "marker keep, clear or hex");
+        return ESP_OK;
+    }
+    bool busy;
+    portENTER_CRITICAL(&s_hw_reset_mux);
+    busy = s_hw_reset_in_flight;
+    s_hw_reset_in_flight = true;
+    portEXIT_CRITICAL(&s_hw_reset_mux);
+    if (busy) {
+        send_json_error(req, "409 Conflict", "A reset is already scheduled");
+        return ESP_OK;
+    }
+    HwResetArgs* args = static_cast<HwResetArgs*>(malloc(sizeof(HwResetArgs)));
+    if (args != nullptr) *args = a;
+    if (args == nullptr ||
+        xTaskCreatePinnedToCore(hw_reset_task, "hw_reset", 3072, args, 20, NULL, 0) != pdPASS) {
+        free(args);
+        portENTER_CRITICAL(&s_hw_reset_mux);
+        s_hw_reset_in_flight = false;
+        portEXIT_CRITICAL(&s_hw_reset_mux);
+        send_json_error(req, "503 Service Unavailable", "Cannot start the reset task");
+        return ESP_OK;
+    }
+    set_json_content_type(req);
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_sendstr(req, "{\"success\":true}");
+    return ESP_OK;
+}
+
 static esp_err_t wifi_bounce_post_handler(httpd_req_t* req)
 {
     if (!wifi_mgr_has_saved_credentials()) {
@@ -4315,6 +4483,14 @@ void test_endpoints_register(httpd_handle_t server)
         .user_ctx = NULL
     };
     reg_test_uri(server, &ui_stall_uri);
+
+    httpd_uri_t hw_reset_uri = {
+        .uri = "/api/test/hw-reset",
+        .method = HTTP_POST,
+        .handler = hw_reset_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &hw_reset_uri);
 
     httpd_uri_t type_text_uri = {
         .uri = "/api/test/type-text",

@@ -247,6 +247,22 @@ paths:
                     example: 123456789
                   nvs_recovery:
                     $ref: '#/components/schemas/NvsRecovery'
+                  boot_evidence:
+                    type: object
+                    description: >-
+                      This boot's reset-marker observation (#459), from RAM.
+                      Full history: GET /api/boot-evidence.
+                    properties:
+                      boot_id:
+                        type: integer
+                      raw_reset:
+                        type: integer
+                      store15_pre:
+                        type: string
+                        example: '0x50574d31'
+                      store15_readback:
+                        type: string
+                        nullable: true
                   macon:
                     type: object
                     description: >-
@@ -4910,14 +4926,18 @@ paths:
       tags:
       - Events
       summary: Clear persistent brownout statistics
-      description: Resets the persistent brownout counter and stored reset statistics.
+      description: >-
+        Resets the persistent brownout counter and stored reset statistics, and
+        clears the pinned boot-evidence pair (see GET /api/boot-evidence). The
+        ring of recent boot records is kept. Acknowledging the brownout badge on
+        the touch screen clears the counters only, not the pinned pair.
       operationId: clearBrownoutStatistics
       security:
       - apiKey: []
       - sessionCookie: []
       responses:
         '200':
-          description: Brownout statistics cleared
+          description: The counters and the pinned boot evidence are clear on flash
           content:
             application/json:
               schema:
@@ -4925,7 +4945,76 @@ paths:
                 properties:
                   success:
                     type: boolean
-                    example: true
+                  counters_cleared:
+                    type: boolean
+                    description: The zeroed counters were saved to NVS (they are always cleared in RAM).
+                  pin_cleared:
+                    type: boolean
+                    description: No pinned pair is on flash (`pin` is cleared or already_empty).
+                  pin:
+                    type: string
+                    enum: [cleared, already_empty, unavailable, failed, uncertain]
+                    description: >-
+                      `already_empty`: no pin was stored, nothing was written.
+                      `unavailable`: the history could not be read at boot, so
+                      it is not rewritten. `failed`: nothing was written.
+                      `uncertain`: the write failed; flash holds the old or the
+                      cleared pin (see pin.saved in GET /api/boot-evidence).
+        '500':
+          description: >-
+            The counters were cleared in RAM (the badge is dismissed either
+            way), but the zeroed counters could not be saved or the pin could
+            not be cleared on flash. The fields say which.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  counters_cleared:
+                    type: boolean
+                    description: The zeroed counters were saved to NVS (they are always cleared in RAM).
+                  pin_cleared:
+                    type: boolean
+                    description: No pinned pair is on flash (`pin` is cleared or already_empty).
+                  pin:
+                    type: string
+                    enum: [cleared, already_empty, unavailable, failed, uncertain]
+                    description: >-
+                      `already_empty`: no pin was stored, nothing was written.
+                      `unavailable`: the history could not be read at boot, so
+                      it is not rewritten. `failed`: nothing was written.
+                      `uncertain`: the write failed; flash holds the old or the
+                      cleared pin (see pin.saved in GET /api/boot-evidence).
+                  error:
+                    type: string
+
+        '409':
+          description: >-
+            The settings store is not on flash (
+vs_recovery.mode ram or
+            degraded, #461). Nothing was cleared: not the counters, the badge
+            or the pinned pair, because none of it could be saved.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    enum: [false]
+                  counters_cleared:
+                    type: boolean
+                    enum: [false]
+                  pin_cleared:
+                    type: boolean
+                    enum: [false]
+                  pin:
+                    type: string
+                    enum: [not_persistent]
+                  error:
+                    type: string
         '401':
           description: API key required
           content:
@@ -4935,6 +5024,198 @@ paths:
 
         '400':
           $ref: '#/components/responses/BadRequest'
+  /api/boot-evidence:
+    get:
+      tags:
+      - Events
+      summary: Boot evidence (reset marker history)
+      description: >-
+        Evidence about how recent boots started, collected to study mains power
+        interruptions that the chip reports as a watchdog reset (#459). It never
+        changes how a reset is classified or shown. Each boot reads the LP
+        STORE15 marker register before arming it with `marker_magic`. The last 8
+        saved boot records are kept, plus a pinned pair: the first raw 0x07
+        watchdog boot that found the marker cleared, and the armed boot saved
+        just before it, both on the same image and an accepted OTA state. `seq`
+        orders saved records only; adjacent records do not prove no boot
+        happened in between. Read-only; built from RAM.
+      operationId: getBootEvidence
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      responses:
+        '200':
+          description: Boot evidence
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [marker_magic, marker_write_enabled, platform, history, stored, current, ring, pin]
+                properties:
+                  marker_magic:
+                    type: string
+                    example: '0x50574d31'
+                  marker_write_enabled:
+                    type: boolean
+                  marker_now:
+                    type: string
+                    description: Marker register value at the time of the request.
+                    example: '0x50574d31'
+                  platform:
+                    type: object
+                    properties:
+                      chip_revision:
+                        type: integer
+                        description: major * 100 + minor
+                        example: 100
+                      bootloader:
+                        type: object
+                        properties:
+                          offset:
+                            type: integer
+                            example: 8192
+                          status:
+                            type: string
+                            enum: [ok, partial, unknown]
+                            description: >-
+                              `ok`: the image is valid, sha256_verified is true
+                              and code_sha256 is set. `partial`: the image is
+                              valid (sha256 is set) but a hashing step failed;
+                              `error` names it. `unknown`: the image could not
+                              be validated; hashes are null.
+                          sha256:
+                            type: string
+                            nullable: true
+                            description: >-
+                              SHA-256 appended to the flashed bootloader image,
+                              as read from flash. IDF does not check it for a
+                              bootloader without Secure Boot; see
+                              sha256_verified. Null when status is unknown.
+                          sha256_verified:
+                            type: boolean
+                            description: >-
+                              The firmware recomputed the SHA-256 of the image
+                              bytes before the appended digest and it matched.
+                          code_sha256:
+                            type: string
+                            nullable: true
+                            description: >-
+                              SHA-256 of the image up to the end of its last
+                              segment with the descriptor's build date/time
+                              zeroed: equal for bootloaders built from the same
+                              code at different times. This is the identity to
+                              compare between units. Null when status is
+                              unknown, or (status partial) when the image could
+                              not be read or hashed or has no descriptor.
+                          build_date:
+                            type: string
+                            nullable: true
+                          image_len:
+                            type: integer
+                          error:
+                            type: string
+                            nullable: true
+                            description: >-
+                              Absent when status is ok. For `partial`, the first
+                              step that failed: `no_segments`, `bad_layout`,
+                              `no_memory`, `read_failed`, `hash_failed`,
+                              `sha256_mismatch` or `no_descriptor`. For
+                              `unknown`, the esp_image_verify() error name.
+                          version:
+                            type: integer
+                            nullable: true
+                          idf_version:
+                            type: string
+                            nullable: true
+                      evidence_step_us:
+                        type: number
+                        description: Time the evidence step took at boot.
+                      bootloader_check_us:
+                        type: number
+                      nvs:
+                        type: object
+                        description: Default NVS partition usage (nvs_get_stats).
+                        properties:
+                          used_entries:
+                            type: integer
+                          free_entries:
+                            type: integer
+                          available_entries:
+                            type: integer
+                          total_entries:
+                            type: integer
+                  history:
+                    type: string
+                    enum: [ok, empty, unavailable, invalid, not_persistent]
+                    description: >-
+                      State of the stored history at boot. `unavailable` means
+                      it could not be read and was left untouched; `invalid`
+                      means it failed validation and a fresh one was started.
+                      `not_persistent`: the settings store is not on flash this
+                      boot (`nvs_recovery.mode` ram or degraded, #461), so NVS was
+                      neither read nor written and this boot's record is not saved.
+                  stored:
+                    type: string
+                    enum: [saved, uncertain, unknown]
+                    description: >-
+                      Whether `ring` and `pin` are what flash holds. They only
+                      ever show confirmed history. `uncertain`: a later write
+                      failed, so flash holds this or a newer attempted history
+                      (this boot's record, see current.saved). `unknown`: the
+                      history could not be read (`history: unavailable`).
+                  current:
+                    nullable: true
+                    allOf:
+                    - $ref: '#/components/schemas/BootEvidenceRecord'
+                    - type: object
+                      properties:
+                        saved:
+                          type: string
+                          enum: [pending, saved, failed, uncertain]
+                        error:
+                          type: string
+                          nullable: true
+                  ring:
+                    type: array
+                    description: Saved boot records, oldest first (up to 8).
+                    items:
+                      $ref: '#/components/schemas/BootEvidenceRecord'
+                  pin:
+                    type: object
+                    properties:
+                      pinned:
+                        type: boolean
+                      hits:
+                        type: integer
+                        description: Eligible pairs seen after the pinned one.
+                      saved:
+                        type: string
+                        enum: [saved, uncertain, unknown]
+                        description: >-
+                          Whether this pin is what flash holds: `saved` also
+                          when a write failed but every possible flash state
+                          has this same pin.
+                      error:
+                        type: string
+                        nullable: true
+                        description: Error of the last failed pin write this boot.
+                      records:
+                        type: array
+                        description: Empty, or [armed predecessor, candidate boot].
+                        items:
+                          $ref: '#/components/schemas/BootEvidenceRecord'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Out of memory
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/performance/sensor-notice/clear:
     post:
       tags:
@@ -6924,6 +7205,46 @@ components:
             mixed:
               type: boolean
               description: True if the settings changed during the day
+
+    BootEvidenceRecord:
+      type: object
+      description: One saved boot record (#459).
+      properties:
+        seq:
+          type: integer
+          description: Order of saved records (failed or unrecorded boots leave no record).
+        boot_id:
+          type: integer
+          description: Event-log boot ID of that boot.
+        raw_reset:
+          type: integer
+          description: Raw ROM reset code, e.g. 7 for an HP-core watchdog reset.
+        reset_reason:
+          type: string
+          example: other_wdt
+        store15_pre:
+          type: string
+          description: Marker register value before this boot armed it.
+          example: '0x50574d31'
+        store15_readback:
+          type: string
+          nullable: true
+          description: Value read back after writing the marker; null if this build doesn't write it.
+        marker_written:
+          type: boolean
+        readback_ok:
+          type: boolean
+        ota_state:
+          type: string
+          enum: [new, pending_verify, valid, invalid, aborted, undefined, unknown]
+        slot:
+          type: string
+          enum: [factory, ota_0, ota_1, unknown]
+        elf_sha8:
+          type: string
+          description: First 8 bytes of the app ELF SHA-256, hex.
+        version:
+          type: string
 
     HomeAssistantCapabilities:
       type: object

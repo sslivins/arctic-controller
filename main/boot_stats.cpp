@@ -172,15 +172,24 @@ const char* boot_stats_reset_reason_name(esp_reset_reason_t reason) {
     }
 }
 
-void boot_stats_clear(void) {
+esp_err_t boot_stats_clear(void) {
     s.brownout_count = 0;
     s.panic_streak = 0;
     nvs_handle_t nvs;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
-        nvs_set_u32(nvs, NVS_KEY_BO_CNT, 0);
-        nvs_set_u32(nvs, NVS_KEY_PANIC_STREAK, 0);
-        nvs_commit(nvs);
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_u32(nvs, NVS_KEY_BO_CNT, 0);
+        const esp_err_t e2 = nvs_set_u32(nvs, NVS_KEY_PANIC_STREAK, 0);
+        if (err == ESP_OK) err = e2;
+        const esp_err_t e3 = nvs_commit(nvs);
+        if (err == ESP_OK) err = e3;
         nvs_close(nvs);
     }
-    ESP_LOGI(TAG, "Boot stats counters cleared");
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Boot stats counters cleared");
+    } else {
+        ESP_LOGW(TAG, "Boot stats counters cleared in RAM; saving failed (%s)",
+                 esp_err_to_name(err));
+    }
+    return err;
 }

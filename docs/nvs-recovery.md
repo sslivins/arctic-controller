@@ -20,7 +20,9 @@ In `ram` and `degraded` modes:
 - OTA uploads still work. A pending image is never committed while the
   settings come from a newer firmware (`held_nvs_new_version`), so a
   restart rolls back to the image that can read them;
-- the #459 durable boot ring and other durable writers write to RAM only.
+- the #459 boot-evidence ring is neither read nor written. `GET /api/boot-evidence`
+  reports `history: not_persistent`, and `POST /api/brownout/clear` answers 409
+  without clearing anything. Other NVS writers write to the RAM store only.
 
 An admin can download the boot-time snapshot as a backup from
 `GET /api/diagnostics/nvs-image`. It needs a completed admin session, and the
