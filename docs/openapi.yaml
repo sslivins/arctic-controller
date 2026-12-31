@@ -4992,8 +4992,7 @@ paths:
 
         '409':
           description: >-
-            The settings store is not on flash (
-vs_recovery.mode ram or
+            The settings store is not on flash (`nvs_recovery.mode` ram or
             degraded, #461). Nothing was cleared: not the counters, the badge
             or the pinned pair, because none of it could be saved.
           content:
