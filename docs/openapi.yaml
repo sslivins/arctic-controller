@@ -245,6 +245,8 @@ paths:
                   uptime_ms:
                     type: number
                     example: 123456789
+                  nvs_recovery:
+                    $ref: '#/components/schemas/NvsRecovery'
                   macon:
                     type: object
                     description: >-
@@ -1617,6 +1619,14 @@ paths:
                     type: boolean
                     description: Whether the current session cookie is valid
                     example: true
+                  nvs_recovery:
+                    type: object
+                    description: |
+                      Settings-memory state, without authentication, so the sign-in
+                      pages can warn that saved settings aren't in use (#461).
+                    properties:
+                      mode:
+                        $ref: '#/components/schemas/NvsStoreMode'
 
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -5624,6 +5634,54 @@ paths:
 
         '400':
           $ref: '#/components/responses/BadRequest'
+  /api/diagnostics/nvs-image:
+    get:
+      tags:
+      - Logs
+      summary: Download the settings backup taken at boot
+      description: |
+        Returns the raw image of the settings (NVS) partition exactly as it
+        was read at boot, before the controller switched to a RAM copy or to
+        built-in defaults (#461). It's served from that PSRAM snapshot, never
+        from live flash, and only exists after such a recovery.
+
+        **The file contains secrets** (WiFi password, API keys, the HA pairing
+        token, the TLS private key). It needs a completed admin session (a
+        session cookie with no pending credential change); the API key alone
+        isn't accepted. Without an administrator TLS certificate the
+        controller serves plain HTTP, like every other admin endpoint.
+
+        Streams on the slow-request worker as
+        `arctic-settings-backup-<name>-<YYYY-MM-DD>.bin` and logs a
+        `settings_backup_downloaded` event. Returns 404 (`no_snapshot`) when
+        the settings loaded normally, which is the usual case.
+      operationId: getNvsImage
+      security:
+      - sessionCookie: []
+      responses:
+        '200':
+          description: Raw settings-partition image
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: Admin session required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No boot snapshot (settings loaded normally)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Slow-request worker busy; retry after Retry-After
+        '400':
+          $ref: '#/components/responses/BadRequest'
   /api/logs/coredump:
     get:
       tags:
@@ -7342,6 +7400,62 @@ components:
           description: Log message text (without level/tag prefix)
           example: HTTP server started successfully
 
+    NvsStoreMode:
+      type: string
+      enum: [flash, ram, degraded]
+      description: |
+        Where the controller's settings live this boot (#461). `flash` is
+        normal. `ram`: the settings partition couldn't be mounted for writing
+        (full with no free page, or written by newer firmware), so the saved
+        settings run from a RAM copy and changes are lost on restart.
+        `degraded`: even the RAM copy couldn't be used; built-in defaults.
+        In `ram` and `degraded` the firmware never erases or writes the
+        settings partition.
+    NvsRecovery:
+      type: object
+      description: Settings-memory state (full form; `/api/auth/status` carries only `mode`).
+      properties:
+        mode:
+          $ref: '#/components/schemas/NvsStoreMode'
+        reason:
+          type: string
+          enum: [none, no_free_pages, new_version, unsupported_geometry, mount_error,
+                 snapshot_failed, ram_mount_failed, critical_check_failed]
+        new_version:
+          type: boolean
+          description: The flash mount reported settings from a newer firmware version.
+        persistent:
+          type: boolean
+          description: Changes are written to flash (true only in `flash` mode).
+        backup_available:
+          type: boolean
+          description: A boot snapshot exists and `GET /api/diagnostics/nvs-image` will serve it.
+        lost:
+          type: integer
+          description: Settings that couldn't be loaded into the RAM copy.
+        lost_names:
+          type: array
+          items: {type: string}
+          description: Names of those settings (namespace/key; secrets' names only, never values).
+        dropped_groups:
+          type: array
+          items: {type: string}
+          description: Critical groups dropped because their keys failed sanity checks.
+        metrics:
+          type: object
+          description: Rescue-boot measurements (only outside `flash` mode).
+          properties:
+            total_us: {type: integer}
+            snapshot_us: {type: integer}
+            mount_us: {type: integer}
+            psram_retained: {type: integer}
+            internal_free_before: {type: integer}
+            internal_free_after: {type: integer}
+            internal_largest_after: {type: integer}
+            stack_hwm_bytes: {type: integer}
+        fixture:
+          type: string
+          description: Test firmware only; the rescue-boot fixture variant in use.
     EventEntry:
       type: object
       description: A single operational event
@@ -7386,6 +7500,8 @@ components:
           - ext_sensor_lost
           - ext_sensor_restored
           - param_changed
+          - settings_memory_damaged
+          - settings_backup_downloaded
           example: power_on
         category:
           type: string
@@ -7422,8 +7538,19 @@ components:
             - `ext_sensor_restored`: `(seconds_down << 8) | slot`
             - `firmware_updated`: `(from << 16) | to`, each version packed as `(major << 12) | (minor << 7) | patch`, 0 if unknown
             - `param_changed`: `(ap << 24) | (from << 12) | to`, `from` and `to` as signed 12-bit values, -2048 if unknown. Diagnostic build only: an `ap` byte above 57 marks a diagnostic record, decoded with a `diag` field instead of the parameter fields: `0x80|addr` = `register_written` (`from` = old byte, -2048 if unknown; `to` = written byte `| result << 8`, result 0=ack, 1=write failed, 2=timeout, 3=bad response, 4=unsupported register, 5=nak; decoded as `addr`, `from`, `to`, `result`, `acked`); `0xF0` = `bus_paused` (`to` = seconds requested); `0xF1` = `bus_resumed` (`to` = seconds paused); both decoded as `seconds`.
+            - `settings_memory_damaged`: `(not_loaded << 16) | (reason << 8) | mode`, mode 1=RAM copy, 2=defaults; reason 2=saved by newer firmware
             - All other events: 0
           example: 0
+        mode:
+          type: string
+          enum: [ram, degraded]
+          description: "`settings_memory_damaged` only: `ram` = saved settings run from a RAM copy (changes not saved); `degraded` = built-in defaults."
+        new_version:
+          type: boolean
+          description: "`settings_memory_damaged` only: the settings were saved by a newer firmware version."
+        not_loaded:
+          type: integer
+          description: "`settings_memory_damaged` only: settings that couldn't be loaded into the RAM copy."
         from_mode:
           type: string
           description: "`mode_changed` only: the mode before the change."
