@@ -5043,6 +5043,18 @@ paths:
                         description: Time the evidence step took at boot.
                       bootloader_check_us:
                         type: number
+                      nvs:
+                        type: object
+                        description: Default NVS partition usage (nvs_get_stats).
+                        properties:
+                          used_entries:
+                            type: integer
+                          free_entries:
+                            type: integer
+                          available_entries:
+                            type: integer
+                          total_entries:
+                            type: integer
                   history:
                     type: string
                     enum: [ok, empty, unavailable, invalid]

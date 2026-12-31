@@ -235,7 +235,7 @@ static void test_unreadable_history_is_left_alone()
 
     // nvs_open failure: same, nothing written.
     reset_for_test();
-    nvs_fake::fail_next(nvs_fake::Op::Open, ESP_ERR_NVS_NOT_INITIALIZED);
+    nvs_fake::fail_next(nvs_fake::Op::Open, ESP_FAIL);
     store_boot(armed());
     CHECK(snap().history == History::Unavailable);
     CHECK_EQ_INT(nvs_fake::call_count(nvs_fake::Op::SetBlob), sets);

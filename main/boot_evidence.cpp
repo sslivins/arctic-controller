@@ -19,6 +19,7 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_timer.h>
+#include <nvs.h>
 #include <sdkconfig.h>
 #include <soc/soc.h>
 #include <soc/lp_system_reg.h>
@@ -312,6 +313,18 @@ extern "C" cJSON* boot_evidence_create_json(void)
         }
         cJSON_AddNumberToObject(platform, "evidence_step_us", (double)s_platform.step_us);
         cJSON_AddNumberToObject(platform, "bootloader_check_us", (double)s_platform.hash_us);
+        // Default NVS partition usage (RAM page table, no flash I/O), so the
+        // cost of the history can be watched in the field.
+        nvs_stats_t ns = {};
+        if (nvs_get_stats(nullptr, &ns) == ESP_OK) {
+            cJSON* n = cJSON_AddObjectToObject(platform, "nvs");
+            if (n != nullptr) {
+                cJSON_AddNumberToObject(n, "used_entries", (double)ns.used_entries);
+                cJSON_AddNumberToObject(n, "free_entries", (double)ns.free_entries);
+                cJSON_AddNumberToObject(n, "available_entries", (double)ns.available_entries);
+                cJSON_AddNumberToObject(n, "total_entries", (double)ns.total_entries);
+            }
+        }
     }
 
     cJSON_AddStringToObject(root, "history", history_name(snap->history));
