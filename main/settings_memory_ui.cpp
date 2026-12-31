@@ -178,16 +178,14 @@ extern "C" void settings_memory_ui_show_dialog(void)
     if (details) lv_obj_set_user_data(details, (void*)"settings_memory_details");
 
     const bool wifi_down = wifi_mgr_get_state() != WIFI_MGR_STATE_CONNECTED;
-    if (defaults) {
-        ui_dialog_add_action(dlg, i18n_get(STR_CLOSE), "settings_memory_close",
-                             UI_DIALOG_ACTION_SECONDARY, ui_dialog_dismiss_cb);
-        if (wifi_down && s_open_wifi) {
-            ui_dialog_add_action(dlg, i18n_get(STR_SETTINGS_MEMORY_SET_UP_WIFI),
-                                 "settings_memory_wifi", UI_DIALOG_ACTION_PRIMARY, wifi_clicked);
-        }
-    } else {
-        ui_dialog_add_action(dlg, i18n_get(STR_CLOSE), "settings_memory_close",
-                             UI_DIALOG_ACTION_PRIMARY, ui_dialog_dismiss_cb);
+    const bool offer_wifi = defaults && wifi_down && s_open_wifi;
+    // Close is the filled action unless "Set Up WiFi" is offered beside it.
+    ui_dialog_add_action(dlg, i18n_get(STR_CLOSE), "settings_memory_close",
+                         offer_wifi ? UI_DIALOG_ACTION_SECONDARY : UI_DIALOG_ACTION_PRIMARY,
+                         ui_dialog_dismiss_cb);
+    if (offer_wifi) {
+        ui_dialog_add_action(dlg, i18n_get(STR_SETTINGS_MEMORY_SET_UP_WIFI),
+                             "settings_memory_wifi", UI_DIALOG_ACTION_PRIMARY, wifi_clicked);
     }
 }
 
