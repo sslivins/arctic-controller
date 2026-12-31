@@ -98,6 +98,8 @@ idf_component_register(
         "ui_dialog.cpp"
         "ui_overlay.cpp"
         "boot_stats.cpp"
+        "boot_evidence.cpp"
+        "boot_evidence_store.cpp"
         "fault_notice.cpp"
         "ext_sensor_notice.cpp"
         "fault_history.cpp"
@@ -186,6 +188,8 @@ idf_component_register(
         cjson
         esp_https_ota
         app_update
+        bootloader_support
+        esp_hal_wdt
         esp_http_client
         esp-tls
         mbedtls

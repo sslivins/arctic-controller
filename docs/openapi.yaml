@@ -245,6 +245,22 @@ paths:
                   uptime_ms:
                     type: number
                     example: 123456789
+                  boot_evidence:
+                    type: object
+                    description: >-
+                      This boot's reset-marker observation (#459), from RAM.
+                      Full history: GET /api/boot-evidence.
+                    properties:
+                      boot_id:
+                        type: integer
+                      raw_reset:
+                        type: integer
+                      store15_pre:
+                        type: string
+                        example: '0x50574d31'
+                      store15_readback:
+                        type: string
+                        nullable: true
                   macon:
                     type: object
                     description: >-
@@ -4900,14 +4916,18 @@ paths:
       tags:
       - Events
       summary: Clear persistent brownout statistics
-      description: Resets the persistent brownout counter and stored reset statistics.
+      description: >-
+        Resets the persistent brownout counter and stored reset statistics, and
+        clears the pinned boot-evidence pair (see GET /api/boot-evidence). The
+        ring of recent boot records is kept. Acknowledging the brownout badge on
+        the touch screen clears the counters only, not the pinned pair.
       operationId: clearBrownoutStatistics
       security:
       - apiKey: []
       - sessionCookie: []
       responses:
         '200':
-          description: Brownout statistics cleared
+          description: Brownout statistics and the pinned boot evidence cleared
           content:
             application/json:
               schema:
@@ -4916,6 +4936,31 @@ paths:
                   success:
                     type: boolean
                     example: true
+                  counters_cleared:
+                    type: boolean
+                    example: true
+                  pin_cleared:
+                    type: boolean
+                    example: true
+        '500':
+          description: >-
+            The counters were cleared but clearing the pinned boot evidence
+            could not be saved. The pin is still reported as before; what is on
+            flash may be uncertain (see pin.saved in GET /api/boot-evidence).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  counters_cleared:
+                    type: boolean
+                  pin_cleared:
+                    type: boolean
+                  error:
+                    type: string
         '401':
           description: API key required
           content:
@@ -4925,6 +4970,136 @@ paths:
 
         '400':
           $ref: '#/components/responses/BadRequest'
+  /api/boot-evidence:
+    get:
+      tags:
+      - Events
+      summary: Boot evidence (reset marker history)
+      description: >-
+        Evidence about how recent boots started, collected to study mains power
+        interruptions that the chip reports as a watchdog reset (#459). It never
+        changes how a reset is classified or shown. Each boot reads the LP
+        STORE15 marker register before arming it with `marker_magic`. The last 8
+        saved boot records are kept, plus a pinned pair: the first raw 0x07
+        watchdog boot that found the marker cleared, and the armed boot saved
+        just before it, both on the same image and an accepted OTA state. `seq`
+        orders saved records only; adjacent records do not prove no boot
+        happened in between. Read-only; built from RAM.
+      operationId: getBootEvidence
+      security:
+      - apiKey: []
+      - sessionCookie: []
+      responses:
+        '200':
+          description: Boot evidence
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [marker_magic, marker_write_enabled, platform, history, current, ring, pin]
+                properties:
+                  marker_magic:
+                    type: string
+                    example: '0x50574d31'
+                  marker_write_enabled:
+                    type: boolean
+                  marker_now:
+                    type: string
+                    description: Marker register value at the time of the request.
+                    example: '0x50574d31'
+                  platform:
+                    type: object
+                    properties:
+                      chip_revision:
+                        type: integer
+                        description: major * 100 + minor
+                        example: 100
+                      bootloader:
+                        type: object
+                        properties:
+                          offset:
+                            type: integer
+                            example: 8192
+                          status:
+                            type: string
+                            enum: [ok, unknown]
+                          sha256:
+                            type: string
+                            nullable: true
+                            description: SHA-256 appended to the flashed bootloader image.
+                          image_len:
+                            type: integer
+                          error:
+                            type: string
+                            nullable: true
+                          version:
+                            type: integer
+                            nullable: true
+                          idf_version:
+                            type: string
+                            nullable: true
+                      evidence_step_us:
+                        type: number
+                        description: Time the evidence step took at boot.
+                      bootloader_check_us:
+                        type: number
+                  history:
+                    type: string
+                    enum: [ok, empty, unavailable, invalid]
+                    description: >-
+                      State of the stored history at boot. `unavailable` means
+                      it could not be read and was left untouched; `invalid`
+                      means it failed validation and a fresh one was started.
+                  history_resets:
+                    type: integer
+                  current:
+                    nullable: true
+                    allOf:
+                    - $ref: '#/components/schemas/BootEvidenceRecord'
+                    - type: object
+                      properties:
+                        saved:
+                          type: string
+                          enum: [pending, saved, failed, uncertain]
+                        error:
+                          type: string
+                          nullable: true
+                  ring:
+                    type: array
+                    description: Saved boot records, oldest first (up to 8).
+                    items:
+                      $ref: '#/components/schemas/BootEvidenceRecord'
+                  pin:
+                    type: object
+                    properties:
+                      pinned:
+                        type: boolean
+                      hits:
+                        type: integer
+                        description: Eligible pairs seen after the pinned one.
+                      saved:
+                        type: string
+                        enum: [pending, saved, failed, uncertain]
+                      error:
+                        type: string
+                        nullable: true
+                      records:
+                        type: array
+                        description: Empty, or [armed predecessor, candidate boot].
+                        items:
+                          $ref: '#/components/schemas/BootEvidenceRecord'
+        '401':
+          description: API key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Out of memory
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/performance/sensor-notice/clear:
     post:
       tags:
@@ -6866,6 +7041,46 @@ components:
             mixed:
               type: boolean
               description: True if the settings changed during the day
+
+    BootEvidenceRecord:
+      type: object
+      description: One saved boot record (#459).
+      properties:
+        seq:
+          type: integer
+          description: Order of saved records (failed or unrecorded boots leave no record).
+        boot_id:
+          type: integer
+          description: Event-log boot ID of that boot.
+        raw_reset:
+          type: integer
+          description: Raw ROM reset code, e.g. 7 for an HP-core watchdog reset.
+        reset_reason:
+          type: string
+          example: other_wdt
+        store15_pre:
+          type: string
+          description: Marker register value before this boot armed it.
+          example: '0x50574d31'
+        store15_readback:
+          type: string
+          nullable: true
+          description: Value read back after writing the marker; null if this build doesn't write it.
+        marker_written:
+          type: boolean
+        readback_ok:
+          type: boolean
+        ota_state:
+          type: string
+          enum: [new, pending_verify, valid, invalid, aborted, undefined, unknown]
+        slot:
+          type: string
+          enum: [factory, ota_0, ota_1, unknown]
+        elf_sha8:
+          type: string
+          description: First 8 bytes of the app ELF SHA-256, hex.
+        version:
+          type: string
 
     HomeAssistantCapabilities:
       type: object

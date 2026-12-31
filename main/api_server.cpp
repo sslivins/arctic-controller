@@ -54,6 +54,7 @@
 #include "fault_help_links.h"
 #include "factory_reset.h"
 #include "boot_stats.h"
+#include "boot_evidence.h"
 #include "fault_notice.h"
 #include "ext_sensor_notice.h"
 #include "fault_history.h"
@@ -345,6 +346,7 @@ static esp_err_t notifications_get_handler(httpd_req_t* req);
 static esp_err_t events_get_handler(httpd_req_t* req);
 static esp_err_t events_clear_handler(httpd_req_t* req);
 static esp_err_t brownout_clear_handler(httpd_req_t* req);
+static esp_err_t boot_evidence_get_handler(httpd_req_t* req);
 static esp_err_t fault_notice_clear_handler(httpd_req_t* req);
 static esp_err_t ext_sensor_notice_clear_handler(httpd_req_t* req);
 static esp_err_t display_brightness_get_handler(httpd_req_t* req);
@@ -1797,6 +1799,15 @@ static bool api_server_start_locked(void)
     };
     REGISTER_URI(brownout_clear_uri);
 
+    // GET /api/boot-evidence - Boot evidence ring, pin and platform (#459)
+    httpd_uri_t boot_evidence_get_uri = {
+        .uri = "/api/boot-evidence",
+        .method = HTTP_GET,
+        .handler = boot_evidence_get_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(boot_evidence_get_uri);
+
     // POST /api/heatpump/fault-notice/clear - Acknowledge heat pump problems
     httpd_uri_t fault_notice_clear_uri = {
         .uri = "/api/heatpump/fault-notice/clear",
@@ -2740,6 +2751,8 @@ static esp_err_t status_get_handler(httpd_req_t* req)
     cJSON_AddStringToObject(root, "device", "Arctic Heat Pump Controller");
     cJSON_AddStringToObject(root, "hostname", hostname);
     cJSON_AddNumberToObject(root, "uptime_ms", (double)xTaskGetTickCount() * portTICK_PERIOD_MS);
+    // This boot's reset marker observation (#459). RAM only.
+    boot_evidence_add_current(root, "boot_evidence");
 
     // arctic-macon library identity: a peer (e.g. the arctic-simulator) built
     // against a different register layout or fault catalog reports different
@@ -9055,7 +9068,47 @@ static esp_err_t brownout_clear_handler(httpd_req_t* req)
     bsp_display_lock(0);
     status_bar_clear_notification(STATUS_BAR_NOTIFY_BROWNOUT);
     bsp_display_unlock();
-    httpd_resp_sendstr(req, "{\"success\":true}");
+    // The pinned boot-evidence pair (#459) is cleared here only, never by the
+    // panel's badge acknowledgement (which calls boot_stats_clear() alone).
+    const esp_err_t pin_err = boot_evidence_clear_pin();
+    if (pin_err != ESP_OK) {
+        char body[160];
+        snprintf(body, sizeof(body),
+                 "{\"success\":false,\"counters_cleared\":true,\"pin_cleared\":false,"
+                 "\"error\":\"Could not clear the saved boot evidence (%s)\"}",
+                 esp_err_to_name(pin_err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_sendstr(req, body);
+        return ESP_OK;
+    }
+    httpd_resp_sendstr(req, "{\"success\":true,\"counters_cleared\":true,\"pin_cleared\":true}");
+    return ESP_OK;
+}
+
+// GET /api/boot-evidence - Boot evidence (#459): marker, platform identity,
+// this boot's record, the last 8 saved boot records and the pinned pair.
+// Read-only; built from a RAM snapshot (no flash I/O).
+static esp_err_t boot_evidence_get_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    cJSON* root = boot_evidence_create_json();
+    if (root == nullptr) {
+        send_json_error(req, "503 Service Unavailable", "Out of memory");
+        return ESP_OK;
+    }
+    char* json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json == nullptr) {
+        send_json_error(req, "503 Service Unavailable", "Out of memory");
+        return ESP_OK;
+    }
+    set_json_content_type(req);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, json);
+    free(json);
     return ESP_OK;
 }
 

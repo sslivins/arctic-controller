@@ -108,4 +108,13 @@ menu "Arctic Controller"
 
     endmenu
 
+    config ARCTIC_RESET_MARKER_WRITE
+        bool "Arm the LP STORE15 reset marker at boot (#459)"
+        default y
+        help
+            Write a magic value into LP_SYSTEM_REG_LP_STORE15_REG early in
+            app_main and record what the register held before. Evidence only:
+            it never changes how a reset is classified. Turn off to record
+            the register value without writing it.
+
 endmenu

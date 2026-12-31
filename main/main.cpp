@@ -63,6 +63,7 @@
 #include "log_persist.h"
 #include "ext_temp_sensors.h"
 #include "crash_dump.h"
+#include "boot_evidence.h"
 #include "ui_watch.h"
 #include "esp_task_wdt.h"
 #include <cJSON.h>
@@ -217,6 +218,10 @@ extern "C" void app_main(void)
     // so pin it to receive before anything else can delay us.
     macon_master::drive_de_low_early();
 
+    // Boot evidence (#459): read and arm the LP STORE15 reset marker before
+    // anything else runs. Observation only; RAM until boot_evidence_record().
+    boot_evidence_arm_marker();
+
     // Initialize log buffer first to capture boot logs
     log_buffer_init();
 
@@ -369,6 +374,9 @@ extern "C" void app_main(void)
     // NVS, which was initialized above.
     boot_stats_init(reset_reason, raw_reset_reason);
     event_log_record_reset_reason(reset_reason, raw_reset_reason);
+    // After the crash accounting and the reset event are persisted, so a
+    // failing evidence write can't get in the way of crash recovery.
+    boot_evidence_record(reset_reason, raw_reset_reason);
 
     // Note a firmware update (or rollback) in the event log. The first boot of
     // a freshly OTA'd image is still pending verification, so the other slot

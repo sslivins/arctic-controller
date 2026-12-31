@@ -1362,3 +1362,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+
+  /api/test/hw-reset:
+    post:
+      tags: [Mocking]
+      summary: Force a specific hardware reset (boot evidence, #459)
+      description: |
+        Optionally sets the LP STORE15 reset marker, then resets the chip so the
+        next boot reports an exact raw reset code: `mwdt` (interrupt watchdog
+        stage 0 = RESET_SYSTEM, raw 0x07), `rwdt_system` (0x09), `rwdt_rtc`
+        (0x10, also resets the LP domain) or `restart` (esp_restart). Answers
+        202 before resetting. Manual validation only; never run in CI.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind:
+                  type: string
+                  enum: [mwdt, rwdt_system, rwdt_rtc, restart]
+                marker:
+                  type: string
+                  description: "`keep` (default), `clear`, or a hex value such as `0x12345678`."
+      responses:
+        "202":
+          description: The reset will happen in about 0.4 s
+        "400":
+          description: Bad kind or marker
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "423":
+          $ref: "#/components/responses/Locked"

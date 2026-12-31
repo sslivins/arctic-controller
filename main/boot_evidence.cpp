@@ -1,0 +1,376 @@
+/*
+ * Arctic Heat Pump Controller
+ * Boot evidence glue (see boot_evidence.h): marker register, boot record,
+ * platform identity and the JSON views. The history logic lives in
+ * boot_evidence_store.cpp so it can be tested on the host.
+ */
+
+#include "boot_evidence.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+#include <new>
+
+#include <esp_app_desc.h>
+#include <esp_chip_info.h>
+#include <esp_image_format.h>
+#include <esp_log.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <esp_timer.h>
+#include <sdkconfig.h>
+#include <soc/soc.h>
+#include <soc/lp_system_reg.h>
+
+#include "boot_evidence_store.h"
+#include "boot_stats.h"
+#include "event_log.h"
+
+using namespace boot_evidence;
+
+namespace {
+
+const char* TAG = "boot_evidence";
+
+// Written once in app_main before any other task exists, read-only after.
+uint32_t s_pre = 0;
+uint32_t s_readback = 0;
+bool s_write_attempted = false;
+bool s_armed = false;
+
+// Platform identity, computed once in boot_evidence_record().
+struct Platform {
+    bool done = false;
+    uint16_t chip_revision = 0;
+    bool bootloader_ok = false;
+    esp_err_t bootloader_err = ESP_OK;
+    uint8_t bootloader_sha256[32] = {};
+    uint32_t bootloader_len = 0;
+    bool bootloader_desc_ok = false;
+    int bootloader_version = 0;
+    char bootloader_idf[32] = {};
+    int64_t step_us = 0;   // duration of the evidence step at boot
+    int64_t hash_us = 0;   // of which: bootloader verification
+} s_platform;
+
+uint8_t map_ota_state(esp_ota_img_states_t st)
+{
+    switch (st) {
+        case ESP_OTA_IMG_NEW:            return kOtaNew;
+        case ESP_OTA_IMG_PENDING_VERIFY: return kOtaPendingVerify;
+        case ESP_OTA_IMG_VALID:          return kOtaValid;
+        case ESP_OTA_IMG_INVALID:        return kOtaInvalid;
+        case ESP_OTA_IMG_ABORTED:        return kOtaAborted;
+        case ESP_OTA_IMG_UNDEFINED:      return kOtaUndefined;
+        default:                         return kOtaUnknown;
+    }
+}
+
+const char* ota_state_name(uint8_t st)
+{
+    switch (st) {
+        case kOtaNew:           return "new";
+        case kOtaPendingVerify: return "pending_verify";
+        case kOtaValid:         return "valid";
+        case kOtaInvalid:       return "invalid";
+        case kOtaAborted:       return "aborted";
+        case kOtaUndefined:     return "undefined";
+        default:                return "unknown";
+    }
+}
+
+const char* slot_name(uint8_t subtype)
+{
+    if (subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY) return "factory";
+    if (subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) return "ota_0";
+    if (subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) return "ota_1";
+    return "unknown";
+}
+
+const char* history_name(History h)
+{
+    switch (h) {
+        case History::Ok:          return "ok";
+        case History::Empty:       return "empty";
+        case History::Unavailable: return "unavailable";
+        case History::Invalid:     return "invalid";
+    }
+    return "unknown";
+}
+
+const char* save_name(SaveState s)
+{
+    switch (s) {
+        case SaveState::Pending:   return "pending";
+        case SaveState::Saved:     return "saved";
+        case SaveState::Failed:    return "failed";
+        case SaveState::Uncertain: return "uncertain";
+    }
+    return "unknown";
+}
+
+void add_hex32(cJSON* o, const char* key, uint32_t v)
+{
+    char b[11];
+    snprintf(b, sizeof(b), "0x%08lx", (unsigned long)v);
+    cJSON_AddStringToObject(o, key, b);
+}
+
+void add_hex_bytes(cJSON* o, const char* key, const uint8_t* p, size_t n)
+{
+    char b[65];
+    if (n > 32) n = 32;
+    for (size_t i = 0; i < n; ++i) snprintf(b + 2 * i, 3, "%02x", p[i]);
+    b[2 * n] = '\0';
+    cJSON_AddStringToObject(o, key, b);
+}
+
+void add_err(cJSON* o, const char* key, esp_err_t err)
+{
+    if (err == ESP_OK) {
+        cJSON_AddNullToObject(o, key);
+    } else {
+        cJSON_AddStringToObject(o, key, esp_err_to_name(err));
+    }
+}
+
+void add_reason(cJSON* o, uint8_t idf_reason)
+{
+    const char* name = boot_stats_reset_reason_name((esp_reset_reason_t)idf_reason);
+    char lower[24];
+    size_t i = 0;
+    for (; name[i] != '\0' && i < sizeof(lower) - 1; ++i) {
+        lower[i] = (char)tolower((unsigned char)name[i]);
+    }
+    lower[i] = '\0';
+    cJSON_AddStringToObject(o, "reset_reason", lower);
+}
+
+cJSON* record_json(const BootRecord& r)
+{
+    cJSON* o = cJSON_CreateObject();
+    if (o == nullptr) return nullptr;
+    cJSON_AddNumberToObject(o, "seq", r.seq);
+    cJSON_AddNumberToObject(o, "boot_id", r.boot_id);
+    cJSON_AddNumberToObject(o, "raw_reset", r.raw_reset);
+    add_reason(o, r.idf_reason);
+    add_hex32(o, "store15_pre", r.store15_pre);
+    if (r.flags & kFlagWriteAttempted) {
+        add_hex32(o, "store15_readback", r.store15_readback);
+    } else {
+        cJSON_AddNullToObject(o, "store15_readback");
+    }
+    cJSON_AddBoolToObject(o, "marker_written", (r.flags & kFlagWriteAttempted) != 0);
+    cJSON_AddBoolToObject(o, "readback_ok", (r.flags & kFlagReadbackOk) != 0);
+    cJSON_AddStringToObject(o, "ota_state", ota_state_name(r.ota_state));
+    cJSON_AddStringToObject(o, "slot", slot_name(r.slot));
+    add_hex_bytes(o, "elf_sha8", r.elf_sha8, sizeof(r.elf_sha8));
+    cJSON_AddStringToObject(o, "version", r.version);
+    return o;
+}
+
+void compute_platform()
+{
+    const int64_t t0 = esp_timer_get_time();
+    esp_chip_info_t info;
+    esp_chip_info(&info);
+    s_platform.chip_revision = info.revision;
+
+    // The flashed second-stage bootloader, identified by the SHA-256 appended
+    // to its image (verified by esp_image_get_metadata), not by the app's IDF
+    // version. Range: bootloader offset up to the partition table.
+    const esp_partition_pos_t pos = {
+        .offset = CONFIG_BOOTLOADER_OFFSET_IN_FLASH,
+        .size = CONFIG_PARTITION_TABLE_OFFSET - CONFIG_BOOTLOADER_OFFSET_IN_FLASH,
+    };
+    esp_image_metadata_t md = {};
+    esp_err_t err = esp_image_get_metadata(&pos, &md);
+    if (err == ESP_OK && md.image.hash_appended) {
+        memcpy(s_platform.bootloader_sha256, md.image_digest, sizeof(md.image_digest));
+        s_platform.bootloader_len = md.image_len;
+        s_platform.bootloader_ok = true;
+    } else {
+        s_platform.bootloader_err = (err == ESP_OK) ? ESP_ERR_NOT_SUPPORTED : err;
+    }
+    s_platform.hash_us = esp_timer_get_time() - t0;
+
+    esp_bootloader_desc_t desc = {};
+    if (esp_ota_get_bootloader_description(nullptr, &desc) == ESP_OK) {
+        s_platform.bootloader_desc_ok = true;
+        s_platform.bootloader_version = desc.version;
+        strlcpy(s_platform.bootloader_idf, desc.idf_ver, sizeof(s_platform.bootloader_idf));
+    }
+    s_platform.done = true;
+}
+
+}  // namespace
+
+extern "C" uint32_t boot_evidence_read_marker(void)
+{
+    return REG_READ(LP_SYSTEM_REG_LP_STORE15_REG);
+}
+
+extern "C" void boot_evidence_write_marker(uint32_t value)
+{
+    REG_WRITE(LP_SYSTEM_REG_LP_STORE15_REG, value);
+}
+
+extern "C" void boot_evidence_arm_marker(void)
+{
+    if (s_armed) return;
+    s_armed = true;
+    s_pre = boot_evidence_read_marker();
+#if CONFIG_ARCTIC_RESET_MARKER_WRITE
+    boot_evidence_write_marker(kMarkerMagic);
+    s_write_attempted = true;
+    s_readback = boot_evidence_read_marker();
+#endif
+}
+
+extern "C" void boot_evidence_record(esp_reset_reason_t reason, uint32_t raw_reason)
+{
+    const int64_t t0 = esp_timer_get_time();
+    BootRecord rec;
+    rec.boot_id = event_log_current_boot_id();
+    rec.store15_pre = s_pre;
+    rec.store15_readback = s_write_attempted ? s_readback : 0;
+    rec.raw_reset = (uint8_t)raw_reason;
+    rec.idf_reason = (uint8_t)reason;
+    if (s_write_attempted) rec.flags |= kFlagWriteAttempted;
+    if (s_write_attempted && s_readback == kMarkerMagic) rec.flags |= kFlagReadbackOk;
+
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if (running != nullptr) {
+        rec.slot = (uint8_t)running->subtype;
+        esp_ota_img_states_t st;
+        if (esp_ota_get_state_partition(running, &st) == ESP_OK) {
+            rec.ota_state = map_ota_state(st);
+            rec.flags |= kFlagOtaReadOk;
+        } else if (running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY) {
+            rec.ota_state = kOtaUndefined;
+            rec.flags |= kFlagOtaReadOk;
+        }
+    }
+    const esp_app_desc_t* app = esp_app_get_description();
+    memcpy(rec.elf_sha8, app->app_elf_sha256, sizeof(rec.elf_sha8));
+    strlcpy(rec.version, app->version, sizeof(rec.version));
+
+    compute_platform();
+    store_boot(rec);
+    s_platform.step_us = esp_timer_get_time() - t0;
+
+    ESP_LOGI(TAG, "rst:0x%02x pre=0x%08lx readback=%s0x%08lx ota=%s step=%ld us (bootloader %ld us)",
+             rec.raw_reset, (unsigned long)rec.store15_pre,
+             s_write_attempted ? "" : "(none) ", (unsigned long)rec.store15_readback,
+             ota_state_name(rec.ota_state), (long)s_platform.step_us,
+             (long)s_platform.hash_us);
+}
+
+extern "C" cJSON* boot_evidence_create_json(void)
+{
+    // ~3 KB struct: keep it off the httpd stack.
+    Snapshot* snap = new (std::nothrow) Snapshot();
+    if (snap == nullptr) return nullptr;
+    snapshot(snap);
+
+    cJSON* root = cJSON_CreateObject();
+    if (root == nullptr) {
+        delete snap;
+        return nullptr;
+    }
+    add_hex32(root, "marker_magic", kMarkerMagic);
+#if CONFIG_ARCTIC_RESET_MARKER_WRITE
+    cJSON_AddBoolToObject(root, "marker_write_enabled", true);
+#else
+    cJSON_AddBoolToObject(root, "marker_write_enabled", false);
+#endif
+    add_hex32(root, "marker_now", boot_evidence_read_marker());
+
+    cJSON* platform = cJSON_AddObjectToObject(root, "platform");
+    if (platform != nullptr) {
+        cJSON_AddNumberToObject(platform, "chip_revision", s_platform.chip_revision);
+        cJSON* bl = cJSON_AddObjectToObject(platform, "bootloader");
+        if (bl != nullptr) {
+            cJSON_AddNumberToObject(bl, "offset", CONFIG_BOOTLOADER_OFFSET_IN_FLASH);
+            if (s_platform.bootloader_ok) {
+                cJSON_AddStringToObject(bl, "status", "ok");
+                add_hex_bytes(bl, "sha256", s_platform.bootloader_sha256, 32);
+                cJSON_AddNumberToObject(bl, "image_len", s_platform.bootloader_len);
+            } else {
+                cJSON_AddStringToObject(bl, "status", "unknown");
+                cJSON_AddNullToObject(bl, "sha256");
+                add_err(bl, "error", s_platform.bootloader_err);
+            }
+            if (s_platform.bootloader_desc_ok) {
+                cJSON_AddNumberToObject(bl, "version", s_platform.bootloader_version);
+                cJSON_AddStringToObject(bl, "idf_version", s_platform.bootloader_idf);
+            } else {
+                cJSON_AddNullToObject(bl, "version");
+                cJSON_AddNullToObject(bl, "idf_version");
+            }
+        }
+        cJSON_AddNumberToObject(platform, "evidence_step_us", (double)s_platform.step_us);
+        cJSON_AddNumberToObject(platform, "bootloader_check_us", (double)s_platform.hash_us);
+    }
+
+    cJSON_AddStringToObject(root, "history", history_name(snap->history));
+    cJSON_AddNumberToObject(root, "history_resets", snap->state.history_resets);
+
+    if (snap->has_current) {
+        cJSON* cur = record_json(snap->current);
+        if (cur != nullptr) {
+            cJSON_AddStringToObject(cur, "saved", save_name(snap->current_saved));
+            add_err(cur, "error", snap->current_err);
+            cJSON_AddItemToObject(root, "current", cur);
+        }
+    } else {
+        cJSON_AddNullToObject(root, "current");
+    }
+
+    cJSON* ring = cJSON_AddArrayToObject(root, "ring");
+    if (ring != nullptr) {
+        for (int i = 0; i < snap->state.ring_len; ++i) {
+            cJSON* r = record_json(ring_at(snap->state, i));
+            if (r != nullptr) cJSON_AddItemToArray(ring, r);
+        }
+    }
+
+    cJSON* pin = cJSON_AddObjectToObject(root, "pin");
+    if (pin != nullptr) {
+        const bool pinned = snap->state.pin_state != 0;
+        cJSON_AddBoolToObject(pin, "pinned", pinned);
+        cJSON_AddNumberToObject(pin, "hits", snap->state.pin_hits);
+        cJSON_AddStringToObject(pin, "saved", save_name(snap->pin_saved));
+        add_err(pin, "error", snap->pin_err);
+        cJSON* recs = cJSON_AddArrayToObject(pin, "records");
+        if (recs != nullptr && pinned) {
+            for (int i = 0; i < kPinSize; ++i) {
+                cJSON* r = record_json(snap->state.pin[i]);
+                if (r != nullptr) cJSON_AddItemToArray(recs, r);
+            }
+        }
+    }
+    delete snap;
+    return root;
+}
+
+extern "C" void boot_evidence_add_current(cJSON* parent, const char* key)
+{
+    // RAM only: the boot-time values captured in app_main.
+    cJSON* o = cJSON_AddObjectToObject(parent, key);
+    if (o == nullptr) return;
+    cJSON_AddNumberToObject(o, "boot_id", event_log_current_boot_id());
+    cJSON_AddNumberToObject(o, "raw_reset", boot_stats_last_raw_reset_reason());
+    add_hex32(o, "store15_pre", s_pre);
+    if (s_write_attempted) {
+        add_hex32(o, "store15_readback", s_readback);
+    } else {
+        cJSON_AddNullToObject(o, "store15_readback");
+    }
+}
+
+extern "C" esp_err_t boot_evidence_clear_pin(void)
+{
+    return clear_pin();
+}

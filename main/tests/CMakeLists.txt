@@ -41,6 +41,7 @@ set(MAIN_HOST_SRCS
   ${MAIN_DIR}/event_log.cpp
   ${MAIN_DIR}/log_persist.cpp
   ${MAIN_DIR}/boot_stats.cpp
+  ${MAIN_DIR}/boot_evidence_store.cpp
   ${MAIN_DIR}/fault_notice.cpp
   ${MAIN_DIR}/ext_sensor_notice.cpp
   ${MAIN_DIR}/fault_history.cpp
@@ -165,6 +166,12 @@ add_test(NAME log_persist COMMAND test_log_persist)
 add_executable(test_boot_stats test_boot_stats.cpp)
 target_link_libraries(test_boot_stats PRIVATE arctic_main_host)
 add_test(NAME boot_stats COMMAND test_boot_stats)
+
+# boot_evidence_store: the boot record ring, the pin rule and the NVS blob
+# (#459). Each "boot" is one store_boot() after reset_for_test().
+add_executable(test_boot_evidence test_boot_evidence.cpp)
+target_link_libraries(test_boot_evidence PRIVATE arctic_main_host)
+add_test(NAME boot_evidence COMMAND test_boot_evidence)
 
 # The "heat pump problems" bell entry: count, flash write throttle, restore on
 # reboot (forked children, like boot_stats) and the localized text.
