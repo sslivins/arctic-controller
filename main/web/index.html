@@ -859,8 +859,9 @@
     .sm-banner { margin-bottom: 14px; }
     .login-card .sm-banner { margin-bottom: 18px; font-size: 15px; }
     .sm-dialog p, .sm-dialog ul { margin: 0 0 10px; }
-    .sm-dialog ul { padding-left: 20px; }
-    .sm-details { color: var(--cp-text-muted); font-size: 14px; }
+    .sm-dialog ul { padding-left: 20px; color: var(--cp-text-muted); line-height: 1.4; }
+    .confirm-dialog.sm-dialog p.sm-details { margin: 4px 0 18px; font-size: 14px; }
+    .sm-dialog .btn-row .btn { flex: 1 1 auto; }
     .chev { color: var(--cp-text-muted); font-size: 22px; line-height: 1; flex: none; }
     .home-hero { --hero-tone: var(--cp-text-muted); display: flex; flex-direction: column; align-items: center;
       justify-content: center; gap: 6px; text-align: center; padding: 26px 20px 20px; min-height: 280px; }
@@ -2155,7 +2156,7 @@
       const r = nvsRecovery();
       let line = SM_REASON[r.reason] || "Memory couldn't be read";
       if (nvsMode() === "ram" && r.lost > 0) line += `. ${r.lost} settings couldn't be loaded`;
-      return `Details: ${line}`;
+      return line;
     }
     function settingsMemoryBody() {
       if (nvsMode() === "ram") {
@@ -2187,7 +2188,7 @@
       if (!settingsMemoryActive()) return;
       const el = showOverlay(`<div class="confirm-dialog sm-dialog" role="dialog" aria-modal="true" aria-labelledby="sm-title" data-testid="settings-memory-dialog">
         <h3 id="sm-title">${esc(SM_TITLE[nvsMode()])}</h3>${settingsMemoryBody()}
-        <p class="sm-details">${esc(settingsMemoryDetailsLine())}</p>
+        <p class="sm-details" data-testid="settings-memory-details"><strong>Details:</strong> ${esc(settingsMemoryDetailsLine())}</p>
         <div class="sm-backup-slot">${settingsBackupAvailable() ? settingsBackupError() : ""}</div>
         <div class="btn-row"><button type="button" class="btn${settingsBackupAvailable() ? "" : " primary"}" data-action="settings-memory-close">Close</button>
           ${settingsBackupAvailable() ? settingsBackupButton() : ""}</div></div>`);
