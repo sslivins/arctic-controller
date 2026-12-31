@@ -19,6 +19,7 @@
 #include "weather.h"
 #include "ota_manager.h"
 #include "ota_commit.h"
+#include "nvs_guard.h"
 #include "auth_manager.h"
 #include "ha_integration.h"
 #include "setup_pairing.h"
@@ -356,6 +357,7 @@ static esp_err_t logs_get_handler(httpd_req_t* req);
 static esp_err_t logs_clear_handler(httpd_req_t* req);
 static esp_err_t logs_persisted_get_handler(httpd_req_t* req);
 static esp_err_t logs_coredump_get_handler(httpd_req_t* req);
+static esp_err_t diagnostics_nvs_image_get_handler(httpd_req_t* req);
 static esp_err_t logs_coredump_delete_handler(httpd_req_t* req);
 static esp_err_t screenshot_get_handler(httpd_req_t* req);
 
@@ -1892,6 +1894,15 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(logs_coredump_get_uri);
+
+    // GET /api/diagnostics/nvs-image - settings backup (#461; 404 normally)
+    httpd_uri_t nvs_image_uri = {
+        .uri = "/api/diagnostics/nvs-image",
+        .method = HTTP_GET,
+        .handler = diagnostics_nvs_image_get_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(nvs_image_uri);
     httpd_uri_t logs_coredump_delete_uri = {
         .uri = "/api/logs/coredump",
         .method = HTTP_DELETE,
@@ -2725,6 +2736,48 @@ static esp_err_t health_get_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// Settings memory state (#461, nvs_guard). `full` is for authenticated
+// callers: the reason, counts, names of settings that didn't load and the
+// rescue measurements. Without it only the mode is reported, which the sign-in
+// page needs before anyone can sign in.
+static void add_nvs_recovery(cJSON* parent, bool full)
+{
+    cJSON* o = cJSON_AddObjectToObject(parent, "nvs_recovery");
+    if (!o) return;
+    cJSON_AddStringToObject(o, "mode", nvs_guard_mode_key(nvs_guard_mode()));
+    if (!full) return;
+    cJSON_AddStringToObject(o, "reason", nvs_guard_reason_key(nvs_guard_reason()));
+    cJSON_AddBoolToObject(o, "new_version", nvs_guard_new_version());
+    cJSON_AddBoolToObject(o, "persistent", nvs_guard_persistent());
+    size_t snap_len = 0;
+    cJSON_AddBoolToObject(o, "backup_available", nvs_guard_snapshot(&snap_len) != nullptr);
+    cJSON_AddNumberToObject(o, "lost", nvs_guard_lost_count());
+    cJSON* names = cJSON_AddArrayToObject(o, "lost_names");
+    for (uint32_t i = 0; names && i < nvs_guard_lost_name_count(); ++i) {
+        cJSON_AddItemToArray(names, cJSON_CreateString(nvs_guard_lost_name(i)));
+    }
+    cJSON* dropped = cJSON_AddArrayToObject(o, "dropped_groups");
+    for (uint32_t i = 0; dropped && i < nvs_guard_dropped_group_count(); ++i) {
+        cJSON_AddItemToArray(dropped, cJSON_CreateString(nvs_guard_dropped_group(i)));
+    }
+    if (nvs_guard_mode() != NVS_STORE_FLASH) {
+        const nvs_guard_metrics_t* m = nvs_guard_metrics();
+        cJSON* mj = cJSON_AddObjectToObject(o, "metrics");
+        if (m && mj) {
+            cJSON_AddNumberToObject(mj, "total_us", m->total_us);
+            cJSON_AddNumberToObject(mj, "snapshot_us", m->snapshot_us);
+            cJSON_AddNumberToObject(mj, "mount_us", m->mount_us);
+            cJSON_AddNumberToObject(mj, "psram_retained", m->psram_retained);
+            cJSON_AddNumberToObject(mj, "internal_free_before", m->internal_free_before);
+            cJSON_AddNumberToObject(mj, "internal_free_after", m->internal_free_after);
+            cJSON_AddNumberToObject(mj, "internal_largest_after", m->internal_largest_after);
+            cJSON_AddNumberToObject(mj, "stack_hwm_bytes", m->stack_hwm_bytes);
+        }
+    }
+    const char* fixture = nvs_guard_fixture();
+    if (fixture) cJSON_AddStringToObject(o, "fixture", fixture);
+}
+
 static esp_err_t status_get_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
@@ -2740,6 +2793,7 @@ static esp_err_t status_get_handler(httpd_req_t* req)
     cJSON_AddStringToObject(root, "device", "Arctic Heat Pump Controller");
     cJSON_AddStringToObject(root, "hostname", hostname);
     cJSON_AddNumberToObject(root, "uptime_ms", (double)xTaskGetTickCount() * portTICK_PERIOD_MS);
+    add_nvs_recovery(root, true);
 
     // arctic-macon library identity: a peer (e.g. the arctic-simulator) built
     // against a different register layout or fault catalog reports different
@@ -4796,6 +4850,9 @@ static esp_err_t auth_status_get_handler(httpd_req_t* req)
     cJSON_AddBoolToObject(
         root, "credentials_change_required",
         auth_mgr_credentials_change_required());
+    // Settings memory mode only (#461): the sign-in and secure pages show the
+    // banner before anyone has signed in. Details are in /api/status.
+    add_nvs_recovery(root, false);
     
     char* json_str = cJSON_PrintUnformatted(root);
     httpd_resp_sendstr(req, json_str);
@@ -4925,11 +4982,15 @@ static esp_err_t auth_credentials_post_handler(httpd_req_t* req)
         return ESP_OK;
     }
 
-    if (auth_mgr_credentials_change_required() || !has_session) {
+    if (auth_mgr_credentials_change_required() || !has_session ||
+        nvs_guard_mode() == NVS_STORE_DEGRADED) {
         // A code is required when the controller still holds the factory
         // sign-in (first-time setup) and when the caller has no session at
         // all (password recovery). Both are cases where presence at the
         // controller is the only thing that can authorise the change.
+        // With the saved settings not loaded (#461) the sign-in was set up
+        // this boot from the controller's screen, so every later change
+        // needs the code too.
         if (!cJSON_IsString(pairing_code) ||
             pairing_code->valuestring == NULL) {
             cJSON_Delete(root);
@@ -9500,6 +9561,94 @@ static esp_err_t logs_coredump_get_handler(httpd_req_t* req)
     }
     free(buf);
     httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+// GET /api/diagnostics/nvs-image - the settings partition image (#461).
+//
+// Only exists while the unit runs from a RAM copy or defaults: it serves the
+// snapshot nvs_guard took from flash at the failed mount, so it is never a
+// mix of old and new data and never reads live flash. 404 "no_snapshot" in
+// the normal case. The image holds Wi-Fi passwords, API keys and the TLS key,
+// so it needs a completed admin browser session (no API key, no integration
+// credential). In HTTP mode (no admin certificate) it crosses the LAN in the
+// clear, like every other admin response; see docs/openapi.yaml.
+static bool nvs_image_auth_ok(httpd_req_t* req)
+{
+    return !auth_mgr_credentials_change_required() && check_web_auth(req);
+}
+
+static void nvs_image_filename(char* out, size_t n)
+{
+    char who[48] = "";
+    size_t w = 0;
+    for (const char* p = app_prefs_get_device_name(); p && *p && w + 1 < sizeof(who) - 8; ++p) {
+        const char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_') {
+            who[w++] = c;
+        } else if ((c == ' ' || c == '.') && w > 0 && who[w - 1] != '-') {
+            who[w++] = '-';
+        }
+    }
+    while (w > 0 && who[w - 1] == '-') --w;
+    who[w] = '\0';
+    if (w == 0) {
+        uint8_t mac[6] = {0};
+        if (wifi_mgr_get_mac_addr(mac)) {
+            snprintf(who, sizeof(who), "%02x%02x%02x", mac[3], mac[4], mac[5]);
+        } else {
+            snprintf(who, sizeof(who), "controller");
+        }
+    }
+    time_t now = time(nullptr);
+    struct tm tm_now = {};
+    localtime_r(&now, &tm_now);
+    if (tm_now.tm_year + 1900 >= 2024) {
+        snprintf(out, n, "attachment; filename=\"arctic-settings-backup-%s-%04d-%02d-%02d.bin\"",
+                 who, tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday);
+    } else {
+        snprintf(out, n, "attachment; filename=\"arctic-settings-backup-%s.bin\"", who);
+    }
+}
+
+static esp_err_t diagnostics_nvs_image_get_handler(httpd_req_t* req)
+{
+    size_t len = 0;
+    const uint8_t* img = nvs_guard_snapshot(&len);
+    if (!slow_request_on_worker()) {
+        if (!nvs_image_auth_ok(req)) {
+            send_json_error(req, "401 Unauthorized", "Admin sign-in required");
+            return ESP_OK;
+        }
+        if (!img || len == 0) {
+            httpd_resp_set_status(req, "404 Not Found");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            httpd_resp_sendstr(req, "{\"error\":\"no_snapshot\"}");
+            return ESP_OK;
+        }
+        // 64+ chunks over a slow link: off the server thread.
+        return slow_request_defer(req, diagnostics_nvs_image_get_handler);
+    }
+    // Worker. The snapshot is immutable for the rest of the boot (PSRAM).
+    if (!img || len == 0) return ESP_FAIL;
+    char disposition[128];
+    nvs_image_filename(disposition, sizeof(disposition));
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition", disposition);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    constexpr size_t kChunk = 4096;
+    for (size_t off = 0; off < len; off += kChunk) {
+        if (slow_request_aborting()) return ESP_FAIL;
+        const size_t n = (len - off < kChunk) ? len - off : kChunk;
+        if (httpd_resp_send_chunk(req, reinterpret_cast<const char*>(img + off), n) != ESP_OK) {
+            return ESP_FAIL;   // headers are out; cutting the transfer is the signal
+        }
+    }
+    if (httpd_resp_send_chunk(req, NULL, 0) != ESP_OK) return ESP_FAIL;
+    event_log_record(EVENT_SETTINGS_BACKUP_DOWNLOADED, 0);
+    ESP_LOGI(TAG, "settings backup downloaded (%u bytes)", (unsigned)len);
     return ESP_OK;
 }
 

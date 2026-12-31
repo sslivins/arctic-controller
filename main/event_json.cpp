@@ -108,6 +108,15 @@ void add_event_details(cJSON* evt, const event_entry_t& e)
                 cJSON_AddNullToObject(evt, "to_version");
             break;
         }
+        case EVENT_SETTINGS_MEMORY_DAMAGED: {
+            const uint32_t m = event_settings_memory_mode(p);
+            cJSON_AddStringToObject(evt, "mode",
+                m == EVENT_SETTINGS_MEMORY_RAM ? "ram" : "degraded");
+            cJSON_AddBoolToObject(evt, "new_version",
+                event_settings_memory_reason(p) == EVENT_SETTINGS_MEMORY_REASON_NEW_VERSION);
+            cJSON_AddNumberToObject(evt, "not_loaded", event_settings_memory_lost(p));
+            break;
+        }
         case EVENT_PARAM_CHANGED: {
             // Diagnostic build: raw-write / bus pause / resume are recorded as
             // param_changed with a reserved AP byte (raw_write_diag.h).

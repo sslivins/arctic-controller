@@ -31,6 +31,11 @@
 
 static const char* TAG = "nvs_guard";
 
+static_assert(NVS_STORE_RAM == 1 && NVS_STORE_DEGRADED == 2,
+              "event_log.h EVENT_SETTINGS_MEMORY_* mode values");
+static_assert(NVS_GUARD_REASON_NEW_VERSION == 2,
+              "event_log.h EVENT_SETTINGS_MEMORY_REASON_NEW_VERSION");
+
 namespace {
 
 constexpr const char* kLabel = "nvs";

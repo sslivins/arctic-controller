@@ -53,9 +53,17 @@ void ota_commit_eval(void);
  * Why the image has not been committed yet, for telemetry and tests.
  *
  * One of: "committed", "not_pending" (nothing to commit), "waiting_for_ui",
- * "waiting_for_network", or "waiting_for_network_grace".
+ * "waiting_for_network", "waiting_for_network_grace", "held", or
+ * "held_nvs_new_version" (settings written by newer firmware, #461).
  */
 const char* ota_commit_status(void);
+
+/**
+ * Commissioned latch as used for commit decisions (#461). A flag that was read
+ * wins; a missing flag means "not commissioned" only when the settings were
+ * loaded from flash, otherwise it is assumed commissioned. Pure, for tests.
+ */
+bool ota_commit_effective_commissioned(bool settings_persistent, bool flag_known, bool flag_value);
 
 /** True once this device has ever reached the network, persisted across boots. */
 bool ota_commit_is_commissioned(void);

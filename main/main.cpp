@@ -14,6 +14,7 @@
 #include <esp_system.h>
 #include <nvs_flash.h>
 #include "nvs_guard.h"
+#include "settings_memory_ui.h"
 #include <mooncake_log.h>
 #include "startup_anim.h"
 #include "wifi_manager.h"
@@ -364,6 +365,17 @@ extern "C" void app_main(void)
     boot_stats_init(reset_reason, raw_reset_reason);
     event_log_record_reset_reason(reset_reason, raw_reset_reason);
 
+    // Settings memory (#461): record once per boot when the saved settings
+    // didn't mount from flash. The event log lives on the history partition,
+    // not NVS, so this survives the restart that ends RAM/Defaults mode.
+    if (nvs_guard_mode() != NVS_STORE_FLASH) {
+        event_log_record(EVENT_SETTINGS_MEMORY_DAMAGED,
+                         event_settings_memory_pack(
+                             static_cast<uint32_t>(nvs_guard_mode()),
+                             static_cast<uint32_t>(nvs_guard_reason()),
+                             nvs_guard_lost_count()));
+    }
+
     // Note a firmware update (or rollback) in the event log. The first boot of
     // a freshly OTA'd image is still pending verification, so the other slot
     // holds the version it replaced; use that when NVS has none saved yet.
@@ -672,6 +684,7 @@ void create_ui(void)
         .on_notify_item_click = on_status_bar_notify_item_click,
     };
     status_bar_create(&bar_config);
+    settings_memory_ui_set_wifi_handler(on_status_bar_wifi_click);
     
     // Start the status-bar weather service. The periodic timer and the
     // on-WiFi-connect trigger (see the WIFI_MGR_STATE_CONNECTED handler) drive

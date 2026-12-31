@@ -2,6 +2,7 @@
 #include "sdkconfig.h"
 
 #include "ota_manager.h"
+#include "nvs_guard.h"
 #include "wifi_manager.h"
 
 #include "esp_log.h"
@@ -132,18 +133,33 @@ static void persist_commissioned(void)
 void ota_commit_init(void)
 {
     nvs_handle_t nvs;
+    bool known = false;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs);
     if (err == ESP_OK) {
         uint8_t v = 0;
         if (nvs_get_u8(nvs, NVS_KEY_COMMISSIONED, &v) == ESP_OK) {
             s_commissioned = (v != 0);
+            known = true;
         }
         nvs_close(nvs);
     }
+    s_commissioned = ota_commit_effective_commissioned(
+        nvs_guard_persistent(), known, s_commissioned);
 #ifdef CONFIG_TEST_ENDPOINTS
     load_hold();
 #endif
-    ESP_LOGI(TAG, "Commit criteria armed (commissioned=%s)", s_commissioned ? "yes" : "no");
+    ESP_LOGI(TAG, "Commit criteria armed (commissioned=%s%s)", s_commissioned ? "yes" : "no",
+             known || nvs_guard_persistent() ? "" : ", assumed: settings not loaded");
+}
+
+bool ota_commit_effective_commissioned(bool settings_persistent, bool flag_known, bool flag_value)
+{
+    // With the settings loaded from flash a missing flag means a unit that
+    // has never been on a network. Without them (#461) a missing flag says
+    // nothing, so assume commissioned: an image then needs the network to
+    // commit and can't take the UI-only path on a unit that is in the field.
+    if (flag_known) return flag_value;
+    return !settings_persistent;
 }
 
 void ota_commit_note_ui_ready(void)
@@ -178,6 +194,10 @@ static bool network_is_up(void)
 
 static void commit(const char* why)
 {
+    if (nvs_guard_new_version()) {
+        s_status = "held_nvs_new_version";  // never reached; belt and braces (#461)
+        return;
+    }
     ESP_LOGI(TAG, "Commit criteria met (%s) — marking firmware valid", why);
     ota_mgr_mark_valid();
     s_committed = true;
@@ -221,6 +241,19 @@ void ota_commit_eval(void)
 
     if (ota_commit_hold_active()) {
         s_status = "held";
+        return;
+    }
+
+    // The settings were written by a newer firmware (#461): this image is
+    // older than the one that wrote them, so never mark it valid. A restart
+    // rolls back to the image that can read them.
+    if (nvs_guard_new_version()) {
+        s_status = "held_nvs_new_version";
+        if (now >= s_next_nag_us) {
+            s_next_nag_us = now + NAG_INTERVAL_US;
+            ESP_LOGW(TAG, "OTA_COMMIT_HELD settings are from a newer firmware; this image stays "
+                          "unverified and a restart rolls back");
+        }
         return;
     }
 

@@ -39,6 +39,10 @@
 #include "fonts/fonts.h"
 #include "heatpump_controller.h"
 #include "auth_manager.h"
+#include "nvs_guard.h"
+#include "ota_manager.h"
+#include "system_restart.h"
+#include <esp_partition.h>
 #include "setup_pairing.h"
 #include "tls_manager.h"
 #include "app_preferences.h"
@@ -3936,9 +3940,134 @@ void test_endpoints_register_websocket(httpd_handle_t server)
     reg_test_uri(server, &websocket_feasibility_uri);
 }
 
+// ============================================================================
+// Settings memory rescue fixture (#461). testfw only, API key required,
+// one-shot (RTC memory), refused while an OTA image awaits verification.
+// The armed boot reads the live settings partition and never writes it; the
+// report carries the partition SHA-256 read at that boot and the current one.
+// ============================================================================
+
+static bool nvs_fixture_auth(httpd_req_t* req)
+{
+    char key[64] = {0};
+    if (auth_mgr_credentials_change_required()) return false;
+    if (httpd_req_get_hdr_value_str(req, "X-API-Key", key, sizeof(key)) != ESP_OK) return false;
+    key[AUTH_API_KEY_LEN] = '\0';
+    return auth_mgr_validate_api_key(key);
+}
+
+static void nvs_fixture_restart_task(void*)
+{
+    vTaskDelay(pdMS_TO_TICKS(1000));   // let the 202 reach the client
+    system_safe_restart();
+    vTaskDelete(nullptr);
+}
+
+// POST /api/test/nvs-rescue-boot {"variant":"ram|new_version|no_store|defaults_ui"}
+static esp_err_t nvs_rescue_boot_post_handler(httpd_req_t* req)
+{
+    if (!nvs_fixture_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    if (ota_mgr_is_pending_verify() || ota_mgr_is_busy()) {
+        send_json_error(req, "409 Conflict", "An update is pending; commit it first");
+        return ESP_OK;
+    }
+    char body[96];
+    const int n = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (n <= 0) {
+        send_json_error(req, "400 Bad Request", "Empty request body");
+        return ESP_OK;
+    }
+    body[n] = '\0';
+    cJSON* root = cJSON_Parse(body);
+    const cJSON* v = root ? cJSON_GetObjectItem(root, "variant") : nullptr;
+    const bool armed = cJSON_IsString(v) && nvs_guard_test_arm(v->valuestring);
+    cJSON_Delete(root);
+    if (!armed) {
+        send_json_error(req, "400 Bad Request",
+                        "variant must be ram, new_version, no_store or defaults_ui");
+        return ESP_OK;
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, "{\"success\":true,\"restarting\":true}");
+    xTaskCreate(nvs_fixture_restart_task, "nvs_fix_arm", 3072, nullptr, 1, nullptr);
+    return ESP_OK;
+}
+
+static void hex32(char out[65], const uint8_t in[32])
+{
+    for (int i = 0; i < 32; ++i) snprintf(out + i * 2, 3, "%02x", in[i]);
+}
+
+// GET /api/test/nvs-rescue-report: the last fixture boot's report (kept in RTC
+// memory across the restart that ends it) and the live partition's SHA-256 now.
+static esp_err_t nvs_rescue_report_get_handler(httpd_req_t* req)
+{
+    if (!nvs_fixture_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    cJSON* root = cJSON_CreateObject();
+    const esp_partition_t* part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, "nvs");
+    uint8_t sha[32] = {0};
+    char hex[65];
+    if (part && esp_partition_get_sha256(part, sha) == ESP_OK) {
+        hex32(hex, sha);
+        cJSON_AddStringToObject(root, "nvs_sha256_now", hex);
+    }
+    cJSON_AddStringToObject(root, "mode_now", nvs_guard_mode_key(nvs_guard_mode()));
+    const char* fixture = nvs_guard_fixture();
+    if (fixture) cJSON_AddStringToObject(root, "fixture_now", fixture);
+    nvs_guard_test_report_t r;
+    if (nvs_guard_test_report(&r)) {
+        cJSON* rep = cJSON_AddObjectToObject(root, "report");
+        cJSON_AddStringToObject(rep, "variant", r.variant);
+        cJSON_AddStringToObject(rep, "mode", r.mode);
+        cJSON_AddStringToObject(rep, "reason", r.reason);
+        cJSON_AddNumberToObject(rep, "lost", r.lost);
+        cJSON_AddBoolToObject(rep, "auto_restarted", r.auto_restarted);
+        cJSON_AddNumberToObject(rep, "uptime_s", r.uptime_s);
+        hex32(hex, r.nvs_sha256_at_boot);
+        cJSON_AddStringToObject(rep, "nvs_sha256_at_boot", hex);
+        cJSON* m = cJSON_AddObjectToObject(rep, "metrics");
+        cJSON_AddNumberToObject(m, "total_us", r.metrics.total_us);
+        cJSON_AddNumberToObject(m, "snapshot_us", r.metrics.snapshot_us);
+        cJSON_AddNumberToObject(m, "mount_us", r.metrics.mount_us);
+        cJSON_AddNumberToObject(m, "psram_retained", r.metrics.psram_retained);
+        cJSON_AddNumberToObject(m, "internal_free_before", r.metrics.internal_free_before);
+        cJSON_AddNumberToObject(m, "internal_free_after", r.metrics.internal_free_after);
+        cJSON_AddNumberToObject(m, "internal_largest_after", r.metrics.internal_largest_after);
+        cJSON_AddNumberToObject(m, "stack_hwm_bytes", r.metrics.stack_hwm_bytes);
+    }
+    char* s = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, s ? s : "{}");
+    free(s);
+    return ESP_OK;
+}
+
 void test_endpoints_register(httpd_handle_t server)
 {
     s_test_uri_reg_failures = 0;
+    httpd_uri_t nvs_rescue_boot_uri = {
+        .uri = "/api/test/nvs-rescue-boot",
+        .method = HTTP_POST,
+        .handler = nvs_rescue_boot_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &nvs_rescue_boot_uri);
+    httpd_uri_t nvs_rescue_report_uri = {
+        .uri = "/api/test/nvs-rescue-report",
+        .method = HTTP_GET,
+        .handler = nvs_rescue_report_get_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &nvs_rescue_report_uri);
     httpd_uri_t integration_identity_uri = {
         .uri = "/api/test/ha-identity",
         .method = HTTP_GET,

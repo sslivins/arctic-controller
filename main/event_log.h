@@ -59,6 +59,8 @@ typedef enum {
     EVENT_EXT_SENSOR_RESTORED,  // External sensor reading again after EVENT_EXT_SENSOR_LOST (payload: event_ext_sensor_restored_pack)
     EVENT_PARAM_CHANGED,        // Advanced (AP) parameter written by this controller (payload: event_param_changed_pack)
     EVENT_FAULT_CAPTURE_SUPPRESSED, // Fault capture paused for a code that keeps tripping (payload: fault site id)
+    EVENT_SETTINGS_MEMORY_DAMAGED,  // Saved settings didn't mount; running from RAM or defaults (payload: event_settings_memory_pack)
+    EVENT_SETTINGS_BACKUP_DOWNLOADED, // Raw settings backup downloaded through the API (payload: 0)
     EVENT_TYPE_COUNT
 } event_type_t;
 
@@ -340,6 +342,25 @@ static inline int event_param_to(uint32_t payload) { return event_param_sext12(p
 
 /** Stable API key for an external sensor slot ("supply", "return"), or NULL. */
 const char* event_ext_sensor_slot_key(uint32_t payload);
+
+/**
+ * EVENT_SETTINGS_MEMORY_DAMAGED payload (#461): store mode in bits 0..7
+ * (nvs_store_mode_t: 1 RAM, 2 defaults), reason in 8..15 (nvs_guard_reason_t),
+ * settings not loaded in 16..31 (clamped to 0xFFFF).
+ */
+static inline uint32_t event_settings_memory_pack(uint32_t mode, uint32_t reason, uint32_t lost) {
+    if (lost > 0xFFFF) lost = 0xFFFF;
+    return (mode & 0xFF) | ((reason & 0xFF) << 8) | (lost << 16);
+}
+static inline uint32_t event_settings_memory_mode(uint32_t payload) { return payload & 0xFF; }
+static inline uint32_t event_settings_memory_reason(uint32_t payload) { return (payload >> 8) & 0xFF; }
+static inline uint32_t event_settings_memory_lost(uint32_t payload) { return payload >> 16; }
+
+/** Event modes for EVENT_SETTINGS_MEMORY_DAMAGED (match nvs_store_mode_t). */
+#define EVENT_SETTINGS_MEMORY_RAM      1u
+#define EVENT_SETTINGS_MEMORY_DEFAULTS 2u
+/** Reason value for "saved by a newer firmware" (matches NVS_GUARD_REASON_NEW_VERSION). */
+#define EVENT_SETTINGS_MEMORY_REASON_NEW_VERSION 2u
 
 /**
  * @brief Stable API key for an EVENT_EXT_SENSOR_LOST cause ("unreachable",
