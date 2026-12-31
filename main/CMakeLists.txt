@@ -62,6 +62,8 @@ idf_component_register(
         "ui_watch.cpp"
         "ota_manager.cpp"
         "ota_commit.cpp"
+        "nvs_guard.cpp"
+        "nvs_raw_scan.cpp"
         "auth_manager.cpp"
         "ha_integration.cpp"
         "setup_pairing.cpp"

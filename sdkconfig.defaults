@@ -331,3 +331,8 @@ CONFIG_ESP_COREDUMP_CHECK_BOOT=y
 CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=64
 CONFIG_ESP_COREDUMP_STACK_SIZE=1792
 CONFIG_ESP_COREDUMP_SUMMARY_STACKDUMP_SIZE=1024
+
+# Settings store (#461): read back every NVS sector erase and retry a bad one.
+# components/nvs_flash fixes the upstream check that only compared the last chunk.
+CONFIG_NVS_FLASH_VERIFY_ERASE=y
+CONFIG_NVS_FLASH_ERASE_ATTEMPTS=3

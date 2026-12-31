@@ -13,6 +13,7 @@
 #include <esp_timer.h>
 #include <esp_system.h>
 #include <nvs_flash.h>
+#include "nvs_guard.h"
 #include <mooncake_log.h>
 #include "startup_anim.h"
 #include "wifi_manager.h"
@@ -259,17 +260,10 @@ extern "C" void app_main(void)
 
     mclog::tagInfo(TAG, "Arctic Heat Pump Controller Starting...");
 
-    // Initialize NVS (required for storing settings like timezone, WiFi credentials, etc.)
+    // Mount the settings store. Never erases it: on a damaged or newer-format
+    // partition the unit runs from a RAM copy or built-in defaults (#461).
     mclog::tagInfo(TAG, "Initializing NVS...");
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        mclog::tagWarn(TAG, "NVS partition needs to be erased, erasing...");
-        nvs_flash_erase();
-        ret = nvs_flash_init();
-    }
-    if (ret != ESP_OK) {
-        mclog::tagError(TAG, "Failed to initialize NVS: {}", ret);
-    }
+    nvs_guard_init();
 
     // Initialize i18n (localization) system
     i18n_init();
