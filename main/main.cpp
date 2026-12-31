@@ -68,6 +68,7 @@
 #include "boot_evidence.h"
 #include "ui_watch.h"
 #include "esp_task_wdt.h"
+#include "esp_netif.h"
 #include <cJSON.h>
 
 static const char* TAG = "main";
@@ -553,6 +554,14 @@ extern "C" void app_main(void)
     // too, so the touchscreen can't start it either.
     if (!nvs_guard_has_store()) {
         mclog::tagWarn(TAG, "No settings store: network features off this boot");
+        // Still start lwIP's tcpip thread (no Wi-Fi, no interface): without it
+        // any lwIP call (net_diag's PCB sample from log_persist, sockets,
+        // getaddrinfo) asserts "Invalid mbox" and panics, which boot-loops a
+        // unit whose settings memory can't be used. With it they just fail.
+        esp_err_t nerr = esp_netif_init();
+        if (nerr != ESP_OK) {
+            mclog::tagError(TAG, "esp_netif_init failed: {}", esp_err_to_name(nerr));
+        }
         wifi_init_complete = true;
     } else if (xTaskCreate(wifi_init_task, "wifi_init", 4096, NULL, 5, NULL) != pdPASS) {
         // Silent failure here means the device never joins WiFi and never says
