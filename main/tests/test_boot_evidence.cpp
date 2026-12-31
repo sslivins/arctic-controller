@@ -502,6 +502,62 @@ static void test_uncertain_first_pin_not_published()
     CHECK_EQ_INT(s.state.ring_len, 2);
 }
 
+static void test_uncertain_clear_keeps_possible_pin()
+{
+    // Uncertain first-pin append, then an uncertain clear, then a retry. Flash
+    // may still hold the pin from the append (IDF: the new value can be written
+    // before an error), so the retry must write, never answer already_empty.
+    fresh();
+    boot(armed());
+    reset_for_test();
+    nvs_fake::reset_volatile();
+    nvs_fake::fail_next(nvs_fake::Op::Commit, ESP_FAIL);
+    store_boot(blip());
+    CHECK(snap().pin_stored == Stored::Uncertain);
+
+    nvs_fake::fail_next(nvs_fake::Op::SetBlob, ESP_ERR_NVS_NOT_ENOUGH_SPACE);
+    ClearResult r = clear_pin();
+    CHECK(r.pin == ClearPin::Uncertain);
+    Snapshot s = snap();
+    CHECK(s.pin_stored == Stored::Uncertain);  // the appended pin is still possible
+    CHECK(s.stored == Stored::Uncertain);
+
+    // A retry that can't open NVS writes nothing and settles nothing.
+    nvs_fake::fail_next(nvs_fake::Op::Open, ESP_FAIL);
+    CHECK(clear_pin().pin == ClearPin::Failed);
+    CHECK(snap().pin_stored == Stored::Uncertain);
+
+    const int sets = nvs_fake::call_count(nvs_fake::Op::SetBlob);
+    r = clear_pin();
+    CHECK(r.pin == ClearPin::Cleared && r.err == ESP_OK);
+    CHECK_EQ_INT(nvs_fake::call_count(nvs_fake::Op::SetBlob), sets + 1);
+    s = snap();
+    CHECK(s.pin_stored == Stored::Saved && s.stored == Stored::Saved);
+    CHECK(s.current_saved == SaveState::Saved);
+    CHECK_EQ_INT(s.state.ring_len, 2);
+    // Now it is settled: a further clear has nothing to do.
+    CHECK(clear_pin().pin == ClearPin::AlreadyEmpty);
+    boot(armed());
+    CHECK_EQ_INT(snap().state.pin_state, 0);
+    CHECK_EQ_INT(snap().state.ring_len, 3);
+
+    // A reload settles it too: uncertain append + uncertain clear, then reboot
+    // with the clear never committed. Flash still has the pre-append history.
+    fresh();
+    boot(armed());
+    reset_for_test();
+    nvs_fake::reset_volatile();
+    nvs_fake::fail_next(nvs_fake::Op::Commit, ESP_FAIL);
+    store_boot(blip());
+    nvs_fake::fail_next(nvs_fake::Op::Commit, ESP_FAIL);
+    CHECK(clear_pin().pin == ClearPin::Uncertain);
+    boot(armed());
+    s = snap();
+    CHECK(s.pin_stored == Stored::Saved);
+    CHECK_EQ_INT(s.state.pin_state, 0);
+    CHECK(clear_pin().pin == ClearPin::AlreadyEmpty);
+}
+
 static void test_saved_pin_reload_is_saved()
 {
     fresh();
@@ -614,6 +670,7 @@ int main()
         {"clear_known_empty_writes_nothing", test_clear_known_empty_writes_nothing},
         {"failed_append_keeps_saved_pin", test_failed_append_keeps_saved_pin},
         {"uncertain_first_pin_not_published", test_uncertain_first_pin_not_published},
+        {"uncertain_clear_keeps_possible_pin", test_uncertain_clear_keeps_possible_pin},
         {"saved_pin_reload_is_saved", test_saved_pin_reload_is_saved},
         {"clear_response", test_clear_response},
         {"snapshot_consistent_during_clear", test_snapshot_consistent_during_clear},

@@ -5041,7 +5041,13 @@ paths:
                             example: 8192
                           status:
                             type: string
-                            enum: [ok, unknown]
+                            enum: [ok, partial, unknown]
+                            description: >-
+                              `ok`: the image is valid, sha256_verified is true
+                              and code_sha256 is set. `partial`: the image is
+                              valid (sha256 is set) but a hashing step failed;
+                              `error` names it. `unknown`: the image could not
+                              be validated; hashes are null.
                           sha256:
                             type: string
                             nullable: true
@@ -5064,8 +5070,8 @@ paths:
                               zeroed: equal for bootloaders built from the same
                               code at different times. This is the identity to
                               compare between units. Null when status is
-                              unknown, or the image could not be read or has no
-                              bootloader descriptor.
+                              unknown, or (status partial) when the image could
+                              not be read or hashed or has no descriptor.
                           build_date:
                             type: string
                             nullable: true
@@ -5074,6 +5080,12 @@ paths:
                           error:
                             type: string
                             nullable: true
+                            description: >-
+                              Absent when status is ok. For `partial`, the first
+                              step that failed: `no_segments`, `bad_layout`,
+                              `no_memory`, `read_failed`, `hash_failed`,
+                              `sha256_mismatch` or `no_descriptor`. For
+                              `unknown`, the esp_image_verify() error name.
                           version:
                             type: integer
                             nullable: true

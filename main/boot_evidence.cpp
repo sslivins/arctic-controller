@@ -57,6 +57,9 @@ struct Platform {
     char bootloader_idf[32] = {};
     char bootloader_date[24] = {};
     bool code_sha_ok = false;
+    // First step of compute_bootloader_hashes() that failed, or null. Any of
+    // them makes the status "partial" instead of "ok".
+    const char* hash_problem = "not_run";
     uint8_t code_sha256[32] = {};  // image through the last segment, date_time zeroed
     int64_t step_us = 0;   // duration of the evidence step at boot
     int64_t hash_us = 0;   // of which: bootloader verification
@@ -74,23 +77,37 @@ struct Platform {
 //    unit with the Sun Peaks units).
 void compute_bootloader_hashes(const esp_partition_pos_t& pos, const esp_image_metadata_t& md)
 {
-    if (md.image.segment_count == 0) return;
+    const char*& problem = s_platform.hash_problem;
+    problem = nullptr;
+    if (md.image.segment_count == 0) {
+        problem = "no_segments";
+        return;
+    }
     const uint32_t last = md.image.segment_count - 1;
     const uint32_t end = md.segment_data[last] + md.segments[last].data_len - pos.offset;
     const uint32_t len = md.image_len;  // includes the appended digest
     if (len > pos.size || len < 32 || end > len - 32 ||
         end < 0x20 + sizeof(esp_bootloader_desc_t)) {
+        problem = "bad_layout";
         return;
     }
     uint8_t* buf = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
-    if (buf == nullptr) return;
-    if (esp_flash_read(nullptr, buf, pos.offset, len) == ESP_OK) {
+    if (buf == nullptr) {
+        problem = "no_memory";
+        return;
+    }
+    if (esp_flash_read(nullptr, buf, pos.offset, len) != ESP_OK) {
+        problem = "read_failed";
+    } else {
         uint8_t digest[32];
         size_t out_len = 0;
         if (psa_hash_compute(PSA_ALG_SHA_256, buf, len - 32, digest, sizeof(digest), &out_len) ==
                 PSA_SUCCESS &&
             out_len == sizeof(digest)) {
             s_platform.sha_verified = memcmp(digest, buf + len - 32, sizeof(digest)) == 0;
+            if (!s_platform.sha_verified) problem = "sha256_mismatch";
+        } else {
+            problem = "hash_failed";
         }
         // The descriptor starts the first segment's data (image header 24 B +
         // segment header 8 B); check its magic before touching it.
@@ -102,7 +119,11 @@ void compute_bootloader_hashes(const esp_partition_pos_t& pos, const esp_image_m
                                  sizeof(s_platform.code_sha256), &out_len) == PSA_SUCCESS &&
                 out_len == sizeof(s_platform.code_sha256)) {
                 s_platform.code_sha_ok = true;
+            } else if (problem == nullptr) {
+                problem = "hash_failed";
             }
+        } else if (problem == nullptr) {
+            problem = "no_descriptor";
         }
     }
     heap_caps_free(buf);
@@ -369,7 +390,16 @@ extern "C" cJSON* boot_evidence_create_json(void)
         if (bl != nullptr) {
             cJSON_AddNumberToObject(bl, "offset", CONFIG_BOOTLOADER_OFFSET_IN_FLASH);
             if (s_platform.bootloader_ok) {
-                cJSON_AddStringToObject(bl, "status", "ok");
+                // "ok" only when fully verified: both hashes and the appended
+                // digest checked. "partial": the image is valid but a step
+                // failed; "error" says which.
+                const bool full = s_platform.hash_problem == nullptr && s_platform.sha_verified &&
+                                  s_platform.code_sha_ok;
+                cJSON_AddStringToObject(bl, "status", full ? "ok" : "partial");
+                if (!full) {
+                    const char* why = s_platform.hash_problem;
+                    cJSON_AddStringToObject(bl, "error", why ? why : "incomplete");
+                }
                 add_hex_bytes(bl, "sha256", s_platform.bootloader_sha256, 32);
                 cJSON_AddBoolToObject(bl, "sha256_verified", s_platform.sha_verified);
                 cJSON_AddNumberToObject(bl, "image_len", s_platform.bootloader_len);

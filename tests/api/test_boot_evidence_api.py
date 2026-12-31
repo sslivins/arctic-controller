@@ -56,6 +56,41 @@ def evidence():
     return r.json()
 
 
+BOOTLOADER_PROBLEMS = {"no_segments", "bad_layout", "no_memory", "read_failed", "hash_failed",
+                       "sha256_mismatch", "no_descriptor", "not_run", "incomplete"}
+
+
+def check_bootloader(bl):
+    """The documented shapes of platform.bootloader; raises on anything else."""
+    assert bl["offset"] == 0x2000
+    assert bl["status"] in {"ok", "partial", "unknown"}, bl
+    if bl["status"] == "ok":
+        # Fully verified: the appended digest was recomputed by the firmware
+        # (IDF doesn't check it for a non-secure bootloader) and the
+        # date-independent code hash, the identity units are compared by, exists.
+        assert HEX64.match(bl["sha256"]), bl
+        assert bl["sha256_verified"] is True, bl
+        assert isinstance(bl["code_sha256"], str) and HEX64.match(bl["code_sha256"]), bl
+        assert bl["code_sha256"] != bl["sha256"], bl
+        assert bl["image_len"] > 0
+        assert bl.get("error") is None, bl
+    elif bl["status"] == "partial":
+        # The image is structurally valid (sha256 is the appended digest as
+        # read) but a hashing step failed: never reported as ok.
+        assert HEX64.match(bl["sha256"]), bl
+        assert bl["image_len"] > 0
+        assert bl["error"] in BOOTLOADER_PROBLEMS, bl
+        assert isinstance(bl["sha256_verified"], bool), bl
+        assert bl["code_sha256"] is None or HEX64.match(bl["code_sha256"]), bl
+        assert not (bl["sha256_verified"] and bl["code_sha256"]), "complete result must be ok"
+        if bl["error"] == "sha256_mismatch":
+            assert bl["sha256_verified"] is False, bl
+    else:
+        # Unavailable is explicit: nulls plus an error, never a stale hash.
+        assert bl["sha256"] is None and bl["code_sha256"] is None, bl
+        assert bl["sha256_verified"] is False and bl["error"], bl
+
+
 def _check_record(rec):
     for k in ("seq", "boot_id", "raw_reset"):
         assert isinstance(rec[k], int), (k, rec)
@@ -89,20 +124,16 @@ def test_shape_and_platform(evidence):
     assert isinstance(platform["chip_revision"], int)
     bl = platform["bootloader"]
     assert bl["offset"] == 0x2000
-    assert bl["status"] in {"ok", "unknown"}
-    if bl["status"] == "ok":
-        # Healthy path: the appended digest is recomputed by the firmware
-        # (IDF doesn't check it for a non-secure bootloader), and the
-        # date-independent code hash, the identity the rollout compares, exists.
-        assert HEX64.match(bl["sha256"]), bl
-        assert bl["sha256_verified"] is True, bl
-        assert HEX64.match(bl["code_sha256"]), bl
-        assert bl["code_sha256"] != bl["sha256"], bl
-        assert bl["image_len"] > 0
-    else:
-        # Unavailable is explicit: nulls plus an error, never a stale hash.
-        assert bl["sha256"] is None and bl["code_sha256"] is None, bl
-        assert bl["sha256_verified"] is False and bl["error"], bl
+    check_bootloader(bl)
+    # Strict on a known-good unit (the default, and what the .134 run uses):
+    # fully verified with both hashes. Only a deliberate degraded-unit run
+    # sets ARCTIC_ALLOW_BOOTLOADER_PARTIAL=1.
+    if os.environ.get("ARCTIC_ALLOW_BOOTLOADER_PARTIAL") != "1":
+        assert bl["status"] == "ok", bl
+        assert bl["sha256_verified"] is True and isinstance(bl["code_sha256"], str), bl
+    expected = os.environ.get("ARCTIC_BOOTLOADER_CODE_SHA256")
+    if expected:
+        assert bl["code_sha256"] == expected.lower(), bl
     assert platform["evidence_step_us"] >= 0
     assert 0 <= platform["bootloader_check_us"] <= platform["evidence_step_us"]
 

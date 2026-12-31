@@ -61,6 +61,12 @@ Snapshot g;
 // clear can't drop this boot's record.
 State g_attempt;
 bool g_readable = false;  // the history was read (or is new): writes allowed
+// Since the last confirmed write (or load), flash holds g.state or any one of
+// the writes that failed uncertainly. Track, over all of those, whether any
+// holds a pin and whether any pin differs from g.state's. Only a successful
+// write or a reload settles them; a later uncertain write never does.
+bool g_maybe_pin = false;
+bool g_maybe_other_pin = false;
 
 void put16(uint8_t* p, uint16_t v)
 {
@@ -155,13 +161,29 @@ bool same_pin(const State& a, const State& b)
     return true;
 }
 
-// Under the RAM lock: derive pin_stored from g and g_attempt. The pin is
-// certain even after a failed write when both candidates agree on it.
+// Under the RAM lock, after g.state is set: a write of `st` failed uncertainly,
+// so flash may now hold it.
+void note_uncertain(const State& st)
+{
+    if (st.pin_state != 0) g_maybe_pin = true;
+    if (!same_pin(g.state, st)) g_maybe_other_pin = true;
+}
+
+// Under the RAM lock: a write of the published g.state is confirmed (or g.state
+// was just loaded from flash): nothing else is possible any more.
+void settle()
+{
+    g_maybe_pin = false;
+    g_maybe_other_pin = false;
+}
+
+// Under the RAM lock: derive pin_stored. The pin is certain even after failed
+// writes when every possible flash state has the same pin.
 void update_pin_stored()
 {
     if (!g_readable) {
         g.pin_stored = Stored::Unknown;
-    } else if (g.stored == Stored::Saved || same_pin(g.state, g_attempt)) {
+    } else if (g.stored == Stored::Saved || !g_maybe_other_pin) {
         g.pin_stored = Stored::Saved;
     } else {
         g.pin_stored = Stored::Uncertain;
@@ -294,6 +316,7 @@ void store_boot(const BootRecord& rec)
         g.state = State();
         g_attempt = State();
         g_readable = false;
+        settle();
         update_pin_stored();
     };
 
@@ -347,6 +370,7 @@ void store_boot(const BootRecord& rec)
     g.current_err = err;
     g_readable = true;
     g_attempt = st;
+    settle();  // a load is definitive
     if (saved == SaveState::Saved) {
         g.state = st;
         g.stored = Stored::Saved;
@@ -354,6 +378,7 @@ void store_boot(const BootRecord& rec)
         // Publish only what is confirmed; flash holds `loaded` or `st`.
         g.state = loaded;
         g.stored = Stored::Uncertain;
+        note_uncertain(st);
         if (pin_changed) g.pin_err = err;
     }
     update_pin_stored();
@@ -377,8 +402,8 @@ ClearResult clear_pin()
             res.err = ESP_ERR_INVALID_STATE;
             return res;
         }
-        if (g.state.pin_state == 0 && g_attempt.pin_state == 0) {
-            res.pin = ClearPin::AlreadyEmpty;  // neither possible flash state has one
+        if (g.state.pin_state == 0 && g_attempt.pin_state == 0 && !g_maybe_pin) {
+            res.pin = ClearPin::AlreadyEmpty;  // no possible flash state has one
             return res;
         }
         st = g_attempt;  // includes this boot's record even if its save failed
@@ -401,6 +426,7 @@ ClearResult clear_pin()
         g.state = st;
         g.stored = Stored::Saved;
         g.pin_err = ESP_OK;
+        settle();
         // The write carried this boot's record as well.
         if (g.has_current && g.current_saved == SaveState::Uncertain) {
             g.current_saved = SaveState::Saved;
@@ -408,8 +434,9 @@ ClearResult clear_pin()
         }
     } else if (saved == SaveState::Uncertain) {
         res.pin = ClearPin::Uncertain;
-        g_attempt = st;  // flash holds g.state, the previous attempt, or st
+        g_attempt = st;  // flash holds g.state, an earlier attempt, or st
         g.stored = Stored::Uncertain;
+        note_uncertain(st);  // earlier possible pins stay possible
         g.pin_err = err;
     } else {
         res.pin = ClearPin::Failed;  // nothing written: flash unchanged
@@ -462,6 +489,7 @@ void reset_for_test()
     g = Snapshot();
     g_attempt = State();
     g_readable = false;
+    settle();
 }
 
 }  // namespace boot_evidence
