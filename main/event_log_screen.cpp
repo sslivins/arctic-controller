@@ -453,7 +453,9 @@ static void format_event_detail(char* buf, size_t buf_size, const event_entry_t*
         case EVENT_SETTINGS_MEMORY_DAMAGED: {
             const uint32_t lost = event_settings_memory_lost(p);
             if (event_settings_memory_mode(p) == EVENT_SETTINGS_MEMORY_RAM) {
-                if (lost > 0) {
+                if (lost == 1) {
+                    snprintf(buf, buf_size, "%s", i18n_get(STR_EVENT_SETTINGS_MEMORY_RAM_LOST_ONE));
+                } else if (lost > 0) {
                     snprintf(buf, buf_size, i18n_get(STR_EVENT_SETTINGS_MEMORY_RAM_LOST_FMT),
                              (unsigned)lost);
                 } else {

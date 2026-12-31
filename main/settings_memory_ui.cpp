@@ -212,8 +212,12 @@ extern "C" void settings_memory_ui_show_dialog(void)
     snprintf(reason, sizeof(reason), "%s", i18n_get(reason_string()));
     if (!defaults && nvs_guard_lost_count() > 0) {
         char lost[96];
-        snprintf(lost, sizeof(lost), i18n_get(STR_SETTINGS_MEMORY_LOST_FMT),
-                 static_cast<unsigned>(nvs_guard_lost_count()));
+        if (nvs_guard_lost_count() == 1) {
+            snprintf(lost, sizeof(lost), "%s", i18n_get(STR_SETTINGS_MEMORY_LOST_ONE));
+        } else {
+            snprintf(lost, sizeof(lost), i18n_get(STR_SETTINGS_MEMORY_LOST_FMT),
+                     static_cast<unsigned>(nvs_guard_lost_count()));
+        }
         const size_t r = strlen(reason);
         snprintf(reason + r, sizeof(reason) - r, ". %s", lost);
     }
