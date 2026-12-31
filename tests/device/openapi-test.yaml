@@ -1374,7 +1374,9 @@ paths:
         (RTC watchdog RESET_RTC: resets the LP domain; on the P4 the next boot
         reports raw 0x07 with STORE15 cleared, not 0x10), `rwdt_rtc_nospin`
         (the same reset armed without masking interrupts) or `restart`
-        (esp_restart). Answers 202 before resetting. Manual validation only;
+        (esp_restart). Answers 202 before resetting. Needs the API key (unlike
+        most test endpoints). One reset at a time: once one is accepted,
+        further requests get 409 and cannot change it. Manual validation only;
         never run in CI.
       requestBody:
         required: true
@@ -1395,6 +1397,18 @@ paths:
           description: The reset will happen in about 0.4 s
         "400":
           description: Bad kind or marker
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: API key missing or wrong
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: A reset is already scheduled
           content:
             application/json:
               schema:

@@ -47,8 +47,12 @@ def hw_reset(kind, marker="keep"):
     """Reset the device and return the evidence of the boot that follows."""
     old = ev()["current"]["boot_id"]
     r = requests.post(f"{BASE_URL}/api/test/hw-reset", json={"kind": kind, "marker": marker},
-                      timeout=10, verify=False)
+                      headers=_h(), timeout=10, verify=False)
     assert r.status_code == 202, r.text
+    return wait_new_boot(old, kind)
+
+
+def wait_new_boot(old, what):
     deadline = time.monotonic() + TIMEOUT_S
     while time.monotonic() < deadline:
         try:
@@ -58,7 +62,7 @@ def hw_reset(kind, marker="keep"):
         cur = e.get("current")
         if cur and cur["boot_id"] != old:
             return e
-    pytest.fail(f"device did not come back from {kind} within {TIMEOUT_S:.0f} s")
+    pytest.fail(f"device did not come back from {what} within {TIMEOUT_S:.0f} s")
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -68,6 +72,30 @@ def _prereq():
     e = ev()
     if not e["marker_write_enabled"]:
         pytest.skip("write-disabled build: run test_boot_evidence_hw_nowrite.py")
+
+
+def test_hw_reset_needs_the_api_key():
+    old = ev()["current"]["boot_id"]
+    for headers in ({}, {"X-API-Key": "0" * 32}):
+        r = requests.post(f"{BASE_URL}/api/test/hw-reset", json={"kind": "restart"},
+                          headers=headers, timeout=10, verify=False)
+        assert r.status_code == 401, r.text
+    assert ev()["current"]["boot_id"] == old  # nothing was scheduled
+
+
+def test_hw_reset_one_at_a_time():
+    """A second request can't replace the action of an accepted one."""
+    old = ev()["current"]["boot_id"]
+    url = f"{BASE_URL}/api/test/hw-reset"
+    r1 = requests.post(url, json={"kind": "restart", "marker": "keep"}, headers=_h(),
+                       timeout=10, verify=False)
+    assert r1.status_code == 202, r1.text
+    r2 = requests.post(url, json={"kind": "mwdt", "marker": "clear"}, headers=_h(),
+                       timeout=10, verify=False)
+    assert r2.status_code == 409, r2.text
+    cur = wait_new_boot(old, "restart")["current"]
+    assert cur["raw_reset"] in (0x03, 0x0C), cur  # the restart, not the mwdt
+    assert cur["store15_pre"] == MAGIC, cur       # marker not cleared
 
 
 def test_v1_readback_is_magic():
@@ -175,9 +203,13 @@ def test_v10_brownout_clear_clears_pin_keeps_ring():
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["pin_cleared"] is True and body["counters_cleared"] is True
+    assert body["pin"] == "cleared", body
     after = ev()
     assert after["pin"]["pinned"] is False and after["pin"]["records"] == []
     assert after["ring"] == before["ring"]
+    # A second clear finds nothing to clear and writes nothing.
+    r = requests.post(f"{BASE_URL}/api/brownout/clear", headers=_h(), timeout=10, verify=False)
+    assert r.status_code == 200 and r.json()["pin"] == "already_empty", r.text
     # Persisted across a reboot.
     e = hw_reset("restart")
     assert e["pin"]["pinned"] is False

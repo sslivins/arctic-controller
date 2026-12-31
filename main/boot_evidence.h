@@ -16,6 +16,7 @@
  */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <esp_system.h>
 #include <cJSON.h>
@@ -42,10 +43,12 @@ cJSON* boot_evidence_create_json(void);
 void boot_evidence_add_current(cJSON* parent, const char* key);
 
 /**
- * Clear the pinned pair (POST /api/brownout/clear only). Returns ESP_OK when
- * the clear was saved; on failure the pin stays reported as before.
+ * POST /api/brownout/clear (only): clear the pinned pair, then write the
+ * response body to `buf`. `counters_err` is boot_stats_clear()'s result.
+ * Returns the HTTP status (200, or 500 when the counters or the pin could not
+ * be cleared on flash). A pin known to be absent is not rewritten.
  */
-esp_err_t boot_evidence_clear_pin(void);
+int boot_evidence_brownout_clear(esp_err_t counters_err, char* buf, size_t n);
 
 #ifdef __cplusplus
 }

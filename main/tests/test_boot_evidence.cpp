@@ -149,23 +149,21 @@ static void test_full_ring_reload_and_wrap()
     CHECK_EQ_INT(ring_at(s.state, kRingSize - 1).seq, 12);
 }
 
-static void expect_invalid_recovery(const std::vector<uint8_t>& stored, uint32_t prior_resets)
+static void expect_invalid_recovery(const std::vector<uint8_t>& stored)
 {
     nvs_fake::reset();
     reset_for_test();
     nvs_fake::seed_blob(NS, KEY, stored);
-    if (prior_resets) nvs_fake::seed_u32(NS, "bev_resets", prior_resets);
     boot(armed());
     Snapshot s = snap();
     CHECK(s.history == History::Invalid);
     CHECK(s.current_saved == SaveState::Saved);
+    CHECK(s.stored == Stored::Saved);
     CHECK_EQ_INT(s.state.ring_len, 1);
     CHECK_EQ_INT(s.current.seq, 1);
     CHECK_EQ_INT(s.state.pin_state, 0);
-    CHECK_EQ_INT(s.state.history_resets, prior_resets + 1);
-    uint32_t n = 0;
-    CHECK(nvs_fake::peek_u32(NS, "bev_resets", &n));
-    CHECK_EQ_INT(n, prior_resets + 1);
+    // No side counter any more: the blob is the only key written.
+    CHECK_EQ_INT(nvs_fake::call_count(nvs_fake::Op::SetU32), 0);
     // The rewritten blob is valid again.
     boot(armed());
     CHECK(snap().history == History::Ok);
@@ -180,31 +178,31 @@ static void test_invalid_header_recovery()
 
     std::vector<uint8_t> b = good;
     b[0] = 9;  // version
-    expect_invalid_recovery(b, 0);
+    expect_invalid_recovery(b);
 
     b = good;
     b[1] = 55;  // record size
-    expect_invalid_recovery(b, 2);
+    expect_invalid_recovery(b);
 
     b = good;
     b[3] = 2;  // head inconsistent with a partial ring
-    expect_invalid_recovery(b, 0);
+    expect_invalid_recovery(b);
 
     b = good;
     b[2] = 9;  // ring_len > kRingSize
-    expect_invalid_recovery(b, 0);
+    expect_invalid_recovery(b);
 
     b = good;
     b[100] ^= 0x40;  // record byte: CRC mismatch
-    expect_invalid_recovery(b, 0);
+    expect_invalid_recovery(b);
 
     b = good;
     b.resize(kBlobSize - 8);  // shorter blob
-    expect_invalid_recovery(b, 0);
+    expect_invalid_recovery(b);
 
     b = good;
     b.resize(kBlobSize + 8);  // longer blob (get_blob: INVALID_LENGTH)
-    expect_invalid_recovery(b, 0);
+    expect_invalid_recovery(b);
 }
 
 static void test_unreadable_history_is_left_alone()
@@ -223,14 +221,18 @@ static void test_unreadable_history_is_left_alone()
     Snapshot s = snap();
     CHECK(s.history == History::Unavailable);
     CHECK(s.current_saved == SaveState::Failed);
+    CHECK(s.stored == Stored::Unknown);
+    CHECK(s.pin_stored == Stored::Unknown);
+    CHECK_EQ_INT(s.state.ring_len, 0);  // nothing confirmed to show
     CHECK(s.has_current);
     CHECK_EQ_INT(nvs_fake::call_count(nvs_fake::Op::SetBlob), sets);
     std::vector<uint8_t> after;
     CHECK(nvs_fake::peek_blob(NS, KEY, &after));
     CHECK(before == after);
     // Clearing the pin must not rewrite an unread history either.
-    CHECK(clear_pin() != ESP_OK);
-    CHECK(snap().pin_saved == SaveState::Failed);
+    const ClearResult cr = clear_pin();
+    CHECK(cr.pin == ClearPin::Unavailable);
+    CHECK(cr.err == ESP_ERR_INVALID_STATE);
     CHECK_EQ_INT(nvs_fake::call_count(nvs_fake::Op::SetBlob), sets);
 
     // nvs_open failure: same, nothing written.
@@ -254,6 +256,10 @@ static void test_write_failures_are_uncertain()
     Snapshot s = snap();
     CHECK(s.current_saved == SaveState::Uncertain);
     CHECK(s.current_err == ESP_ERR_NVS_NOT_ENOUGH_SPACE);
+    // Only confirmed history is published: the attempted record isn't in it.
+    CHECK(s.stored == Stored::Uncertain);
+    CHECK_EQ_INT(s.state.ring_len, 2);
+    CHECK(s.pin_stored == Stored::Saved);  // no pin either way
 
     // The next boot reloads what is really on flash: 2 records.
     boot(armed());
@@ -339,7 +345,7 @@ static void test_first_pair_wins_and_hits_count()
     Snapshot s = snap();
     CHECK_EQ_INT(s.state.pin_state, 1);
     CHECK_EQ_INT(s.state.pin_hits, 0);
-    CHECK(s.pin_saved == SaveState::Saved);
+    CHECK(s.pin_stored == Stored::Saved);
     CHECK_EQ_INT(s.state.pin[0].seq, 1);
     CHECK_EQ_INT(s.state.pin[1].seq, 2);
 
@@ -372,27 +378,35 @@ static void test_clear_pin()
     boot(blip());
     CHECK_EQ_INT(snap().state.pin_state, 1);
 
-    // Failure: pin stays in RAM, reported as uncertain, still on flash.
+    // Write failure: the pin stays shown (flash may still hold it), uncertain.
     nvs_fake::fail_next(nvs_fake::Op::SetBlob, ESP_FAIL);
-    CHECK(clear_pin() == ESP_FAIL);
+    ClearResult r = clear_pin();
+    CHECK(r.pin == ClearPin::Uncertain && r.err == ESP_FAIL);
     Snapshot s = snap();
     CHECK_EQ_INT(s.state.pin_state, 1);
-    CHECK(s.pin_saved == SaveState::Uncertain);
+    CHECK(s.pin_stored == Stored::Uncertain);
+    CHECK(s.pin_err == ESP_FAIL);
     nvs_fake::fail_next(nvs_fake::Op::Commit, ESP_FAIL);
-    CHECK(clear_pin() == ESP_FAIL);
+    CHECK(clear_pin().pin == ClearPin::Uncertain);
     CHECK_EQ_INT(snap().state.pin_state, 1);
+    // Open failure: nothing written this time; still uncertain from before.
     nvs_fake::fail_next(nvs_fake::Op::Open, ESP_FAIL);
-    CHECK(clear_pin() == ESP_FAIL);
-    CHECK(snap().pin_saved == SaveState::Failed);
-    boot(armed());
-    CHECK_EQ_INT(snap().state.pin_state, 1);
+    r = clear_pin();
+    CHECK(r.pin == ClearPin::Failed && r.err == ESP_FAIL);
+    CHECK(snap().pin_stored == Stored::Uncertain);
+    boot(armed());  // none of the writes committed: flash still has the pin
+    s = snap();
+    CHECK_EQ_INT(s.state.pin_state, 1);
+    CHECK(s.pin_stored == Stored::Saved);
+    CHECK(s.pin_err == ESP_OK);
 
     // Success: cleared and persisted; the ring is kept.
-    CHECK(clear_pin() == ESP_OK);
+    r = clear_pin();
+    CHECK(r.pin == ClearPin::Cleared && r.err == ESP_OK);
     s = snap();
     CHECK_EQ_INT(s.state.pin_state, 0);
     CHECK_EQ_INT(s.state.pin_hits, 0);
-    CHECK(s.pin_saved == SaveState::Saved);
+    CHECK(s.pin_stored == Stored::Saved);
     CHECK_EQ_INT(s.state.ring_len, 3);
     boot(armed());
     s = snap();
@@ -403,6 +417,137 @@ static void test_clear_pin()
     boot(blip());
     CHECK_EQ_INT(snap().state.pin_state, 1);
     CHECK_EQ_INT(snap().state.pin[1].seq, 5);
+}
+
+static void test_clear_known_empty_writes_nothing()
+{
+    fresh();
+    boot(armed());
+    boot(armed());
+    const int opens = nvs_fake::call_count(nvs_fake::Op::Open);
+    const int sets = nvs_fake::call_count(nvs_fake::Op::SetBlob);
+    // An NVS that would fail is never even opened.
+    nvs_fake::fail_next(nvs_fake::Op::Open, ESP_FAIL);
+    ClearResult r = clear_pin();
+    nvs_fake::clear_failures();
+    CHECK(r.pin == ClearPin::AlreadyEmpty && r.err == ESP_OK);
+    CHECK_EQ_INT(nvs_fake::call_count(nvs_fake::Op::Open), opens);
+    CHECK_EQ_INT(nvs_fake::call_count(nvs_fake::Op::SetBlob), sets);
+    char buf[320];
+    CHECK_EQ_INT(format_clear_response(ESP_OK, r, buf, sizeof(buf)), 200);
+    CHECK(std::strstr(buf, "\"pin\":\"already_empty\"") != nullptr);
+    CHECK(std::strstr(buf, "\"pin_cleared\":true") != nullptr);
+
+    // Same after a failed append with nothing to pin: neither possible flash
+    // state has a pin, so there is nothing to clear.
+    reset_for_test();
+    nvs_fake::reset_volatile();
+    nvs_fake::fail_next(nvs_fake::Op::SetBlob, ESP_FAIL);
+    store_boot(armed());
+    CHECK(clear_pin().pin == ClearPin::AlreadyEmpty);
+    CHECK(snap().current_saved == SaveState::Uncertain);  // nothing rewrote it
+}
+
+static void test_failed_append_keeps_saved_pin()
+{
+    fresh();
+    boot(armed());
+    boot(blip());
+    reset_for_test();
+    nvs_fake::reset_volatile();
+    nvs_fake::fail_next(nvs_fake::Op::SetBlob, ESP_ERR_NVS_NOT_ENOUGH_SPACE);
+    store_boot(armed());
+    Snapshot s = snap();
+    CHECK(s.current_saved == SaveState::Uncertain);
+    CHECK(s.stored == Stored::Uncertain);
+    CHECK_EQ_INT(s.state.ring_len, 2);     // confirmed history only
+    CHECK_EQ_INT(s.state.pin_state, 1);    // the pin from flash
+    CHECK(s.pin_stored == Stored::Saved);  // same pin in both possible states
+    CHECK(s.pin_err == ESP_OK);            // no pin write failed
+
+    // Clearing writes the full attempted history, so this boot's record lands
+    // too, and every published status describes that one write.
+    CHECK(clear_pin().pin == ClearPin::Cleared);
+    s = snap();
+    CHECK(s.stored == Stored::Saved);
+    CHECK(s.current_saved == SaveState::Saved);
+    CHECK(s.current_err == ESP_OK);
+    CHECK_EQ_INT(s.state.ring_len, 3);
+    CHECK_EQ_INT(ring_at(s.state, 2).seq, s.current.seq);
+    CHECK_EQ_INT(s.state.pin_state, 0);
+    boot(armed());
+    CHECK_EQ_INT(snap().state.ring_len, 4);
+    CHECK_EQ_INT(snap().state.pin_state, 0);
+}
+
+static void test_uncertain_first_pin_not_published()
+{
+    fresh();
+    boot(armed());
+    reset_for_test();
+    nvs_fake::reset_volatile();
+    nvs_fake::fail_next(nvs_fake::Op::Commit, ESP_FAIL);
+    store_boot(blip());
+    Snapshot s = snap();
+    CHECK(s.current_saved == SaveState::Uncertain);
+    CHECK_EQ_INT(s.state.pin_state, 0);  // the attempted pin isn't shown as saved
+    CHECK(s.pin_stored == Stored::Uncertain);
+    CHECK(s.pin_err == ESP_FAIL);
+    // Clearing is a real write (flash may hold the pin) and settles both.
+    CHECK(clear_pin().pin == ClearPin::Cleared);
+    s = snap();
+    CHECK(s.pin_stored == Stored::Saved && s.stored == Stored::Saved);
+    CHECK(s.current_saved == SaveState::Saved);
+    CHECK_EQ_INT(s.state.pin_state, 0);
+    CHECK_EQ_INT(s.state.ring_len, 2);
+}
+
+static void test_saved_pin_reload_is_saved()
+{
+    fresh();
+    boot(armed());
+    boot(blip());
+    for (int i = 0; i < 3; ++i) boot(armed());
+    Snapshot s = snap();
+    CHECK_EQ_INT(s.state.pin_state, 1);
+    CHECK(s.pin_stored == Stored::Saved);
+    CHECK(s.stored == Stored::Saved);
+    CHECK(s.pin_err == ESP_OK);
+}
+
+static void test_clear_response()
+{
+    char buf[320];
+    const ClearResult ok{ClearPin::Cleared, ESP_OK};
+    CHECK_EQ_INT(format_clear_response(ESP_OK, ok, buf, sizeof(buf)), 200);
+    CHECK(std::strcmp(buf, "{\"success\":true,\"counters_cleared\":true,\"pin_cleared\":true,"
+                           "\"pin\":\"cleared\"}") == 0);
+
+    // Counter save failed, pin fine: reported separately.
+    CHECK_EQ_INT(format_clear_response(ESP_ERR_NVS_NOT_ENOUGH_SPACE, ok, buf, sizeof(buf)), 500);
+    CHECK(std::strstr(buf, "\"success\":false,\"counters_cleared\":false,\"pin_cleared\":true") !=
+          nullptr);
+    CHECK(std::strstr(buf, "cleared counters (ESP_ERR_NVS_NOT_ENOUGH_SPACE)") != nullptr);
+    CHECK(std::strstr(buf, "boot evidence") == nullptr);
+
+    // Pin failed, counters fine.
+    const ClearResult bad{ClearPin::Uncertain, ESP_FAIL};
+    CHECK_EQ_INT(format_clear_response(ESP_OK, bad, buf, sizeof(buf)), 500);
+    CHECK(std::strstr(buf, "\"counters_cleared\":true,\"pin_cleared\":false,\"pin\":\"uncertain\"") !=
+          nullptr);
+    CHECK(std::strstr(buf, "saved boot evidence (ESP_FAIL)") != nullptr);
+    CHECK(std::strstr(buf, "counters (") == nullptr);
+
+    // Both, with an unreadable history.
+    const ClearResult un{ClearPin::Unavailable, ESP_ERR_INVALID_STATE};
+    CHECK_EQ_INT(format_clear_response(ESP_FAIL, un, buf, sizeof(buf)), 500);
+    CHECK(std::strstr(buf, "\"pin\":\"unavailable\"") != nullptr);
+    CHECK(std::strstr(buf, "counters (ESP_FAIL); Could not clear") != nullptr);
+    CHECK(buf[std::strlen(buf) - 1] == '}');
+
+    const ClearResult empty{ClearPin::AlreadyEmpty, ESP_OK};
+    CHECK_EQ_INT(format_clear_response(ESP_OK, empty, buf, sizeof(buf)), 200);
+    CHECK(std::strstr(buf, "\"success\":true") != nullptr);
 }
 
 static void test_snapshot_consistent_during_clear()
@@ -466,6 +611,11 @@ int main()
         {"pin_rule_negatives", test_pin_rule_negatives},
         {"first_pair_wins_and_hits_count", test_first_pair_wins_and_hits_count},
         {"clear_pin", test_clear_pin},
+        {"clear_known_empty_writes_nothing", test_clear_known_empty_writes_nothing},
+        {"failed_append_keeps_saved_pin", test_failed_append_keeps_saved_pin},
+        {"uncertain_first_pin_not_published", test_uncertain_first_pin_not_published},
+        {"saved_pin_reload_is_saved", test_saved_pin_reload_is_saved},
+        {"clear_response", test_clear_response},
         {"snapshot_consistent_during_clear", test_snapshot_consistent_during_clear},
         {"boot_stats_untouched", test_boot_stats_untouched},
     };

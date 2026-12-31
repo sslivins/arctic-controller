@@ -28,6 +28,8 @@ API_KEY = os.environ.get("ARCTIC_API_KEY")
 
 HEX32 = re.compile(r"^0x[0-9a-f]{8}$")
 SAVE_STATES = {"pending", "saved", "failed", "uncertain"}
+STORED_STATES = {"saved", "uncertain", "unknown"}
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
 OTA_STATES = {"new", "pending_verify", "valid", "invalid", "aborted", "undefined", "unknown"}
 
 
@@ -89,15 +91,26 @@ def test_shape_and_platform(evidence):
     assert bl["offset"] == 0x2000
     assert bl["status"] in {"ok", "unknown"}
     if bl["status"] == "ok":
-        assert re.match(r"^[0-9a-f]{64}$", bl["sha256"]), bl
+        # Healthy path: the appended digest is recomputed by the firmware
+        # (IDF doesn't check it for a non-secure bootloader), and the
+        # date-independent code hash, the identity the rollout compares, exists.
+        assert HEX64.match(bl["sha256"]), bl
+        assert bl["sha256_verified"] is True, bl
+        assert HEX64.match(bl["code_sha256"]), bl
+        assert bl["code_sha256"] != bl["sha256"], bl
         assert bl["image_len"] > 0
     else:
-        assert bl["sha256"] is None and bl["error"]
+        # Unavailable is explicit: nulls plus an error, never a stale hash.
+        assert bl["sha256"] is None and bl["code_sha256"] is None, bl
+        assert bl["sha256_verified"] is False and bl["error"], bl
     assert platform["evidence_step_us"] >= 0
     assert 0 <= platform["bootloader_check_us"] <= platform["evidence_step_us"]
 
     assert evidence["history"] in {"ok", "empty", "unavailable", "invalid"}
-    assert isinstance(evidence["history_resets"], int)
+    assert evidence["stored"] in STORED_STATES
+    if evidence["history"] == "unavailable":
+        assert evidence["stored"] == "unknown" and evidence["pin"]["saved"] == "unknown"
+        assert evidence["ring"] == [] and evidence["current"]["saved"] == "failed"
 
 
 def test_current_boot_is_the_newest_record(evidence):
@@ -111,6 +124,10 @@ def test_current_boot_is_the_newest_record(evidence):
         assert evidence["ring"], "a saved boot must be in the ring"
         assert evidence["ring"][-1]["seq"] == cur["seq"]
         assert evidence["ring"][-1]["boot_id"] == cur["boot_id"]
+    else:
+        # The ring shows confirmed history only: never an unsaved attempt.
+        assert all(r["boot_id"] != cur["boot_id"] for r in evidence["ring"]), evidence["ring"]
+        assert cur["error"], cur
     if evidence["marker_write_enabled"]:
         assert cur["marker_written"] is True
         assert cur["readback_ok"] is True
@@ -127,7 +144,9 @@ def test_ring_and_pin(evidence):
     pin = evidence["pin"]
     assert isinstance(pin["pinned"], bool)
     assert isinstance(pin["hits"], int)
-    assert pin["saved"] in SAVE_STATES
+    assert pin["saved"] in STORED_STATES
+    if evidence["stored"] == "saved":
+        assert pin["saved"] == "saved", pin
     assert isinstance(pin["records"], list)
     if pin["pinned"]:
         prev, cand = pin["records"]
@@ -160,5 +179,19 @@ def test_spec_documents_the_endpoint():
     spec = yaml.safe_load(
         (Path(__file__).resolve().parents[2] / "docs" / "openapi.yaml").read_text(encoding="utf-8"))
     op = spec["paths"]["/api/boot-evidence"]["get"]
-    required = set(op["responses"]["200"]["content"]["application/json"]["schema"]["required"])
-    assert {"platform", "pin", "ring", "current"} <= required
+    schema = op["responses"]["200"]["content"]["application/json"]["schema"]
+    assert {"platform", "pin", "ring", "current", "stored"} <= set(schema["required"])
+    props = schema["properties"]
+    assert set(props["stored"]["enum"]) == STORED_STATES
+    assert set(props["pin"]["properties"]["saved"]["enum"]) == STORED_STATES
+    assert "history_resets" not in props
+    bl = props["platform"]["properties"]["bootloader"]["properties"]
+    for k in ("sha256", "code_sha256"):
+        assert bl[k]["nullable"] is True
+    assert bl["sha256_verified"]["type"] == "boolean"
+
+    clear = spec["paths"]["/api/brownout/clear"]["post"]["responses"]
+    for code in ("200", "500"):
+        p = clear[code]["content"]["application/json"]["schema"]["properties"]
+        assert set(p["pin"]["enum"]) == {"cleared", "already_empty", "unavailable", "failed",
+                                         "uncertain"}

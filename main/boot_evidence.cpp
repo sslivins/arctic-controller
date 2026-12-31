@@ -49,8 +49,9 @@ struct Platform {
     uint16_t chip_revision = 0;
     bool bootloader_ok = false;
     esp_err_t bootloader_err = ESP_OK;
-    uint8_t bootloader_sha256[32] = {};
+    uint8_t bootloader_sha256[32] = {};  // appended digest, as read from flash
     uint32_t bootloader_len = 0;
+    bool sha_verified = false;  // recomputed here and equal to the appended one
     bool bootloader_desc_ok = false;
     int bootloader_version = 0;
     char bootloader_idf[32] = {};
@@ -61,26 +62,42 @@ struct Platform {
     int64_t hash_us = 0;   // of which: bootloader verification
 } s_platform;
 
-// SHA-256 of the bootloader image from its start to the end of its last
-// segment, with the build date/time in esp_bootloader_desc_t zeroed. Two
-// bootloaders built from the same code and config at different times have
-// different appended SHA-256s but the same code hash (#459 V0: compares the
-// desk unit with the Sun Peaks units).
-void compute_code_sha(const esp_partition_pos_t& pos, const esp_image_metadata_t& md)
+// Reads the flashed bootloader image once and derives two identities:
+//  - sha256_verified: the SHA-256 appended to the image, recomputed here over
+//    the image bytes before it. Without Secure Boot, esp_image_verify() does
+//    NOT check the appended digest of a bootloader (esp_image_format.c skips
+//    it for the bootloader offset), so this is the only check.
+//  - code_sha256: SHA-256 from the image start to the end of its last segment
+//    with the build date/time in esp_bootloader_desc_t zeroed. Two bootloaders
+//    built from the same code and config at different times have different
+//    appended SHA-256s but the same code hash (#459 V0: compares the desk
+//    unit with the Sun Peaks units).
+void compute_bootloader_hashes(const esp_partition_pos_t& pos, const esp_image_metadata_t& md)
 {
     if (md.image.segment_count == 0) return;
     const uint32_t last = md.image.segment_count - 1;
     const uint32_t end = md.segment_data[last] + md.segments[last].data_len - pos.offset;
-    if (end > pos.size || end < 0x20 + sizeof(esp_bootloader_desc_t)) return;
-    uint8_t* buf = (uint8_t*)heap_caps_malloc(end, MALLOC_CAP_SPIRAM);
+    const uint32_t len = md.image_len;  // includes the appended digest
+    if (len > pos.size || len < 32 || end > len - 32 ||
+        end < 0x20 + sizeof(esp_bootloader_desc_t)) {
+        return;
+    }
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
     if (buf == nullptr) return;
-    if (esp_flash_read(nullptr, buf, pos.offset, end) == ESP_OK) {
+    if (esp_flash_read(nullptr, buf, pos.offset, len) == ESP_OK) {
+        uint8_t digest[32];
+        size_t out_len = 0;
+        if (psa_hash_compute(PSA_ALG_SHA_256, buf, len - 32, digest, sizeof(digest), &out_len) ==
+                PSA_SUCCESS &&
+            out_len == sizeof(digest)) {
+            s_platform.sha_verified = memcmp(digest, buf + len - 32, sizeof(digest)) == 0;
+        }
         // The descriptor starts the first segment's data (image header 24 B +
         // segment header 8 B); check its magic before touching it.
         esp_bootloader_desc_t* d = (esp_bootloader_desc_t*)(buf + 0x20);
         if (d->magic_byte == ESP_BOOTLOADER_DESC_MAGIC_BYTE) {
             memset(d->date_time, 0, sizeof(d->date_time));
-            size_t out_len = 0;
+            out_len = 0;
             if (psa_hash_compute(PSA_ALG_SHA_256, buf, end, s_platform.code_sha256,
                                  sizeof(s_platform.code_sha256), &out_len) == PSA_SUCCESS &&
                 out_len == sizeof(s_platform.code_sha256)) {
@@ -143,6 +160,16 @@ const char* save_name(SaveState s)
         case SaveState::Saved:     return "saved";
         case SaveState::Failed:    return "failed";
         case SaveState::Uncertain: return "uncertain";
+    }
+    return "unknown";
+}
+
+const char* stored_name(Stored s)
+{
+    switch (s) {
+        case Stored::Saved:     return "saved";
+        case Stored::Uncertain: return "uncertain";
+        case Stored::Unknown:   return "unknown";
     }
     return "unknown";
 }
@@ -214,9 +241,9 @@ void compute_platform()
     esp_chip_info(&info);
     s_platform.chip_revision = info.revision;
 
-    // The flashed second-stage bootloader, identified by the SHA-256 appended
-    // to its image. esp_image_verify() recomputes the hash and checks it
-    // against the appended one, so "ok" means the identity is real.
+    // The flashed second-stage bootloader. esp_image_verify() checks the
+    // header, segments and checksum; the appended SHA-256 is checked by
+    // compute_bootloader_hashes() (IDF skips it for a non-secure bootloader).
     // Range: bootloader offset up to the partition table.
     const esp_partition_pos_t pos = {
         .offset = CONFIG_BOOTLOADER_OFFSET_IN_FLASH,
@@ -228,7 +255,7 @@ void compute_platform()
         memcpy(s_platform.bootloader_sha256, md.image_digest, sizeof(md.image_digest));
         s_platform.bootloader_len = md.image_len;
         s_platform.bootloader_ok = true;
-        compute_code_sha(pos, md);
+        compute_bootloader_hashes(pos, md);
     } else {
         s_platform.bootloader_err = (err == ESP_OK) ? ESP_ERR_NOT_SUPPORTED : err;
     }
@@ -344,6 +371,7 @@ extern "C" cJSON* boot_evidence_create_json(void)
             if (s_platform.bootloader_ok) {
                 cJSON_AddStringToObject(bl, "status", "ok");
                 add_hex_bytes(bl, "sha256", s_platform.bootloader_sha256, 32);
+                cJSON_AddBoolToObject(bl, "sha256_verified", s_platform.sha_verified);
                 cJSON_AddNumberToObject(bl, "image_len", s_platform.bootloader_len);
                 if (s_platform.code_sha_ok) {
                     add_hex_bytes(bl, "code_sha256", s_platform.code_sha256, 32);
@@ -353,6 +381,8 @@ extern "C" cJSON* boot_evidence_create_json(void)
             } else {
                 cJSON_AddStringToObject(bl, "status", "unknown");
                 cJSON_AddNullToObject(bl, "sha256");
+                cJSON_AddBoolToObject(bl, "sha256_verified", false);
+                cJSON_AddNullToObject(bl, "code_sha256");
                 add_err(bl, "error", s_platform.bootloader_err);
             }
             if (s_platform.bootloader_desc_ok) {
@@ -382,7 +412,9 @@ extern "C" cJSON* boot_evidence_create_json(void)
     }
 
     cJSON_AddStringToObject(root, "history", history_name(snap->history));
-    cJSON_AddNumberToObject(root, "history_resets", snap->state.history_resets);
+    // Whether `ring` and `pin` below are what flash holds (they only ever
+    // show confirmed history; see current.saved for this boot's record).
+    cJSON_AddStringToObject(root, "stored", stored_name(snap->stored));
 
     if (snap->has_current) {
         cJSON* cur = record_json(snap->current);
@@ -408,7 +440,7 @@ extern "C" cJSON* boot_evidence_create_json(void)
         const bool pinned = snap->state.pin_state != 0;
         cJSON_AddBoolToObject(pin, "pinned", pinned);
         cJSON_AddNumberToObject(pin, "hits", snap->state.pin_hits);
-        cJSON_AddStringToObject(pin, "saved", save_name(snap->pin_saved));
+        cJSON_AddStringToObject(pin, "saved", stored_name(snap->pin_stored));
         add_err(pin, "error", snap->pin_err);
         cJSON* recs = cJSON_AddArrayToObject(pin, "records");
         if (recs != nullptr && pinned) {
@@ -437,7 +469,8 @@ extern "C" void boot_evidence_add_current(cJSON* parent, const char* key)
     }
 }
 
-extern "C" esp_err_t boot_evidence_clear_pin(void)
+extern "C" int boot_evidence_brownout_clear(esp_err_t counters_err, char* buf, size_t n)
 {
-    return clear_pin();
+    const ClearResult res = clear_pin();
+    return format_clear_response(counters_err, res, buf, n);
 }

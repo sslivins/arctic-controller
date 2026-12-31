@@ -4927,7 +4927,7 @@ paths:
       - sessionCookie: []
       responses:
         '200':
-          description: Brownout statistics and the pinned boot evidence cleared
+          description: The counters and the pinned boot evidence are clear on flash
           content:
             application/json:
               schema:
@@ -4935,18 +4935,26 @@ paths:
                 properties:
                   success:
                     type: boolean
-                    example: true
                   counters_cleared:
                     type: boolean
-                    example: true
+                    description: The zeroed counters were saved to NVS (they are always cleared in RAM).
                   pin_cleared:
                     type: boolean
-                    example: true
+                    description: No pinned pair is on flash (`pin` is cleared or already_empty).
+                  pin:
+                    type: string
+                    enum: [cleared, already_empty, unavailable, failed, uncertain]
+                    description: >-
+                      `already_empty`: no pin was stored, nothing was written.
+                      `unavailable`: the history could not be read at boot, so
+                      it is not rewritten. `failed`: nothing was written.
+                      `uncertain`: the write failed; flash holds the old or the
+                      cleared pin (see pin.saved in GET /api/boot-evidence).
         '500':
           description: >-
-            The counters were cleared but clearing the pinned boot evidence
-            could not be saved. The pin is still reported as before; what is on
-            flash may be uncertain (see pin.saved in GET /api/boot-evidence).
+            The counters were cleared in RAM (the badge is dismissed either
+            way), but the zeroed counters could not be saved or the pin could
+            not be cleared on flash. The fields say which.
           content:
             application/json:
               schema:
@@ -4954,13 +4962,24 @@ paths:
                 properties:
                   success:
                     type: boolean
-                    example: false
                   counters_cleared:
                     type: boolean
+                    description: The zeroed counters were saved to NVS (they are always cleared in RAM).
                   pin_cleared:
                     type: boolean
+                    description: No pinned pair is on flash (`pin` is cleared or already_empty).
+                  pin:
+                    type: string
+                    enum: [cleared, already_empty, unavailable, failed, uncertain]
+                    description: >-
+                      `already_empty`: no pin was stored, nothing was written.
+                      `unavailable`: the history could not be read at boot, so
+                      it is not rewritten. `failed`: nothing was written.
+                      `uncertain`: the write failed; flash holds the old or the
+                      cleared pin (see pin.saved in GET /api/boot-evidence).
                   error:
                     type: string
+
         '401':
           description: API key required
           content:
@@ -4996,7 +5015,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [marker_magic, marker_write_enabled, platform, history, current, ring, pin]
+                required: [marker_magic, marker_write_enabled, platform, history, stored, current, ring, pin]
                 properties:
                   marker_magic:
                     type: string
@@ -5026,7 +5045,16 @@ paths:
                           sha256:
                             type: string
                             nullable: true
-                            description: SHA-256 appended to the flashed bootloader image (recomputed and checked at boot).
+                            description: >-
+                              SHA-256 appended to the flashed bootloader image,
+                              as read from flash. IDF does not check it for a
+                              bootloader without Secure Boot; see
+                              sha256_verified. Null when status is unknown.
+                          sha256_verified:
+                            type: boolean
+                            description: >-
+                              The firmware recomputed the SHA-256 of the image
+                              bytes before the appended digest and it matched.
                           code_sha256:
                             type: string
                             nullable: true
@@ -5034,7 +5062,10 @@ paths:
                               SHA-256 of the image up to the end of its last
                               segment with the descriptor's build date/time
                               zeroed: equal for bootloaders built from the same
-                              code at different times.
+                              code at different times. This is the identity to
+                              compare between units. Null when status is
+                              unknown, or the image could not be read or has no
+                              bootloader descriptor.
                           build_date:
                             type: string
                             nullable: true
@@ -5073,8 +5104,15 @@ paths:
                       State of the stored history at boot. `unavailable` means
                       it could not be read and was left untouched; `invalid`
                       means it failed validation and a fresh one was started.
-                  history_resets:
-                    type: integer
+                  stored:
+                    type: string
+                    enum: [saved, uncertain, unknown]
+                    description: >-
+                      Whether `ring` and `pin` are what flash holds. They only
+                      ever show confirmed history. `uncertain`: a later write
+                      failed, so flash holds this or a newer attempted history
+                      (this boot's record, see current.saved). `unknown`: the
+                      history could not be read (`history: unavailable`).
                   current:
                     nullable: true
                     allOf:
@@ -5102,10 +5140,15 @@ paths:
                         description: Eligible pairs seen after the pinned one.
                       saved:
                         type: string
-                        enum: [pending, saved, failed, uncertain]
+                        enum: [saved, uncertain, unknown]
+                        description: >-
+                          Whether this pin is what flash holds: `saved` also
+                          when a write failed but every possible flash state
+                          has this same pin.
                       error:
                         type: string
                         nullable: true
+                        description: Error of the last failed pin write this boot.
                       records:
                         type: array
                         description: Empty, or [armed predecessor, candidate boot].

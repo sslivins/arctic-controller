@@ -9062,7 +9062,8 @@ static esp_err_t brownout_clear_handler(httpd_req_t* req)
     }
     set_json_content_type(req);
     
-    boot_stats_clear();
+    // RAM counters clear even if saving them fails; the response says which.
+    const esp_err_t counters_err = boot_stats_clear();
     // Also clear the brownout notification badge so acknowledging the counter
     // from the web/API dismisses the bell everywhere.
     bsp_display_lock(0);
@@ -9070,18 +9071,10 @@ static esp_err_t brownout_clear_handler(httpd_req_t* req)
     bsp_display_unlock();
     // The pinned boot-evidence pair (#459) is cleared here only, never by the
     // panel's badge acknowledgement (which calls boot_stats_clear() alone).
-    const esp_err_t pin_err = boot_evidence_clear_pin();
-    if (pin_err != ESP_OK) {
-        char body[160];
-        snprintf(body, sizeof(body),
-                 "{\"success\":false,\"counters_cleared\":true,\"pin_cleared\":false,"
-                 "\"error\":\"Could not clear the saved boot evidence (%s)\"}",
-                 esp_err_to_name(pin_err));
-        httpd_resp_set_status(req, "500 Internal Server Error");
-        httpd_resp_sendstr(req, body);
-        return ESP_OK;
-    }
-    httpd_resp_sendstr(req, "{\"success\":true,\"counters_cleared\":true,\"pin_cleared\":true}");
+    char body[320];
+    const int status = boot_evidence_brownout_clear(counters_err, body, sizeof(body));
+    if (status != 200) httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_sendstr(req, body);
     return ESP_OK;
 }
 

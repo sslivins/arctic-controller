@@ -3781,13 +3781,18 @@ struct HwResetArgs {
     uint32_t marker;
 };
 
-static HwResetArgs s_hw_reset_args;
+// One reset in flight: set when a request is accepted, never cleared on
+// success (the device resets). Each task gets its own copy of the arguments,
+// so a later request can't change what an accepted one does.
+static portMUX_TYPE s_hw_reset_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_hw_reset_in_flight = false;
 
-static void hw_reset_task(void*)
+static void hw_reset_task(void* arg)
 {
+    const HwResetArgs a = *static_cast<const HwResetArgs*>(arg);
+    free(arg);
     // Let the 202 reach the client.
     vTaskDelay(pdMS_TO_TICKS(400));
-    const HwResetArgs a = s_hw_reset_args;
     if (a.set_marker) boot_evidence_write_marker(a.marker);
     ESP_LOGW(TAG, "test: hw-reset kind=%d marker=0x%08lx", (int)a.kind,
              (unsigned long)boot_evidence_read_marker());
@@ -3835,8 +3840,21 @@ static void hw_reset_task(void*)
     }
 }
 
+// Destructive: unlike most test endpoints this one needs the API key.
+static bool hw_reset_authorized(httpd_req_t* req)
+{
+    if (auth_mgr_credentials_change_required()) return false;
+    char key[AUTH_API_KEY_LEN + 1] = {0};
+    if (httpd_req_get_hdr_value_str(req, "X-API-Key", key, sizeof(key)) != ESP_OK) return false;
+    return auth_mgr_validate_api_key(key);
+}
+
 static esp_err_t hw_reset_post_handler(httpd_req_t* req)
 {
+    if (!hw_reset_authorized(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
     CHECK_SESSION_LOCK(req);
     cJSON* body = nullptr;
     if (!read_small_json(req, &body) || !body) {
@@ -3879,8 +3897,23 @@ static esp_err_t hw_reset_post_handler(httpd_req_t* req)
                         "marker keep, clear or hex");
         return ESP_OK;
     }
-    s_hw_reset_args = a;
-    if (xTaskCreatePinnedToCore(hw_reset_task, "hw_reset", 3072, NULL, 20, NULL, 0) != pdPASS) {
+    bool busy;
+    portENTER_CRITICAL(&s_hw_reset_mux);
+    busy = s_hw_reset_in_flight;
+    s_hw_reset_in_flight = true;
+    portEXIT_CRITICAL(&s_hw_reset_mux);
+    if (busy) {
+        send_json_error(req, "409 Conflict", "A reset is already scheduled");
+        return ESP_OK;
+    }
+    HwResetArgs* args = static_cast<HwResetArgs*>(malloc(sizeof(HwResetArgs)));
+    if (args != nullptr) *args = a;
+    if (args == nullptr ||
+        xTaskCreatePinnedToCore(hw_reset_task, "hw_reset", 3072, args, 20, NULL, 0) != pdPASS) {
+        free(args);
+        portENTER_CRITICAL(&s_hw_reset_mux);
+        s_hw_reset_in_flight = false;
+        portEXIT_CRITICAL(&s_hw_reset_mux);
         send_json_error(req, "503 Service Unavailable", "Cannot start the reset task");
         return ESP_OK;
     }

@@ -87,12 +87,18 @@ enum class SaveState : uint8_t {
     Uncertain,  // the write itself failed; what is on flash is unknown
 };
 
+// Whether data shown from a Snapshot is what flash holds.
+enum class Stored : uint8_t {
+    Saved,      // confirmed: loaded from flash or written successfully
+    Uncertain,  // a later write failed; flash holds this or that newer attempt
+    Unknown,    // the history could not be read
+};
+
 struct State {
     uint8_t ring_len = 0;   // number of valid ring entries (== kRingSize when full)
     uint8_t head = 0;       // index the next record is written to (< kRingSize)
     uint8_t pin_state = 0;  // 0 none, 1 pinned
     uint16_t pin_hits = 0;  // eligible pairs seen after the pinned one
-    uint16_t history_resets = 0;  // times an invalid stored history was discarded
     uint32_t next_seq = 1;
     BootRecord ring[kRingSize];
     BootRecord pin[kPinSize];  // [0] armed predecessor, [1] the candidate boot
@@ -100,13 +106,30 @@ struct State {
 
 struct Snapshot {
     History history = History::Empty;
-    SaveState current_saved = SaveState::Pending;
-    esp_err_t current_err = ESP_OK;
-    SaveState pin_saved = SaveState::Pending;  // last pin change (boot or clear)
-    esp_err_t pin_err = ESP_OK;
     bool has_current = false;
     BootRecord current;
+    SaveState current_saved = SaveState::Pending;  // is `current` on flash
+    esp_err_t current_err = ESP_OK;
+    // `state` is the last history confirmed on flash, never an unconfirmed
+    // attempt; `stored` and `pin_stored` say whether flash may differ.
+    Stored stored = Stored::Unknown;
+    Stored pin_stored = Stored::Unknown;
+    esp_err_t pin_err = ESP_OK;  // error of the last failed pin write this boot
     State state;  // ring in storage order; use ring_at() for oldest-first
+};
+
+// Outcome of clear_pin().
+enum class ClearPin : uint8_t {
+    Cleared,       // the cleared pin was saved
+    AlreadyEmpty,  // no pin on flash: nothing written
+    Unavailable,   // the history could not be read: nothing written
+    Failed,        // nothing written (NVS open failed); pin unchanged
+    Uncertain,     // the write failed; flash holds the old or the cleared pin
+};
+
+struct ClearResult {
+    ClearPin pin = ClearPin::Failed;
+    esp_err_t err = ESP_OK;
 };
 
 // --- Pure helpers (no NVS) ---------------------------------------------------
@@ -143,9 +166,16 @@ void store_boot(const BootRecord& rec);
 void snapshot(Snapshot* out);
 
 // Clear the pinned pair (only POST /api/brownout/clear calls this). The ring
-// is kept. Returns ESP_OK when the cleared state is durably saved; otherwise
-// the RAM pin is left as it was and pin_saved reports Failed or Uncertain.
-esp_err_t clear_pin();
+// is kept. A pin known to be absent is not rewritten. On Cleared the boot's
+// own record is on flash too (the write carries the whole history).
+ClearResult clear_pin();
+
+// Body and HTTP status for POST /api/brownout/clear. `counters_err` is
+// boot_stats_clear()'s result. 200 only when both the counters and the pin
+// are known clear on flash; otherwise 500 with what did and didn't clear.
+int format_clear_response(esp_err_t counters_err, const ClearResult& pin, char* buf, size_t n);
+
+const char* clear_pin_name(ClearPin p);
 
 // Host tests only: forget all RAM state.
 void reset_for_test();

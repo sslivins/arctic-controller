@@ -21,23 +21,28 @@ const char* TAG = "boot_evidence";
 
 constexpr const char* kNamespace = "boot_stats";
 constexpr const char* kBlobKey = "boot_ring";
-// Times an invalid stored history was discarded. Kept outside the blob so a
-// corrupt blob can never feed it.
-constexpr const char* kResetsKey = "bev_resets";
 
 static_assert(kBlobSize == 576, "boot evidence blob size is part of the stored format");
 
-// RAM lock: guards `g` only, never held across flash I/O or JSON building.
-// Write lock: serializes every NVS write of the blob, so an older write can't
-// land after a newer one.
+// RAM lock: guards `g` and the private attempt state only, never held across
+// flash I/O or JSON building. Write lock: serializes every NVS write of the
+// blob, so an older write can't land after a newer one. Static storage:
+// creation can't fail, so an observation-only feature can't stop a boot.
 struct Locks {
+    StaticSemaphore_t ram_buf;
+    StaticSemaphore_t write_buf;
     SemaphoreHandle_t ram;
     SemaphoreHandle_t write;
+    Locks()
+    {
+        ram = xSemaphoreCreateMutexStatic(&ram_buf);
+        write = xSemaphoreCreateMutexStatic(&write_buf);
+    }
 };
 
 Locks& locks()
 {
-    static Locks l = {xSemaphoreCreateMutex(), xSemaphoreCreateMutex()};
+    static Locks l;
     return l;
 }
 
@@ -49,7 +54,13 @@ struct Guard {
     Guard& operator=(const Guard&) = delete;
 };
 
+// Published view (confirmed history only) ...
 Snapshot g;
+// ... and the newest history this boot tried to write. Equal to g.state when
+// g.stored == Saved. Never published; it is the base for the next write so a
+// clear can't drop this boot's record.
+State g_attempt;
+bool g_readable = false;  // the history was read (or is new): writes allowed
 
 void put16(uint8_t* p, uint16_t v)
 {
@@ -131,8 +142,34 @@ bool accepted_ota(const BootRecord& r)
            (r.ota_state == kOtaValid || r.ota_state == kOtaUndefined);
 }
 
+bool same_pin(const State& a, const State& b)
+{
+    if (a.pin_state != b.pin_state || a.pin_hits != b.pin_hits) return false;
+    if (a.pin_state == 0) return true;
+    uint8_t ra[kRecordSize], rb[kRecordSize];
+    for (int i = 0; i < kPinSize; ++i) {
+        encode_record(a.pin[i], ra);
+        encode_record(b.pin[i], rb);
+        if (memcmp(ra, rb, kRecordSize) != 0) return false;
+    }
+    return true;
+}
+
+// Under the RAM lock: derive pin_stored from g and g_attempt. The pin is
+// certain even after a failed write when both candidates agree on it.
+void update_pin_stored()
+{
+    if (!g_readable) {
+        g.pin_stored = Stored::Unknown;
+    } else if (g.stored == Stored::Saved || same_pin(g.state, g_attempt)) {
+        g.pin_stored = Stored::Saved;
+    } else {
+        g.pin_stored = Stored::Uncertain;
+    }
+}
+
 // Write the blob under the write lock. Reports Failed when nothing was
-// written and Uncertain when the write itself failed.
+// written and Uncertain when the write itself (set_blob or commit) failed.
 SaveState save_blob(const uint8_t* blob, esp_err_t* err_out)
 {
     nvs_handle_t h;
@@ -146,15 +183,6 @@ SaveState save_blob(const uint8_t* blob, esp_err_t* err_out)
     nvs_close(h);
     *err_out = err;
     return err == ESP_OK ? SaveState::Saved : SaveState::Uncertain;
-}
-
-uint16_t bump_resets(nvs_handle_t h)
-{
-    uint32_t n = 0;
-    nvs_get_u32(h, kResetsKey, &n);
-    if (n < 0xFFFF) ++n;
-    nvs_set_u32(h, kResetsKey, n);  // committed together with the blob
-    return (uint16_t)n;
 }
 
 }  // namespace
@@ -205,7 +233,7 @@ bool append(State& st, BootRecord rec, BootRecord* stored)
 
 // Header (16 bytes, little-endian):
 //   0 ver | 1 rec_size | 2 ring_len | 3 head | 4 pin_state | 5 reserved (0)
-//   6 pin_hits u16 | 8 history_resets u16 | 10 next_seq u32 | 14 crc16 u16
+//   6 pin_hits u16 | 8 reserved u16 (0, ignored) | 10 next_seq u32 | 14 crc16 u16
 // Then kRingSize ring records (storage order) and kPinSize pin records.
 void encode(const State& st, uint8_t out[kBlobSize])
 {
@@ -216,7 +244,6 @@ void encode(const State& st, uint8_t out[kBlobSize])
     out[3] = st.head;
     out[4] = st.pin_state;
     put16(out + 6, st.pin_hits);
-    put16(out + 8, st.history_resets);
     put32(out + 10, st.next_seq);
     uint8_t* p = out + kHeaderSize;
     for (int i = 0; i < kRingSize; ++i, p += kRecordSize) encode_record(st.ring[i], p);
@@ -240,7 +267,6 @@ bool decode(const uint8_t* buf, size_t len, State* out)
     st.head = head;
     st.pin_state = pin_state;
     st.pin_hits = get16(buf + 6);
-    st.history_resets = get16(buf + 8);
     st.next_seq = get32(buf + 10);
     const uint8_t* p = buf + kHeaderSize;
     for (int i = 0; i < kRingSize; ++i, p += kRecordSize) decode_record(p, &st.ring[i]);
@@ -257,27 +283,32 @@ void store_boot(const BootRecord& rec)
     State st;
     static uint8_t blob[kBlobSize];  // boot-time only, under the write lock
 
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(kNamespace, NVS_READWRITE, &h);
-    if (err != ESP_OK) {
+    auto unavailable = [&](esp_err_t e) {
         Guard r(locks().ram);
         g.history = History::Unavailable;
         g.current = rec;
         g.has_current = true;
         g.current_saved = SaveState::Failed;
-        g.current_err = err;
+        g.current_err = e;
+        g.stored = Stored::Unknown;
+        g.state = State();
+        g_attempt = State();
+        g_readable = false;
+        update_pin_stored();
+    };
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(kNamespace, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
         ESP_LOGW(TAG, "nvs_open failed (%s); boot evidence not saved", esp_err_to_name(err));
+        unavailable(err);
         return;
     }
 
     size_t len = kBlobSize;
     err = nvs_get_blob(h, kBlobKey, blob, &len);
     if (err == ESP_OK) {
-        if (decode(blob, len, &st)) {
-            history = History::Ok;
-        } else {
-            history = History::Invalid;
-        }
+        history = decode(blob, len, &st) ? History::Ok : History::Invalid;
     } else if (err == ESP_ERR_NVS_NOT_FOUND) {
         history = History::Empty;
     } else if (err == ESP_ERR_NVS_INVALID_LENGTH) {
@@ -285,22 +316,17 @@ void store_boot(const BootRecord& rec)
     } else {
         // Can't read it: keep RAM-only so a transient error can't wipe it.
         nvs_close(h);
-        Guard r(locks().ram);
-        g.history = History::Unavailable;
-        g.current = rec;
-        g.has_current = true;
-        g.current_saved = SaveState::Failed;
-        g.current_err = err;
         ESP_LOGW(TAG, "history unreadable (%s); boot evidence not saved", esp_err_to_name(err));
+        unavailable(err);
         return;
     }
-
     if (history == History::Invalid) {
         st = State();
-        st.history_resets = bump_resets(h);
-        ESP_LOGW(TAG, "stored boot evidence invalid; starting a fresh history (%u)",
-                 (unsigned)st.history_resets);
+        ESP_LOGW(TAG, "stored boot evidence invalid; starting a fresh history");
     }
+    // What flash holds now, as far as a reader is concerned: the loaded
+    // history, or none (an invalid blob is discarded at the next load anyway).
+    const State loaded = st;
 
     BootRecord stored;
     const bool pin_changed = append(st, rec, &stored);
@@ -319,12 +345,18 @@ void store_boot(const BootRecord& rec)
     g.has_current = true;
     g.current_saved = saved;
     g.current_err = err;
-    if (pin_changed) {
-        g.pin_saved = saved;
-        g.pin_err = err;
+    g_readable = true;
+    g_attempt = st;
+    if (saved == SaveState::Saved) {
+        g.state = st;
+        g.stored = Stored::Saved;
+    } else {
+        // Publish only what is confirmed; flash holds `loaded` or `st`.
+        g.state = loaded;
+        g.stored = Stored::Uncertain;
+        if (pin_changed) g.pin_err = err;
     }
-    // RAM mirrors what was attempted; current_saved says whether it is durable.
-    g.state = st;
+    update_pin_stored();
 }
 
 void snapshot(Snapshot* out)
@@ -333,18 +365,23 @@ void snapshot(Snapshot* out)
     *out = g;
 }
 
-esp_err_t clear_pin()
+ClearResult clear_pin()
 {
     Guard w(locks().write);
+    ClearResult res;
     State st;
     {
         Guard r(locks().ram);
-        if (g.history == History::Unavailable) {
-            g.pin_saved = SaveState::Failed;
-            g.pin_err = ESP_ERR_INVALID_STATE;
-            return ESP_ERR_INVALID_STATE;  // no trusted history to rewrite
+        if (!g_readable) {
+            res.pin = ClearPin::Unavailable;  // no trusted history to rewrite
+            res.err = ESP_ERR_INVALID_STATE;
+            return res;
         }
-        st = g.state;
+        if (g.state.pin_state == 0 && g_attempt.pin_state == 0) {
+            res.pin = ClearPin::AlreadyEmpty;  // neither possible flash state has one
+            return res;
+        }
+        st = g_attempt;  // includes this boot's record even if its save failed
     }
     st.pin_state = 0;
     st.pin_hits = 0;
@@ -355,23 +392,76 @@ esp_err_t clear_pin()
     encode(st, blob);
     esp_err_t err = ESP_OK;
     const SaveState saved = save_blob(blob, &err);
+    res.err = err;
 
     Guard r(locks().ram);
-    g.pin_saved = saved;
-    g.pin_err = err;
     if (saved == SaveState::Saved) {
-        g.state.pin_state = 0;
-        g.state.pin_hits = 0;
-        g.state.pin[0] = BootRecord();
-        g.state.pin[1] = BootRecord();
+        res.pin = ClearPin::Cleared;
+        g_attempt = st;
+        g.state = st;
+        g.stored = Stored::Saved;
+        g.pin_err = ESP_OK;
+        // The write carried this boot's record as well.
+        if (g.has_current && g.current_saved == SaveState::Uncertain) {
+            g.current_saved = SaveState::Saved;
+            g.current_err = ESP_OK;
+        }
+    } else if (saved == SaveState::Uncertain) {
+        res.pin = ClearPin::Uncertain;
+        g_attempt = st;  // flash holds g.state, the previous attempt, or st
+        g.stored = Stored::Uncertain;
+        g.pin_err = err;
+    } else {
+        res.pin = ClearPin::Failed;  // nothing written: flash unchanged
+        g.pin_err = err;
     }
-    return err;
+    update_pin_stored();
+    return res;
+}
+
+const char* clear_pin_name(ClearPin p)
+{
+    switch (p) {
+        case ClearPin::Cleared:      return "cleared";
+        case ClearPin::AlreadyEmpty: return "already_empty";
+        case ClearPin::Unavailable:  return "unavailable";
+        case ClearPin::Failed:       return "failed";
+        case ClearPin::Uncertain:    return "uncertain";
+    }
+    return "unknown";
+}
+
+int format_clear_response(esp_err_t counters_err, const ClearResult& pin, char* buf, size_t n)
+{
+    const bool counters_ok = counters_err == ESP_OK;
+    const bool pin_ok = pin.pin == ClearPin::Cleared || pin.pin == ClearPin::AlreadyEmpty;
+    int w = snprintf(buf, n, "{\"success\":%s,\"counters_cleared\":%s,\"pin_cleared\":%s,\"pin\":\"%s\"",
+                     (counters_ok && pin_ok) ? "true" : "false", counters_ok ? "true" : "false",
+                     pin_ok ? "true" : "false", clear_pin_name(pin.pin));
+    if (!counters_ok || !pin_ok) {
+        char msg[160];
+        msg[0] = '\0';
+        if (!counters_ok) {
+            snprintf(msg, sizeof(msg), "Could not save the cleared counters (%s)",
+                     esp_err_to_name(counters_err));
+        }
+        if (!pin_ok) {
+            const size_t used = strlen(msg);
+            snprintf(msg + used, sizeof(msg) - used, "%sCould not clear the saved boot evidence (%s)",
+                     used ? "; " : "", esp_err_to_name(pin.err));
+        }
+        if (w > 0 && (size_t)w < n) w += snprintf(buf + w, n - w, ",\"error\":\"%s\"", msg);
+    }
+    if (w > 0 && (size_t)w < n) snprintf(buf + w, n - w, "}");
+    return (counters_ok && pin_ok) ? 200 : 500;
 }
 
 void reset_for_test()
 {
     Guard r(locks().ram);
     g = Snapshot();
+    g_attempt = State();
+    g_readable = false;
 }
 
 }  // namespace boot_evidence

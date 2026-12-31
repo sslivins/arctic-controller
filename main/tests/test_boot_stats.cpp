@@ -436,11 +436,27 @@ void clear_zeroes_both_counters_in_flash() {
     boot_stats_init(ESP_RST_BROWNOUT, 0);
     CHECK_EQ_INT(boot_stats_brownout_count(), 7);
 
-    boot_stats_clear();
+    CHECK(boot_stats_clear() == ESP_OK);
     CHECK_EQ_INT(boot_stats_brownout_count(), 0);
     CHECK_EQ_INT(boot_stats_panic_streak(), 0);
     CHECK_EQ_INT(stored(KEY_BROWNOUT), 0);
     CHECK_EQ_INT(stored(KEY_STREAK), 0);
+}
+
+// The acknowledgement still clears RAM when flash can't be written, but says
+// so: POST /api/brownout/clear reports counters_cleared from this (#459).
+void clear_reports_a_failed_save() {
+    const nvs_fake::Op ops[] = {nvs_fake::Op::Open, nvs_fake::Op::SetU32,
+                                nvs_fake::Op::Commit};
+    previously(6, 2);
+    boot_stats_init(ESP_RST_BROWNOUT, 0);  // single-shot per process
+    for (nvs_fake::Op op : ops) {
+        nvs_fake::fail_next(op, ESP_ERR_NVS_NOT_ENOUGH_SPACE);
+        CHECK(boot_stats_clear() == ESP_ERR_NVS_NOT_ENOUGH_SPACE);
+        nvs_fake::clear_failures();
+        CHECK_EQ_INT(boot_stats_brownout_count(), 0);
+        CHECK_EQ_INT(boot_stats_panic_streak(), 0);
+    }
 }
 
 // ------------------------------------------------------------------------
@@ -526,6 +542,7 @@ int main() {
     } while (0)
 
     SCENARIO("a blank device starts clean", a_blank_device_starts_clean);
+    SCENARIO("clear reports a failed save", clear_reports_a_failed_save);
     SCENARIO("a clean boot writes nothing", a_clean_boot_writes_nothing);
 
     SCENARIO("a brownout is counted and persisted",
