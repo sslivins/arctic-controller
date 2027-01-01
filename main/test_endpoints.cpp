@@ -3724,6 +3724,51 @@ static esp_err_t httpd_stall_post_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// POST /api/test/heap-window?action=start|stop - the lowest free heap over a
+// window, for load tests (#466). start begins IDF's local-minimum monitor (a
+// second start restarts the window); stop reports the window's minimum,
+// current free and largest block of internal RAM, then ends the monitor.
+// stop without start answers 409. The 30 s net_diag snapshots can miss a
+// short dip; this can't.
+static esp_err_t heap_window_post_handler(httpd_req_t* req)
+{
+    CHECK_SESSION_LOCK(req);
+    char query[24] = {0};
+    char action[8] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "action", action, sizeof(action)) != ESP_OK ||
+        (strcmp(action, "start") != 0 && strcmp(action, "stop") != 0)) {
+        send_json_error(req, "400 Bad Request", "action must be start or stop");
+        return ESP_OK;
+    }
+    const bool start = strcmp(action, "start") == 0;
+    size_t window_min = 0;
+    if (start) {
+        heap_caps_monitor_local_minimum_free_size_start();
+    } else {
+        // While the monitor runs, the minimum is the window's own.
+        window_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+        if (heap_caps_monitor_local_minimum_free_size_stop() != ESP_OK) {
+            send_json_error(req, "409 Conflict", "no heap window is running");
+            return ESP_OK;
+        }
+    }
+    char body[128];
+    if (start) {
+        snprintf(body, sizeof(body), "{\"window\":\"started\",\"internal_free\":%u}",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    } else {
+        snprintf(body, sizeof(body),
+                 "{\"window\":\"stopped\",\"internal_min\":%u,\"internal_free\":%u,"
+                 "\"internal_largest\":%u}",
+                 (unsigned)window_min, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    }
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, body);
+    return ESP_OK;
+}
+
 static void ui_stall_task(void* arg)
 {
     const int ms = (int)(intptr_t)arg;
@@ -4534,6 +4579,14 @@ void test_endpoints_register(httpd_handle_t server)
         .user_ctx = NULL
     };
     reg_test_uri(server, &httpd_stall_uri);
+
+    httpd_uri_t heap_window_uri = {
+        .uri = "/api/test/heap-window",
+        .method = HTTP_POST,
+        .handler = heap_window_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &heap_window_uri);
 
     httpd_uri_t ui_stall_uri = {
         .uri = "/api/test/ui-stall",
