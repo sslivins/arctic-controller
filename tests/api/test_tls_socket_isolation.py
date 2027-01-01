@@ -17,29 +17,45 @@ checks that every connection only ever sees its own bytes:
     handshake on the server, the path under test.
   - health churn on port 80 (both modes) and on 443 (HTTPS mode): a fresh
     connection per GET /api/health; the answer must be 200 with the health
-    JSON and exactly Content-Length bytes. A TLS record-layer error on 443 is
-    another connection's data; a response cut off part-way means the server
-    closed a socket that wasn't done.
-Failures without a wrong byte are split in two. A reset, or a close before
-the first response byte, comes from the device's own TCP stack closing the
-socket: that's what the stray close() does (stock v6.1 produced several per
-run on .134; the fix produced none in thousands of connections), so at most
-MAX_SERVER_CLOSES are allowed over the whole run. Timeouts and unreachable
-errors are what a Wi-Fi glitch looks like: allowed up to 2% per listener,
-since they aren't what this test is about. Each listener needs a minimum of
-successes (fewer on 443, where every connection is a full TLS handshake).
+    JSON, exactly Content-Length bytes, and nothing after it. A TLS
+    record-layer error on 443 is another connection's data.
+What counts as what:
+  - Violation (fails the test): any wrong byte; a response cut off, reset or
+    timed out after its first byte; bytes after a complete response; the
+    alert followed by a timeout or a reset instead of EOF.
+  - Device close (at most MAX_SERVER_CLOSES over the whole run): a reset or a
+    close before the first response byte. That is what the stray close()
+    does (stock v6.1 produced 3-23 per run on .134; the fix produced none in
+    thousands of connections).
+  - Timeouts and unreachable errors before the first byte: what a Wi-Fi
+    glitch looks like, allowed up to 2% per listener.
+Each listener needs a minimum of successes (fewer on 443, where every
+connection is a full TLS handshake).
 
-Bench safety: one 29 s budget covers name resolution through the recovery
-check, every socket operation is bounded by it, connection starts are paced
-(40/s, burst 4; asserted), and every socket and thread is cleaned up even if
-a worker fails (tests/api/tls_isolation_load.py, self-tested off-device by
-test_tls_isolation_load_selftest.py). The internal-heap minimum over the load
-comes from /api/test/heap-window, read before and after the load only.
+Bench safety (tests/api/tls_isolation_load.py, self-tested off-device by
+test_tls_isolation_load_selftest.py). PLAN fixes the phases, 29 s in all:
+  preflight  2 s   name resolution (on a helper thread, abandoned if late),
+                   the test-firmware check and the heap-window start
+  load      16 s   the workers
+  recovery  10 s   counted from the moment the load stops: draining the load
+                   (in-flight operations end within 3 s, then every thread is
+                   joined), stopping the heap window, and checking that every
+                   listener still answers
+  reserve    1 s   final cleanup: stop the heap window if recovery couldn't
+Every connection in every phase goes through one gate: 40 starts/s with a
+burst of 4, and never more than 44 in any rolling second (asserted on the
+logged connect() calls). The internal-heap minimum over the load comes from
+/api/test/heap-window (IDF's local-minimum monitor), started in preflight and
+always stopped in recovery or the reserve.
+
+When it runs: always in CI (GITHUB_ACTIONS), where the API job runs it in
+HTTPS mode and .github/scripts/check_test_floor.py requires it to have
+passed; elsewhere only with ARCTIC_TLS_ISOLATION_STRESS=1, since it loads
+the device. When it runs, a failed preflight is a failure, not a skip.
 """
 
 import json
 import os
-import socket
 from urllib.parse import urlsplit
 
 import pytest
@@ -47,19 +63,22 @@ import pytest
 from tls_isolation_load import (
     BURST,
     RATE_PER_S,
-    Budget,
     BudgetExpired,
-    LoadRun,
+    PhasePlan,
+    PhasedRun,
+    Stopped,
     alert_probe,
     check_health,
     health_churn,
     http_get,
-    read_http_response,
+    http_request,
     insecure_tls,
+    resolve,
 )
 
+PLAN = PhasePlan(preflight_s=2.0, load_s=16.0, recovery_s=10.0, reserve_s=1.0)
 TOTAL_BUDGET_S = 29.0
-LOAD_S = 16.0
+MAX_STARTS_PER_S = 44
 MIN_OK_PER_LISTENER = 50
 MIN_OK_TLS_CHURN = 20
 MAX_TRANSPORT_SHARE = 0.02
@@ -72,6 +91,16 @@ HA_PORT = 8443
 
 ARCTIC_URL = os.environ.get("ARCTIC_URL")
 API_KEY = os.environ.get("ARCTIC_API_KEY")
+IN_CI = os.environ.get("GITHUB_ACTIONS") == "true"
+STRESS = os.environ.get("ARCTIC_TLS_ISOLATION_STRESS") == "1"
+
+NET_ERRORS = (OSError, ValueError, BudgetExpired, Stopped)
+
+
+@pytest.mark.hostside
+def test_plan_adds_up():
+    assert PLAN.total_s == TOTAL_BUDGET_S
+    assert MAX_STARTS_PER_S == BURST + RATE_PER_S
 
 
 def _base():
@@ -80,37 +109,84 @@ def _base():
     return parts.hostname, parts.port or (443 if https else 80), https
 
 
-def _get(run, ip, host, port, https, path, key=None):
-    return http_get(run, (ip, port), host, path, insecure_tls() if https else None, key)
+class HeapWindow:
+    """/api/test/heap-window, started in preflight and always stopped.
+    state: off, started, ambiguous (a start that may have taken effect),
+    stopped, or incomplete (firmware without the endpoint)."""
 
+    def __init__(self, ip, host, port, https):
+        self.target = (ip, port)
+        self.host = host
+        self.tls = insecure_tls() if https else None
+        self.state = "off"
+        self.result = None
+        self.problem = None
 
-def _post_heap_window(run, ip, host, port, https, action):
-    """POST /api/test/heap-window; (status, body)."""
-    sock = run.connect((ip, port), insecure_tls() if https else None)
-    try:
-        req = (f"POST /api/test/heap-window?action={action} HTTP/1.1\r\nHost: {host}\r\n"
-               "Connection: close\r\nContent-Length: 0\r\n\r\n")
-        run.send(sock, req.encode())
-        status, _, body = read_http_response(run, sock)
-        return status, body
-    finally:
-        run.release(sock)
+    def _post(self, run, action):
+        return http_request(run, self.target, self.host, "POST",
+                            f"/api/test/heap-window?action={action}", self.tls, API_KEY)
+
+    def start(self, run):
+        self.state = "ambiguous"
+        try:
+            status, _, body = self._post(run, "start")
+        except NET_ERRORS as exc:
+            return f"heap-window start failed: {type(exc).__name__}: {exc}"
+        if status == 200:
+            self.state = "started"
+            return None
+        if status == 404 and not IN_CI:
+            # Firmware without the endpoint (the stock build in a red run).
+            self.state = "incomplete"
+            self.result = "incomplete: firmware has no /api/test/heap-window"
+            return None
+        return f"heap-window start answered {status}"
+
+    @property
+    def pending(self):
+        return self.state in ("started", "ambiguous")
+
+    def stop(self, run):
+        """Stop a window that may be running; a no-op otherwise (e.g. the
+        stock firmware's 404 left nothing to stop)."""
+        if not self.pending:
+            return
+        try:
+            status, _, body = self._post(run, "stop")
+        except NET_ERRORS as exc:
+            self.problem = f"heap-window stop failed: {type(exc).__name__}: {exc}"
+            return
+        was = self.state
+        self.state = "stopped"
+        if status == 200:
+            self.problem = None
+            try:
+                self.result = json.loads(body)
+            except ValueError:
+                self.problem = "heap-window stop answered 200 without JSON"
+        elif status == 409 and was == "ambiguous":
+            self.problem = None   # the start never took effect
+        else:
+            self.problem = f"heap-window stop answered {status}"
 
 
 def _recovery(run, ip, host, port, https):
-    """The device still serves every listener, with the budget left."""
+    """The device still serves every listener, within the recovery phase."""
     problems = []
-    checks = [("health :80", lambda: _get(run, ip, host, 80, False, "/api/health"))]
+    checks = [("health :80", lambda: http_get(run, (ip, 80), host, "/api/health"))]
     if https:
-        checks.append(("health :443", lambda: _get(run, ip, host, port, True, "/api/health")))
-    checks.append(("/api/info", lambda: _get(run, ip, host, port, https, "/api/info", API_KEY)))
+        checks.append(("health :443",
+                       lambda: http_get(run, (ip, port), host, "/api/health", insecure_tls())))
+    checks.append(("/api/info", lambda: http_get(run, (ip, port), host, "/api/info",
+                                                 insecure_tls() if https else None, API_KEY)))
     checks.append(("8443 capabilities",
-                   lambda: _get(run, ip, host, HA_PORT, True, "/api/v1/capabilities")))
+                   lambda: http_get(run, (ip, HA_PORT), host, "/api/v1/capabilities",
+                                    insecure_tls())))
     for name, fn in checks:
         try:
             status, _, body = fn()
-        except (OSError, ValueError, BudgetExpired) as exc:
-            problems.append(f"{name}: {exc!r}")
+        except NET_ERRORS as exc:
+            problems.append(f"{name}: {type(exc).__name__}: {exc}")
             continue
         if name.startswith("health"):
             problem = check_health(status, body)
@@ -124,61 +200,70 @@ def _recovery(run, ip, host, port, https):
 
 
 def test_failed_tls_handshakes_do_not_cross_connections(record_property):
+    if not (IN_CI or STRESS):
+        pytest.skip("opt-in stress test: set ARCTIC_TLS_ISOLATION_STRESS=1 to run it "
+                    "against ARCTIC_URL (CI always runs it)")
     if not ARCTIC_URL:
-        pytest.skip("device not reachable: ARCTIC_URL not set (this test only runs against a named test device)")
-    budget = Budget(TOTAL_BUDGET_S)
+        pytest.fail("ARCTIC_URL is not set: this test needs a test device")
     host, port, https = _base()
-    # Resolve once, inside the budget; every connection uses this address.
-    ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
+    if IN_CI and not https:
+        pytest.fail("CI runs the API suite in HTTPS mode; ARCTIC_URL is plain HTTP")
 
-    preflight = LoadRun(budget)
-    status, _, _ = _get(preflight, ip, host, port, https, "/api/test/screen")
-    if not 200 <= status < 300:
-        pytest.skip(f"firmware not built with CONFIG_TEST_ENDPOINTS (/api/test/screen answered {status})")
-    heap_status, _ = _post_heap_window(preflight, ip, host, port, https, "start")
-    heap_window = heap_status == 200   # 404 on firmware without the endpoint
-
-    run = LoadRun(budget, RATE_PER_S, BURST)
-    rand = os.urandom
-    run.add_worker("alert-1", f"alert :{HA_PORT}", alert_probe((ip, HA_PORT), rand))
-    run.add_worker("alert-2", f"alert :{HA_PORT}", alert_probe((ip, HA_PORT), rand))
-    run.add_worker("health80", "health :80", health_churn((ip, 80), host))
-    if https:
-        run.add_worker("health443", f"health :{port}", health_churn((ip, port), host, insecure_tls()))
-        run.add_worker("health443-2", f"health :{port}", health_churn((ip, port), host, insecure_tls()))
-    else:
-        run.add_worker("health80-2", "health :80", health_churn((ip, 80), host))
-
+    phases = PhasedRun(PLAN)
+    heap = None
+    run = None
     load_problems = []
     recovery_problems = []
-    heap = None
     try:
-        run.execute(LOAD_S)
-    finally:
-        # Recovery always runs, on what's left of the budget, after the load's
-        # sockets and threads are gone.
-        after = LoadRun(budget)
-        if heap_window:
-            try:
-                st, body = _post_heap_window(after, ip, host, port, https, "stop")
-                heap = body.decode(errors="replace") if st == 200 else f"status {st}"
-            except (OSError, ValueError, BudgetExpired) as exc:
-                heap = repr(exc)
-        recovery_problems = _recovery(after, ip, host, port, https)
-        after.sockets.close_all()
-        preflight.sockets.close_all()
+        pre = phases.preflight()
+        try:
+            ip = resolve(host, port, pre.budget)
+            status, _, _ = http_get(pre, (ip, port), host, "/api/test/screen",
+                                    insecure_tls() if https else None)
+        except NET_ERRORS as exc:
+            pytest.fail(f"preflight: device not answering: {type(exc).__name__}: {exc}")
+        if not 200 <= status < 300:
+            pytest.fail(f"preflight: /api/test/screen answered {status} "
+                        "(needs firmware built with CONFIG_TEST_ENDPOINTS)")
+        heap = HeapWindow(ip, host, port, https)
+        problem = heap.start(pre)
+        if problem:
+            pytest.fail(f"preflight: {problem}")
 
+        run = phases.load()
+        rand = os.urandom
+        run.add_worker("alert-1", f"alert :{HA_PORT}", alert_probe((ip, HA_PORT), rand))
+        run.add_worker("alert-2", f"alert :{HA_PORT}", alert_probe((ip, HA_PORT), rand))
+        run.add_worker("health80", "health :80", health_churn((ip, 80), host))
+        if https:
+            run.add_worker("health443", f"health :{port}",
+                           health_churn((ip, port), host, insecure_tls()))
+            run.add_worker("health443-2", f"health :{port}",
+                           health_churn((ip, port), host, insecure_tls()))
+        else:
+            run.add_worker("health80-2", "health :80", health_churn((ip, 80), host))
+        run.execute(PLAN.load_s, PLAN.drain_s)
+
+        rec = phases.recovery(run)
+        heap.stop(rec)
+        recovery_problems = _recovery(rec, ip, host, port, https)
+    finally:
+        if heap is not None and heap.pending:
+            heap.stop(phases.reserve())
+        phases.close()
+
+    gate = phases.gate
     report = {
         "mode": "https" if https else "http",
-        "elapsed_s": round(budget.elapsed(), 2),
+        "elapsed_s": round(phases.elapsed(), 2),
         "listeners": {k: v.summary() for k, v in run.tallies.items()},
-        "max_starts_in_1s": run.bucket.max_starts_in_window(1.0),
-        "starts": len(run.bucket.starts),
+        "connection_starts": len(gate.starts),
+        "max_starts_in_1s": gate.max_starts_in_window(1.0),
         "cancelled_at_stop": run.cancelled,
         "worker_errors": run.worker_errors,
         "threads_alive": run.alive_after_join,
-        "sockets_left": run.sockets.live_count(),
-        "heap_window": heap,
+        "sockets_left": sum(r.sockets.live_count() for r in phases.runs),
+        "heap_window": heap.result,
         "recovery": recovery_problems,
     }
     record_property("tls_isolation", report)
@@ -187,8 +272,8 @@ def test_failed_tls_handshakes_do_not_cross_connections(record_property):
     server_closes = 0
     for name, t in run.tallies.items():
         if t.violations:
-            load_problems.append(f"{name}: {len(t.violations)} connection(s) were cut off "
-                                 f"mid-response or got another connection's bytes, "
+            load_problems.append(f"{name}: {len(t.violations)} connection(s) got another "
+                                 f"connection's bytes or a broken response, "
                                  f"e.g. {t.violations[:3]}")
         need = MIN_OK_TLS_CHURN if (https and name == f"health :{port}") else MIN_OK_PER_LISTENER
         if t.ok < need:
@@ -207,16 +292,19 @@ def test_failed_tls_handshakes_do_not_cross_connections(record_property):
         load_problems.append(f"worker errors: {run.worker_errors}")
     if run.alive_after_join:
         load_problems.append(f"threads still running: {run.alive_after_join}")
-    if report["max_starts_in_1s"] > BURST + RATE_PER_S:
+    if report["sockets_left"]:
+        load_problems.append(f"{report['sockets_left']} sockets left open")
+    if report["max_starts_in_1s"] > MAX_STARTS_PER_S:
         load_problems.append(f"{report['max_starts_in_1s']} connection starts in one second "
-                             f"(ceiling {BURST + RATE_PER_S:.0f})")
-    if heap_window and heap is not None:
-        try:
-            low = json.loads(heap)["internal_min"]
-            if low < HEAP_FLOOR:
-                load_problems.append(f"internal heap fell to {low} bytes (floor {HEAP_FLOOR})")
-        except (ValueError, KeyError, TypeError):
-            load_problems.append(f"heap window: {heap}")
+                             f"(ceiling {MAX_STARTS_PER_S})")
+    if report["elapsed_s"] > TOTAL_BUDGET_S + 0.5:
+        load_problems.append(f"took {report['elapsed_s']} s (budget {TOTAL_BUDGET_S} s)")
+    if heap.problem:
+        load_problems.append(heap.problem)
+    elif isinstance(heap.result, dict):
+        low = heap.result.get("internal_min")
+        if not isinstance(low, int) or low < HEAP_FLOOR:
+            load_problems.append(f"internal heap minimum {low} (floor {HEAP_FLOOR})")
 
     assert not (load_problems or recovery_problems), (
         "\n".join(load_problems + [f"recovery: {p}" for p in recovery_problems])
