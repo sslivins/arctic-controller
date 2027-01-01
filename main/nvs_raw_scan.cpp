@@ -147,9 +147,11 @@ bool primitive(uint8_t type)
 }
 
 // Namespace index -> name, from intact namespace entries (namespace 0, U8).
-void load_names(const uint8_t* img, size_t size, Names* names)
+template <typename S>
+void load_names(const uint8_t* img, size_t size, Names* names, S step)
 {
     for (size_t off = 0; off + kPageSize <= size; off += kPageSize) {
+        step();
         const uint8_t* page = img + off;
         if (!header_valid(page)) continue;
         for (size_t i = 0; i < kEntryCount; ++i) {
@@ -167,17 +169,31 @@ void load_names(const uint8_t* img, size_t size, Names* names)
 
 // Walks every written entry of every valid page. For each one that belongs to
 // a key, fills a Raw and calls add(raw). Unidentifiable damage is counted.
-template <typename F>
-void walk(const uint8_t* img, size_t size, const Names& names, ScanStats* st, F add)
+template <typename F, typename S>
+void walk(const uint8_t* img, size_t size, const Names& names, ScanStats* st, F add, S step)
 {
     for (size_t off = 0; off + kPageSize <= size; off += kPageSize) {
+        step();
         const uint8_t* page = img + off;
         if (!header_valid(page)) continue;
         const uint32_t seq = rd32(page + kHdrSeq);
         size_t i = 0;
+        bool in_bad_run = false;  // consecutive entries with a bad header CRC
         while (i < kEntryCount) {
-            if (entry_state(page, i) != kEntryWritten) { ++i; continue; }
+            if (entry_state(page, i) != kEntryWritten) { ++i; in_bad_run = false; continue; }
             const uint8_t* e = page + kEntryDataOffset + i * kEntrySize;
+            // The header CRC covers namespace, type, span, chunk and key. If it
+            // fails none of them can be trusted, so the entry is never named
+            // (IDF erases it too). A run of such entries (a damaged header
+            // followed by its data entries, which IDF then sees as damaged
+            // headers) counts once.
+            if (rd32(e + 4) != entry_crc(e)) {
+                if (!in_bad_run) ++st->unidentified;
+                in_bad_run = true;
+                ++i;
+                continue;
+            }
+            in_bad_run = false;
             Raw r{};
             r.seq = seq;
             r.idx = (uint16_t)i;
@@ -186,9 +202,9 @@ void walk(const uint8_t* img, size_t size, const Names& names, ScanStats* st, F 
             r.chunk = kChunkAny;
             memcpy(r.key, e + 8, 16);
             size_t step = 1;
-            bool ok = rd32(e + 4) == entry_crc(e);
+            bool ok = true;  // header intact; the payload checks follow
             const uint8_t span = e[2];
-            if (ok && variable_length(r.type)) {
+            if (variable_length(r.type)) {
                 const uint16_t dsize = (uint16_t)(e[24] | (e[25] << 8));
                 ok = span >= 1 && i + span <= kEntryCount && dsize <= (span - 1) * kEntrySize;
                 if (ok) {
@@ -215,12 +231,11 @@ void walk(const uint8_t* img, size_t size, const Names& names, ScanStats* st, F 
             r.intact = ok;
             i += step;
 
-            if (r.ns == 0 || r.ns == 0xff) {
-                if (!ok && r.ns == 0) ++st->unidentified;  // a damaged namespace entry
-                continue;
-            }
+            if (r.ns == 0 || r.ns == 0xff) continue;  // namespace entries and the 0xff marker
             const bool named = names.n[r.ns][0] != '\0' && memchr(r.key, '\0', 16) != nullptr &&
                                r.key[0] != '\0';
+            // Header intact, payload damaged: the name is trustworthy, but only
+            // plain names are passed on.
             if (!ok && (!named || !safe_name(r.key, sizeof(r.key)))) {
                 ++st->unidentified;
                 continue;
@@ -246,8 +261,15 @@ bool order(const Raw& a, const Raw& b)
     return newer(a, b);
 }
 
+// Blob-index copies of one key tried as the served version. Each try looks up
+// every chunk among the key's copies, so this bounds the work per key. A key
+// with more copies than this is reported as "no intact copy" (possibly
+// replaced), never as intact.
+constexpr int kMaxBlobCandidates = 8;
+
 // Fills k from the copies [first, last) of one key, sorted newest first.
-void resolve(const uint8_t* img, const Raw* first, const Raw* last, KeyReport* k)
+template <typename S>
+void resolve(const uint8_t* img, const Raw* first, const Raw* last, KeyReport* k, S step)
 {
     const Raw* best = nullptr;  // newest intact complete copy (scalar, string, or blob index)
     const bool is_blob = [&] {
@@ -262,8 +284,11 @@ void resolve(const uint8_t* img, const Raw* first, const Raw* last, KeyReport* k
             if (r->intact) best = r;
         }
     } else {
+        int tried = 0;
         for (const Raw* r = first; r != last && best == nullptr; ++r) {
             if (!r->intact || r->type != kTypeBlobIdx) continue;
+            if (tried++ == kMaxBlobCandidates) break;
+            step();
             // Every chunk start..start+count-1: the newest intact copy of each.
             uint32_t total = 0;
             uint32_t crc = 0xffffffffu;
@@ -309,8 +334,10 @@ void resolve(const uint8_t* img, const Raw* first, const Raw* last, KeyReport* k
 }  // namespace
 
 size_t scan_keys(const uint8_t* img, size_t size,
-                 bool (*fn)(const KeyReport& k, void* ctx), void* ctx, ScanStats* stats)
+                 bool (*fn)(const KeyReport& k, void* ctx), void* ctx, ScanStats* stats,
+                 void (*step_fn)(void* ctx))
 {
+    auto step = [&] { if (step_fn) step_fn(ctx); };
     ScanStats local;
     ScanStats* st = stats ? stats : &local;
     *st = ScanStats{};
@@ -319,23 +346,28 @@ size_t scan_keys(const uint8_t* img, size_t size,
     // Heap, not stack: 4 KB of names is too much for the boot task's stack.
     Names* names = new (std::nothrow) Names();
     if (names == nullptr) return 0;
-    load_names(img, size, names);
+    load_names(img, size, names, step);
 
     size_t n = 0;
     ScanStats count_pass;
-    walk(img, size, *names, &count_pass, [&](const Raw&) { ++n; });
+    walk(img, size, *names, &count_pass, [&](const Raw&) { ++n; }, step);
     Raw* raws = n ? new (std::nothrow) Raw[n] : nullptr;
     if (n && raws == nullptr) { delete names; return 0; }
     size_t filled = 0;
-    walk(img, size, *names, st, [&](const Raw& r) { if (filled < n) raws[filled++] = r; });
+    walk(img, size, *names, st, [&](const Raw& r) { if (filled < n) raws[filled++] = r; }, step);
+    // One sort of at most 126 entries per page (8064 for the 256 KiB
+    // partition): a few ms, measured as one step.
+    step();
     std::sort(raws, raws + filled, order);
+    step();
 
     size_t reported = 0;
     for (size_t i = 0; i < filled;) {
         size_t j = i + 1;
         while (j < filled && same_key(raws[i], raws[j])) ++j;
+        if (reported % 32 == 0) step();
         KeyReport k;
-        resolve(img, raws + i, raws + j, &k);
+        resolve(img, raws + i, raws + j, &k, step);
         memcpy(k.ns, names->n[raws[i].ns], sizeof(k.ns));
         k.printable = safe_name(k.ns, sizeof(k.ns)) && safe_name(k.key, sizeof(k.key));
         ++reported;
@@ -373,7 +405,7 @@ bool corrupt_one_string(uint8_t* img, size_t size, const char* const* keep, size
     if (img == nullptr) return false;
     Names* names = new (std::nothrow) Names();
     if (names == nullptr) return false;
-    load_names(img, size, names);
+    load_names(img, size, names, [] {});
     bool done = false;
     for (size_t off = 0; !done && off + kPageSize <= size; off += kPageSize) {
         uint8_t* page = img + off;

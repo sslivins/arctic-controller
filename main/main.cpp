@@ -69,6 +69,7 @@
 #include "ui_watch.h"
 #include "esp_task_wdt.h"
 #include "esp_netif.h"
+#include "net_diag.h"
 #include <cJSON.h>
 
 static const char* TAG = "main";
@@ -558,8 +559,14 @@ extern "C" void app_main(void)
         // any lwIP call (net_diag's PCB sample from log_persist, sockets,
         // getaddrinfo) asserts "Invalid mbox" and panics, which boot-loops a
         // unit whose settings memory can't be used. With it they just fail.
-        esp_err_t nerr = esp_netif_init();
-        if (nerr != ESP_OK) {
+        // If even that fails, net_diag skips its tcpip samples (the flag
+        // stays clear) and nothing else here touches lwIP.
+        const char* fx = nvs_guard_fixture();
+        const bool fake_fail = fx != nullptr && strcmp(fx, "no_store_nonet") == 0;  // testfw
+        esp_err_t nerr = fake_fail ? ESP_ERR_NO_MEM : esp_netif_init();
+        if (nerr == ESP_OK) {
+            net_diag_set_tcpip_ready();
+        } else {
             mclog::tagError(TAG, "esp_netif_init failed: {}", esp_err_to_name(nerr));
         }
         wifi_init_complete = true;

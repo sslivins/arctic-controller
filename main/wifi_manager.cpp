@@ -11,6 +11,7 @@
 #include "wifi_supervisor.h"
 #include "app_preferences.h"
 #include "nvs_guard.h"
+#include "net_diag.h"
 #include <string.h>
 #include <esp_wifi.h>
 #include <esp_event.h>
@@ -274,6 +275,7 @@ bool wifi_mgr_init(void)
         ESP_LOGE(TAG, "esp_netif_init failed: %s", esp_err_to_name(ret));
         return false;
     }
+    net_diag_set_tcpip_ready();
     
     // Create default event loop
     ret = esp_event_loop_create_default();

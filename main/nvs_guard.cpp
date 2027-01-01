@@ -79,7 +79,7 @@ struct State {
     uint8_t* ram = nullptr;    // the mounted RAM store, if any
     size_t ram_len = 0;
     size_t ram_alloc = 0;      // bytes allocated for `ram` (may exceed ram_len)
-    uint32_t lost = 0;          // absent + replaced + unidentified (+1 if the scan was cut short)
+    uint32_t lost = 0;          // absent + replaced + unidentified
     uint32_t absent = 0;        // in the snapshot, not served by the RAM store
     uint32_t replaced = 0;      // served, but possibly an older value
     uint32_t unidentified = 0;  // damaged entries with no trustworthy name
@@ -434,13 +434,33 @@ bool lost_visit(const nvs_raw::KeyReport& k, void*)
     return true;
 }
 
+// Called between the scan's bounded steps: records the longest one and gives
+// way to other tasks (and the idle task's watchdog) every 4 steps.
+int64_t g_scan_last = 0;
+void scan_step(void*)
+{
+    const uint32_t d = us_since(g_scan_last);
+    if (d > s.metrics.scan_max_step_us) s.metrics.scan_max_step_us = d;
+    if (++s.metrics.scan_steps % 4 == 0) {
+        vTaskDelay(1);
+        ++s.metrics.scan_yields;
+    }
+    g_scan_last = esp_timer_get_time();
+}
+
 void report_lost()
 {
     nvs_raw::ScanStats st;
-    nvs_raw::scan_keys(s.snap, s.snap_len, lost_visit, nullptr, &st);
+    const int64_t t0 = esp_timer_get_time();
+    g_scan_last = t0;
+    nvs_raw::scan_keys(s.snap, s.snap_len, lost_visit, nullptr, &st, scan_step);
+    scan_step(nullptr);  // the tail after the last step
+    s.metrics.scan_us = us_since(t0);
     s.unidentified = st.unidentified;
     s.scan_complete = st.complete;
-    s.lost = s.absent + s.replaced + s.unidentified + (st.complete ? 0 : 1);
+    // An incomplete scan is reported as such (scan_complete), never as an
+    // invented lost setting.
+    s.lost = s.absent + s.replaced + s.unidentified;
 }
 // ---------------------------------------------------------------------------
 // Mounting
@@ -617,13 +637,16 @@ void handle_mount_failure(const esp_partition_t* part, esp_err_t err, bool have_
 
 #ifdef CONFIG_TEST_ENDPOINTS
 constexpr uint32_t kArmMagic = 0x4e565331;    // "NVS1"
-constexpr uint32_t kReportMagic = 0x4e565352;  // "NVSR"
+constexpr uint32_t kReportMagic = 0x4e565353;  // "NVSS" (layout 2: scan metrics)
 
 struct Arm {
     uint32_t magic;
     char variant[16];
+    uint32_t fault;  // NVS_GUARD_TEST_FAULT_*
     uint32_t check;
 };
+
+uint32_t s_fault = 0;  // this boot's injected fixture fault
 
 RTC_NOINIT_ATTR Arm s_arm;
 RTC_NOINIT_ATTR nvs_guard_test_report_t s_report;
@@ -633,11 +656,12 @@ uint32_t arm_check(const Arm& a)
 {
     uint32_t h = a.magic ^ 0x9e3779b9u;
     for (char c : a.variant) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+    h = (h ^ a.fault) * 16777619u;
     return h;
 }
 
 const char* const kVariants[] = {"ram", "new_version", "no_store", "defaults_ui", "no_store_ui",
-                                 "ram_lost", "new_version_ui"};
+                                 "ram_lost", "new_version_ui", "no_store_nonet"};
 
 const char* take_arm()
 {
@@ -649,6 +673,7 @@ const char* take_arm()
     for (const char* k : kVariants) {
         if (strncmp(s_arm.variant, k, sizeof(s_arm.variant)) == 0) v = k;
     }
+    s_fault = v ? s_arm.fault : 0;
     memset(&s_arm, 0, sizeof(s_arm));  // one shot
     return v;
 }
@@ -683,7 +708,18 @@ void restart_task(void*)
 bool reject_fixture(const char* why, uint8_t* img, uint8_t* tmp)
 {
     ESP_LOGE(TAG, "Fixture boot '%s' rejected: %s; booting normally", s.fixture, why);
-    if (arctic_nvs_ram_is_mounted(kLabel)) arctic_nvs_ram_unmount(kLabel);
+    memset(s_report.rejected, 0, sizeof(s_report.rejected));
+    strncpy(s_report.rejected, why, sizeof(s_report.rejected) - 1);
+    if (arctic_nvs_ram_is_mounted(kLabel) &&
+        (s_fault == NVS_GUARD_TEST_FAULT_UNMOUNT || arctic_nvs_ram_unmount(kLabel) != ESP_OK)) {
+        // A RAM store is still registered over one of these buffers, so they
+        // can't be freed and flash can't be mounted under the same label. The
+        // arm is already consumed: restart into a normal boot.
+        ESP_LOGE(TAG, "Fixture RAM store would not unmount; restarting into a normal boot");
+        strncpy(s_report.rejected, "unmount", sizeof(s_report.rejected) - 1);
+        save_report(false);
+        esp_restart();
+    }
     heap_caps_free(tmp);
     heap_caps_free(img);
     if (s.ram != img && s.ram != tmp) heap_caps_free(s.ram);
@@ -694,8 +730,6 @@ bool reject_fixture(const char* why, uint8_t* img, uint8_t* tmp)
     s.mode = NVS_STORE_FLASH;
     s.reason = NVS_GUARD_REASON_NONE;
     s.has_store = true;
-    memset(s_report.rejected, 0, sizeof(s_report.rejected));
-    strncpy(s_report.rejected, why, sizeof(s_report.rejected) - 1);
     save_report(false);
     return false;
 }
@@ -735,6 +769,7 @@ bool run_fixture(const esp_partition_t* part)
         if (arctic_nvs_ram_mount(kLabel, s.ram, s.ram_len) != ESP_OK) {
             return reject_fixture("mount", img, nullptr);
         }
+        if (s_fault != 0) return reject_fixture("injected", img, nullptr);
         s.snap = img;
         s.snap_len = len;
         s.mode = NVS_STORE_DEGRADED;
@@ -746,7 +781,7 @@ bool run_fixture(const esp_partition_t* part)
     }
 
     esp_err_t err = ESP_ERR_NVS_NEW_VERSION_FOUND;
-    if (strcmp(v, "no_store") == 0) {
+    if (strcmp(v, "no_store") == 0 || strcmp(v, "no_store_nonet") == 0) {
         g_inject_blank_fail = true;
     } else {
         if (strcmp(v, "ram") == 0 || strcmp(v, "ram_lost") == 0) {
@@ -841,6 +876,7 @@ done:
         (s.snap ? s.snap_len : 0) + (s.ram != s.snap ? s.ram_alloc : 0));
     s.metrics.internal_free_after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     s.metrics.internal_largest_after = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    s.metrics.internal_min_free = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
     s.metrics.stack_hwm_bytes = uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t);
     ESP_LOGW(TAG, "Settings store: %s (%s) in %u ms (longest step %u us), PSRAM kept %u B, "
                   "internal free %u -> %u",
@@ -868,6 +904,7 @@ extern "C" uint32_t nvs_guard_lost_count(void) { return s.lost; }
 extern "C" uint32_t nvs_guard_absent_count(void) { return s.absent; }
 extern "C" uint32_t nvs_guard_replaced_count(void) { return s.replaced; }
 extern "C" uint32_t nvs_guard_unidentified_count(void) { return s.unidentified; }
+extern "C" bool nvs_guard_scan_complete(void) { return s.scan_complete; }
 extern "C" uint32_t nvs_guard_lost_name_count(void) { return s.lost_names; }
 extern "C" const char* nvs_guard_lost_name(uint32_t i)
 {
@@ -912,14 +949,16 @@ extern "C" const char* nvs_guard_reason_key(nvs_guard_reason_t r)
 }
 
 #ifdef CONFIG_TEST_ENDPOINTS
-extern "C" bool nvs_guard_test_arm(const char* variant)
+extern "C" bool nvs_guard_test_arm(const char* variant, uint32_t fault)
 {
+    if (fault > NVS_GUARD_TEST_FAULT_UNMOUNT) return false;
     if (variant == nullptr) return false;
     for (const char* k : kVariants) {
         if (strcmp(variant, k) == 0) {
             Arm a = {};
             a.magic = kArmMagic;
             strncpy(a.variant, k, sizeof(a.variant) - 1);
+            a.fault = fault;
             a.check = arm_check(a);
             s_arm = a;
             s_report_magic = 0;
@@ -927,6 +966,11 @@ extern "C" bool nvs_guard_test_arm(const char* variant)
         }
     }
     return false;
+}
+
+extern "C" void nvs_guard_test_disarm(void)
+{
+    memset(&s_arm, 0, sizeof(s_arm));
 }
 
 extern "C" bool nvs_guard_test_report(nvs_guard_test_report_t* out)

@@ -4132,7 +4132,7 @@ static void nvs_fixture_restart_task(void*)
     vTaskDelete(nullptr);
 }
 
-// POST /api/test/nvs-rescue-boot {"variant":"ram|ram_lost|new_version|no_store|defaults_ui|no_store_ui|new_version_ui"}
+// POST /api/test/nvs-rescue-boot {"variant":"ram|ram_lost|new_version|no_store|no_store_nonet|defaults_ui|no_store_ui|new_version_ui"}
 static esp_err_t nvs_rescue_boot_post_handler(httpd_req_t* req)
 {
     if (!nvs_fixture_auth(req)) {
@@ -4152,17 +4152,33 @@ static esp_err_t nvs_rescue_boot_post_handler(httpd_req_t* req)
     body[n] = '\0';
     cJSON* root = cJSON_Parse(body);
     const cJSON* v = root ? cJSON_GetObjectItem(root, "variant") : nullptr;
-    const bool armed = cJSON_IsString(v) && nvs_guard_test_arm(v->valuestring);
+    // Optional "fault": "reject" | "unmount" (UI variants) exercises the
+    // rejection path; "restart_task" fakes a failed restart scheduling.
+    const cJSON* f = root ? cJSON_GetObjectItem(root, "fault") : nullptr;
+    const char* fs = cJSON_IsString(f) ? f->valuestring : "";
+    const uint32_t fault = strcmp(fs, "reject") == 0    ? NVS_GUARD_TEST_FAULT_REJECT
+                           : strcmp(fs, "unmount") == 0 ? NVS_GUARD_TEST_FAULT_UNMOUNT
+                                                        : NVS_GUARD_TEST_FAULT_NONE;
+    const bool fail_task = strcmp(fs, "restart_task") == 0;
+    const bool bad_fault = f != nullptr && fault == NVS_GUARD_TEST_FAULT_NONE && !fail_task;
+    const bool armed = !bad_fault && cJSON_IsString(v) && nvs_guard_test_arm(v->valuestring, fault);
     cJSON_Delete(root);
     if (!armed) {
         send_json_error(req, "400 Bad Request",
-                        "variant must be ram, ram_lost, new_version, no_store, defaults_ui, no_store_ui or new_version_ui");
+                        "variant must be ram, ram_lost, new_version, no_store, no_store_nonet, defaults_ui, no_store_ui or new_version_ui; fault, if given, reject, unmount or restart_task");
+        return ESP_OK;
+    }
+    // Schedule the restart before answering: if it can't be scheduled, the arm
+    // must not survive to be picked up by some later, unrelated reboot.
+    if (fail_task ||
+        xTaskCreate(nvs_fixture_restart_task, "nvs_fix_arm", 3072, nullptr, 1, nullptr) != pdPASS) {
+        nvs_guard_test_disarm();
+        send_json_error(req, "503 Service Unavailable", "Could not schedule the restart; not armed");
         return ESP_OK;
     }
     httpd_resp_set_status(req, "202 Accepted");
     set_json_content_type(req);
     httpd_resp_sendstr(req, "{\"success\":true,\"restarting\":true}");
-    xTaskCreate(nvs_fixture_restart_task, "nvs_fix_arm", 3072, nullptr, 1, nullptr);
     return ESP_OK;
 }
 
@@ -4226,6 +4242,11 @@ static esp_err_t nvs_rescue_report_get_handler(httpd_req_t* req)
         cJSON_AddNumberToObject(m, "stack_hwm_bytes", r.metrics.stack_hwm_bytes);
         cJSON_AddNumberToObject(m, "max_step_us", r.metrics.max_step_us);
         cJSON_AddNumberToObject(m, "yields", r.metrics.yields);
+        cJSON_AddNumberToObject(m, "internal_min_free", r.metrics.internal_min_free);
+        cJSON_AddNumberToObject(m, "scan_us", r.metrics.scan_us);
+        cJSON_AddNumberToObject(m, "scan_max_step_us", r.metrics.scan_max_step_us);
+        cJSON_AddNumberToObject(m, "scan_steps", r.metrics.scan_steps);
+        cJSON_AddNumberToObject(m, "scan_yields", r.metrics.scan_yields);
     }
     char* s = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);

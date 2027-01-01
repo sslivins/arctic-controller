@@ -2158,16 +2158,22 @@
       return `<button type="button" class="fault-banner sm-banner${ram ? " warn" : ""}" role="${ram ? "status" : "alert"}"
         data-action="settings-memory-details" data-testid="settings-memory-banner"><span><span class="sm-icon" aria-hidden="true">⚠\uFE0E</span>  ${esc(SM_TITLE[nvsMode()])}</span><span class="chev" aria-hidden="true">›</span></button>`;
     }
+    // Critical groups set aside at boot (same words as the device).
+    const SM_GROUP = { sign_in: "web sign-in", wifi: "WiFi", https_certificate: "HTTPS certificate",
+      integration_identity: "Home Assistant pairing" };
     function settingsMemoryDetailsLine() {
       const r = nvsRecovery();
       let line = SM_REASON[r.reason] || "Memory couldn't be read";
       if (nvsMode() === "ram" && r.lost > 0) line += r.lost === 1 ? ". 1 setting couldn't be loaded" : `. ${r.lost} settings couldn't be loaded`;
+      if (nvsMode() === "ram" && r.scan_complete === false) line += ". Not every setting could be checked";
+      const groups = nvsMode() === "ram" ? (r.dropped_groups || []).map((g) => SM_GROUP[g]).filter(Boolean) : [];
+      if (groups.length) line += `. Not loaded: ${groups.join(", ")}`;
       return line;
     }
     function settingsMemoryBody() {
       if (nvsMode() === "ram") {
         const r = nvsRecovery();
-        const complete = !(r.lost > 0) && !(r.dropped_groups && r.dropped_groups.length);
+        const complete = !(r.lost > 0) && !(r.dropped_groups && r.dropped_groups.length) && r.scan_complete !== false;
         const read = complete ? "Your settings were read correctly and the heat pump"
           : "Most of your settings were read, but some couldn't be (see Details). The heat pump";
         const backup = settingsBackupAvailable() ? " Download a settings backup first with the button below."
@@ -2196,7 +2202,7 @@
     }
     // Plain HTTP (no certificate installed): the download crosses the network unencrypted.
     function settingsBackupHttpWarning() {
-      return location.protocol === "http:" ? `<div class="notice bad" data-testid="settings-backup-http"><strong>This connection isn't encrypted.</strong> Anyone on your network could read the file as it downloads. Download it only on a network you trust, or install a certificate first (Settings → Security).</div>` : "";
+      return location.protocol === "http:" ? `<div class="notice" data-testid="settings-backup-http"><strong>This connection isn't encrypted.</strong> Anyone on your network could read the file as it downloads. Download it only on a network you trust.</div>` : "";
     }
     function settingsBackupButton() {
       return `<button type="button" class="btn" data-action="settings-backup" data-testid="settings-backup-download"${state.smBackupBusy ? " disabled" : ""}>${state.smBackupBusy ? "Preparing…" : "Download settings backup"}</button>`;

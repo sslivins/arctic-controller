@@ -28,7 +28,7 @@ on the touchscreen and last until restart.
 With no store at all (`has_store: false`), `wifi_mgr_init()` refuses and
 `app_main` starts neither Wi-Fi nor its supervisor, so there is no web/API,
 Home Assistant or OTA for that boot. The touchscreen hides the Wi-Fi,
-Security, Home Assistant and Web rows, the status-bar Wi-Fi icon opens the
+Update, Security, Home Assistant and Web rows, the status-bar Wi-Fi icon opens the
 explanation, and the banner reads "Settings storage unavailable". Local
 control keeps working. The next restart tries the flash mount again.
 
@@ -59,10 +59,19 @@ IDF's own data-CRC checks run:
 - `possibly_replaced`: the store serves a different value, or the newest
   copy in the snapshot was damaged (an older copy may be served);
 - `unidentified`: damaged entries with no trustworthy name (counted, never
-  named).
+  named). Any entry whose header CRC fails is unidentified, even if its
+  namespace and key bytes look plausible: the header CRC covers them. A run
+  of such entries (a header and its data entries) counts once.
+
+`scan_complete` is false if the scan was cut short (out of memory); the count
+is then not inflated, but neither side says "read correctly". The scan runs in
+bounded steps (one page, the sort, one blob-index candidate, or 32 settings),
+yields every 4 steps, and tries at most 8 index copies of one blob; its time
+and longest step are in `metrics.scan_us` / `scan_max_step_us`.
 
 Keys of a dropped critical group are reported under `dropped_groups`, not
-`lost`. The device and web say "read correctly" only when both are empty.
+`lost`. The device and web say "read correctly" only when both are empty and
+the scan completed.
 
 ## RAM store write semantics
 
@@ -135,6 +144,8 @@ target, at the victim-erase boundary.
   - fault paths: generic mount error, snapshot read and alloc, RAM mount,
     critical clear, blank mount (no store), and a second boot;
   - bounded work: the longest unyielded step and the yield count;
+  - `bad_entry_header`: an entry whose header CRC fails but whose name
+    looks plausible is counted as unidentified and never named;
   - `nor_sequence` and the vendored erase-verify fix (early mismatch,
     retry, distinct read and erase errors).
 - Testfw fixtures (`POST /api/test/nvs-rescue-boot`) are armed in RTC
@@ -145,6 +156,16 @@ target, at the victim-erase boundary.
   - `ram_lost`: as `ram`, with one non-critical string damaged, so one
     setting is reported lost;
   - `no_store`: the blank mount fails; no network, restarts after 90 s;
+  - `no_store_nonet`: as `no_store`, and `esp_netif_init()` is made to fail
+    too, so network diagnostics must stay off without the TCP/IP stack;
+  - the 90 s restart is the fixture's own (`restart_task`), so the unit
+    comes back reachable. A real unit in no-store mode never restarts on
+    its own: it doesn't start the Wi-Fi supervisor;
+  - `"fault"` (testfw only): `reject` makes the fixture fall back to a
+    normal boot after mounting its RAM store, `unmount` also fails that
+    store's unmount (the fixture then restarts without freeing anything and
+    reports `rejected: "unmount"`), and `restart_task` fails to create the
+    restart task, so the request answers 503 and nothing is armed;
   - `defaults_ui`, `no_store_ui`, `new_version_ui`: the Defaults, no-store
     or newer-format Defaults screens over a RAM copy of the live settings, so the unit stays reachable for
     screenshots.

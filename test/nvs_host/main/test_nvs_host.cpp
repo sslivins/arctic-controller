@@ -796,6 +796,51 @@ void case_corrupt_value()
     CHECK(key_present("prefs", "p2") && key_present("prefs", "p4"), "neighbours kept");
 }
 
+void case_bad_entry_header()
+{
+    // A string entry whose header CRC is wrong but whose namespace and key
+    // bytes still read as a plausible "prefs/p3". The header CRC covers the
+    // name, so it can't be trusted: the report counts the damage as
+    // unidentified and must not name it (nor call it absent).
+    Oracle o;
+    build_gc_fixture(o, false);
+    std::vector<uint8_t> img = tear(g.image, g.victim_off, Tear::State);
+    const size_t at = find_bytes(img, "pref-3", 7);
+    if (at == SIZE_MAX) return;
+    const size_t page = at - at % 4096;
+    const size_t data_entry = page + nvs_raw::kEntryDataOffset +
+                              (at - page - nvs_raw::kEntryDataOffset) / nvs_raw::kEntrySize * nvs_raw::kEntrySize;
+    uint8_t* hdr = img.data() + data_entry - nvs_raw::kEntrySize;
+    CHECK(strncmp(reinterpret_cast<const char*>(hdr + 8), "p3", 16) == 0, "header key \"%.16s\"",
+          reinterpret_cast<const char*>(hdr + 8));
+    hdr[4] ^= 0x01;  // header CRC only: ns, type and key bytes stay plausible
+
+    // The scan itself, on the image as it is: IDF's normal mount erases such
+    // entries on pages it loads (an allowed repair), so the boot snapshot may
+    // no longer hold them; a newer-format image or a page IDF didn't load does.
+    struct Seen { bool p3 = false; } seen;
+    nvs_raw::ScanStats st;
+    nvs_raw::scan_keys(img.data(), img.size(), [](const nvs_raw::KeyReport& k, void* c) {
+        if (strcmp(k.ns, "prefs") == 0 && strcmp(k.key, "p3") == 0) static_cast<Seen*>(c)->p3 = true;
+        return true;
+    }, &seen, &st);
+    CHECK(!seen.p3, "the scan attributed a bad-header entry to prefs/p3");
+    CHECK(st.unidentified == 1, "unidentified %" PRIu32 " (a header and its data entry count once)",
+          st.unidentified);
+    CHECK(st.damaged_entries == 0, "damaged_entries %" PRIu32, st.damaged_entries);
+    CHECK(st.complete, "scan incomplete");
+
+    // And through the rescue: never served, never named.
+    boot_rescue(img, o, NVS_STORE_RAM, NVS_GUARD_REASON_NO_FREE_PAGES);
+    CHECK(!key_present("prefs", "p3"), "an entry with a bad header was served");
+    CHECK(!lost_name_listed("prefs/p3"), "a bad-header entry was named");
+    CHECK(nvs_guard_lost_count() == nvs_guard_absent_count() + nvs_guard_replaced_count() +
+                                       nvs_guard_unidentified_count(),
+          "lost %" PRIu32 " is not the sum of its parts", nvs_guard_lost_count());
+    CHECK(nvs_guard_scan_complete(), "scan incomplete");
+    CHECK(key_present("prefs", "p2") && key_present("prefs", "p4"), "neighbours kept");
+}
+
 // Marks every erased entry with key `key` WRITTEN again: the state a power cut
 // leaves when it lands after a rewrite's new copy, before the old one is
 // erased. Returns the number of entries revived.
@@ -1065,6 +1110,7 @@ const Case kCases[] = {
     {"tls_mismatch", case_tls_mismatch},
     {"wifi_ssid_only", case_wifi_ssid_only},
     {"corrupt_value", case_corrupt_value},
+    {"bad_entry_header", case_bad_entry_header},
     {"duplicated_blob", case_duplicated_blob},
     {"generic_mount_error", case_generic_mount_error},
     {"second_boot", case_second_boot},

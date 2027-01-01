@@ -154,8 +154,8 @@ extern "C" void settings_memory_ui_show_dialog(void)
     const bool defaults = defaults_mode();
     const bool none = defaults && no_store();
     // RAM mode claims "read correctly" only when nothing was lost or set aside.
-    const bool complete =
-        nvs_guard_lost_count() == 0 && nvs_guard_dropped_group_count() == 0;
+    const bool complete = nvs_guard_lost_count() == 0 &&
+                          nvs_guard_dropped_group_count() == 0 && nvs_guard_scan_complete();
 
     string_id_t body = STR_SETTINGS_MEMORY_BODY_RAM;
     if (none) {
@@ -204,6 +204,8 @@ extern "C" void settings_memory_ui_show_dialog(void)
         add(i18n_get(STR_SETTINGS_MEMORY_STEP_HA));
         ui_dialog_add_text(dlg, steps);
         ui_dialog_add_text(dlg, i18n_get(STR_SETTINGS_MEMORY_BODY_DEFAULTS_END));
+        // As in RAM mode: save the boot copy before anyone repairs it.
+        if (backup_available()) ui_dialog_add_text(dlg, i18n_get(STR_SETTINGS_MEMORY_BACKUP_FIRST));
     }
 
     // Installer line: the reason in words, how many settings didn't load and
@@ -220,6 +222,11 @@ extern "C" void settings_memory_ui_show_dialog(void)
         }
         const size_t r = strlen(reason);
         snprintf(reason + r, sizeof(reason) - r, ". %s", lost);
+    }
+    if (!defaults && !nvs_guard_scan_complete()) {
+        const size_t r = strlen(reason);
+        snprintf(reason + r, sizeof(reason) - r, ". %s",
+                 i18n_get(STR_SETTINGS_MEMORY_SCAN_INCOMPLETE));
     }
     if (!defaults && nvs_guard_dropped_group_count() > 0) {
         char groups[160] = "";

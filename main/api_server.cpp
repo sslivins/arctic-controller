@@ -2765,6 +2765,10 @@ static void add_nvs_recovery(cJSON* parent, bool full)
     size_t snap_len = 0;
     cJSON_AddBoolToObject(o, "backup_available", nvs_guard_snapshot(&snap_len) != nullptr);
     cJSON_AddNumberToObject(o, "lost", nvs_guard_lost_count());
+    cJSON_AddNumberToObject(o, "absent", nvs_guard_absent_count());
+    cJSON_AddNumberToObject(o, "possibly_replaced", nvs_guard_replaced_count());
+    cJSON_AddNumberToObject(o, "unidentified", nvs_guard_unidentified_count());
+    cJSON_AddBoolToObject(o, "scan_complete", nvs_guard_scan_complete());
     cJSON* names = cJSON_AddArrayToObject(o, "lost_names");
     for (uint32_t i = 0; names && i < nvs_guard_lost_name_count(); ++i) {
         cJSON_AddItemToArray(names, cJSON_CreateString(nvs_guard_lost_name(i)));
@@ -2787,6 +2791,11 @@ static void add_nvs_recovery(cJSON* parent, bool full)
             cJSON_AddNumberToObject(mj, "stack_hwm_bytes", m->stack_hwm_bytes);
             cJSON_AddNumberToObject(mj, "max_step_us", m->max_step_us);
             cJSON_AddNumberToObject(mj, "yields", m->yields);
+            cJSON_AddNumberToObject(mj, "internal_min_free", m->internal_min_free);
+            cJSON_AddNumberToObject(mj, "scan_us", m->scan_us);
+            cJSON_AddNumberToObject(mj, "scan_max_step_us", m->scan_max_step_us);
+            cJSON_AddNumberToObject(mj, "scan_steps", m->scan_steps);
+            cJSON_AddNumberToObject(mj, "scan_yields", m->scan_yields);
         }
     }
     const char* fixture = nvs_guard_fixture();

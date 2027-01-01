@@ -89,9 +89,16 @@ uint32_t value_crc(const void* data, size_t len);
  * entries whose namespace index or name isn't recognisable are only counted
  * (stats->unidentified); no name is invented for them. fn may return false
  * to stop early. Returns the number of settings reported.
+ *
+ * step, if set, is called between bounded pieces of work (one page of each
+ * walk, the sort, one blob-index candidate, every 32 settings reported), so
+ * the caller can measure them and give way to other tasks. The work between
+ * two calls is at most one 4 KiB page, the sort (at most 126 entries per
+ * page), one blob-index candidate or 32 settings.
  */
 size_t scan_keys(const uint8_t* img, size_t size,
-                 bool (*fn)(const KeyReport& k, void* ctx), void* ctx, ScanStats* stats);
+                 bool (*fn)(const KeyReport& k, void* ctx), void* ctx, ScanStats* stats,
+                 void (*step)(void* ctx) = nullptr);
 /**
  * Test fixture: turns every uninitialised (free) page into an empty FULL page
  * with a fresh sequence number and a valid header, so IDF's mount finds no

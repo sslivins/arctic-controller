@@ -7774,8 +7774,8 @@ components:
           type: integer
           description: |
             Settings in the boot copy that the RAM store doesn't serve as they
-            were: `absent` + `possibly_replaced` + `unidentified`. 0 means every
-            setting loaded as its newest intact copy.
+            were: `absent` + `possibly_replaced` + `unidentified`. 0 with
+            `scan_complete` true means every setting loaded as its newest intact copy.
         absent:
           type: integer
           description: Settings in the boot copy that didn't load at all.
@@ -7786,7 +7786,15 @@ components:
             differs, so the value may be an older one.
         unidentified:
           type: integer
-          description: Damaged entries whose namespace or name can't be trusted (counted, not named).
+          description: |
+            Damaged entries whose namespace or name can't be trusted (counted, not
+            named). An entry whose header CRC fails is always unidentified, with
+            the data entries that follow it counted once.
+        scan_complete:
+          type: boolean
+          description: |
+            False if the scan of the boot copy was cut short (out of memory), so
+            `lost` may be too low. The device and web then never say "read correctly".
         lost_names:
           type: array
           items: {type: string}
@@ -7811,6 +7819,11 @@ components:
               type: integer
               description: Longest single unyielded step (one 4 KiB flash read or PSRAM copy).
             yields: {type: integer, description: Times the rescue gave way to other tasks.}
+            internal_min_free: {type: integer, description: Lowest internal free heap since boot, read after the rescue.}
+            scan_us: {type: integer, description: The lost-settings scan of the snapshot, yields included.}
+            scan_max_step_us: {type: integer, description: Longest unyielded step of that scan.}
+            scan_steps: {type: integer}
+            scan_yields: {type: integer}
         fixture:
           type: string
           description: Test firmware only; the rescue-boot fixture variant in use.

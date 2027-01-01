@@ -88,6 +88,8 @@ uint32_t nvs_guard_lost_count(void);
 uint32_t nvs_guard_absent_count(void);
 uint32_t nvs_guard_replaced_count(void);
 uint32_t nvs_guard_unidentified_count(void);
+/** False if the lost-settings scan was cut short (a bound or an allocation failed). */
+bool nvs_guard_scan_complete(void);
 /** Up to 8 names "namespace/key" (absent or replaced); index >= count returns NULL. */
 uint32_t nvs_guard_lost_name_count(void);
 const char* nvs_guard_lost_name(uint32_t index);
@@ -109,6 +111,11 @@ typedef struct {
     uint32_t stack_hwm_bytes;    ///< boot task stack high-water after the rescue
     uint32_t max_step_us;        ///< longest unyielded step (one 4 KiB read or copy)
     uint32_t yields;             ///< times the rescue gave way to other tasks
+    uint32_t internal_min_free;  ///< lowest internal free heap since boot, after the rescue
+    uint32_t scan_us;            ///< lost-settings scan, yields included
+    uint32_t scan_max_step_us;   ///< its longest unyielded step
+    uint32_t scan_steps;
+    uint32_t scan_yields;
 } nvs_guard_metrics_t;
 
 const nvs_guard_metrics_t* nvs_guard_metrics(void);
@@ -123,10 +130,21 @@ const char* nvs_guard_fixture(void);
  * "no_store" (both DEGRADED; restart after 90 s; no_store has no network),
  * "defaults_ui" / "no_store_ui" / "new_version_ui" (DEGRADED UI over a RAM copy of the live
  * settings so the unit stays reachable for screenshots), "ram_lost" (as
- * "ram", with one non-critical string damaged so one setting is lost).
- * Returns false for an unknown variant.
+ * "ram", with one non-critical string damaged so one setting is lost),
+ * "no_store_nonet" (as "no_store", and the network stack start-up is made to
+ * fail). Returns false for an unknown variant.
  */
-bool nvs_guard_test_arm(const char* variant);
+bool nvs_guard_test_arm(const char* variant, uint32_t fault);
+
+/** testfw fault injection for nvs_guard_test_arm() (UI variants only). */
+enum {
+    NVS_GUARD_TEST_FAULT_NONE = 0,
+    NVS_GUARD_TEST_FAULT_REJECT = 1,   ///< reject the fixture after its RAM store mounted
+    NVS_GUARD_TEST_FAULT_UNMOUNT = 2,  ///< ...and make that store's unmount fail
+};
+
+/** testfw: cancel an arm that was never used (e.g. the restart could not be scheduled). */
+void nvs_guard_test_disarm(void);
 
 /** The last fixture boot's report (RTC memory; survives the auto-restart). */
 typedef struct {
