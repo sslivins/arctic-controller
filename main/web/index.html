@@ -851,6 +851,21 @@
       color: var(--cp-danger); font-size: 17px; font-weight: 650;
     }
     .fault-banner span:first-child { flex: 1; min-width: 0; }
+    /* Amber variant: amber border and tint, normal text (amber text fails contrast on light). */
+    .fault-banner.warn { border-color: var(--cp-warning); color: var(--cp-text);
+      background: color-mix(in srgb, var(--cp-warning) 14%, var(--cp-surface)); }
+    .fault-banner .sm-icon { color: var(--cp-danger); }
+    .fault-banner.warn .sm-icon { color: var(--cp-warning); }
+    .sm-banner { margin-bottom: 14px; }
+    .login-card .sm-banner { margin-bottom: 18px; font-size: 15px; }
+    .sm-dialog p, .sm-dialog ul { margin: 0 0 10px; }
+    .sm-dialog ul { padding-left: 20px; color: var(--cp-text-muted); line-height: 1.4; }
+    .confirm-dialog.sm-dialog p.sm-details { margin: 4px 0 18px; font-size: 14px; }
+    .sm-dialog .btn-row .btn { flex: 1 1 auto; }
+    .sm-dialog .notice + .notice { margin-top: 10px; }
+    .sm-dialog .sm-backup-slot + .btn-row { margin-top: 16px; }
+    .confirm-dialog.sm-dialog { max-height: 100%; overflow-y: auto; overscroll-behavior: contain; }
+    .sm-dialog .notice + p { margin-top: 10px; }
     .chev { color: var(--cp-text-muted); font-size: 22px; line-height: 1; flex: none; }
     .home-hero { --hero-tone: var(--cp-text-muted); display: flex; flex-direction: column; align-items: center;
       justify-content: center; gap: 6px; text-align: center; padding: 26px 20px 20px; min-height: 280px; }
@@ -1425,7 +1440,7 @@
         ${controllerName() ? `<div class="name-strip">${esc(controllerName())}</div>` : ""}
         <div class="layout">
           <aside class="rail">${nav.map(n => navButton(n)).join("")}</aside>
-          <main class="main">${state.hp.demo_mode ? `<div class="demo-banner" role="status">Demo mode</div>` : ""}${content}</main>
+          <main class="main">${settingsMemoryBanner()}${state.hp.demo_mode ? `<div class="demo-banner" role="status">Demo mode</div>` : ""}${content}</main>
         </div>
         <nav class="mobile-nav">${nav.map(n => navButton(n, true)).join("")}</nav>
       </div>`;
@@ -2123,6 +2138,114 @@
         </section>
       </div>`;
     }
+    // ---- Settings memory (NVS) damaged: banner, details modal, backup download ----
+    // mode comes from /api/status (signed in) or /api/auth/status (sign-in pages).
+    const SM_TITLE = { ram: "Settings can't be saved right now", degraded: "Saved settings couldn't be loaded" };
+    const SM_REASON = {
+      no_free_pages: "Memory is full and can't be tidied",
+      new_version: "Saved by a newer firmware version",
+      critical_check_failed: "Memory reads were inconsistent"
+    };
+    const SM_FACTORY_NOTICE = "Your saved settings are still stored and may be recoverable. A factory reset erases them for good.";
+    const SM_FACTORY_NOTICE_BACKUP = " Download a settings backup first (Settings backup, above).";
+    function smFactoryNotice() { return SM_FACTORY_NOTICE + (settingsBackupAvailable() ? SM_FACTORY_NOTICE_BACKUP : ""); }
+    function nvsRecovery() { return state.status?.nvs_recovery || {}; }
+    function nvsMode() { return nvsRecovery().mode || state.auth.nvsMode || "flash"; }
+    function settingsMemoryActive() { const m = nvsMode(); return m === "ram" || m === "degraded"; }
+    function settingsMemoryBanner() {
+      if (!settingsMemoryActive()) return "";
+      const ram = nvsMode() === "ram";
+      return `<button type="button" class="fault-banner sm-banner${ram ? " warn" : ""}" role="${ram ? "status" : "alert"}"
+        data-action="settings-memory-details" data-testid="settings-memory-banner"><span><span class="sm-icon" aria-hidden="true">⚠\uFE0E</span>  ${esc(SM_TITLE[nvsMode()])}</span><span class="chev" aria-hidden="true">›</span></button>`;
+    }
+    // Critical groups set aside at boot (same words as the device).
+    const SM_GROUP = { sign_in: "web sign-in", wifi: "WiFi", https_certificate: "HTTPS certificate",
+      integration_identity: "Home Assistant pairing" };
+    function settingsMemoryDetailsLine() {
+      const r = nvsRecovery();
+      let line = SM_REASON[r.reason] || "Memory couldn't be read";
+      if (nvsMode() === "ram" && r.lost > 0) line += r.lost === 1 ? ". 1 setting couldn't be loaded" : `. ${r.lost} settings couldn't be loaded`;
+      if (nvsMode() === "ram" && r.scan_complete !== true) line += ". Not every setting could be checked";
+      const groups = nvsMode() === "ram" ? (r.dropped_groups || []).map((g) => SM_GROUP[g]).filter(Boolean) : [];
+      if (groups.length) line += `. Not loaded: ${groups.join(", ")}`;
+      return line;
+    }
+    function settingsMemoryBody() {
+      if (nvsMode() === "ram") {
+        const r = nvsRecovery();
+        const complete = !(r.lost > 0) && !(r.dropped_groups && r.dropped_groups.length) && r.scan_complete === true;
+        const read = complete ? "Your settings were read correctly and the heat pump"
+          : "Most of your settings were read, but some couldn't be (see Details). The heat pump";
+        const backup = settingsBackupAvailable() ? " Download a settings backup first with the button below."
+          : (state.auth.loggedIn ? "" : " Download a settings backup first: sign in, then open Settings → System.");
+        return `<p>The controller's settings memory is damaged. ${read} is working normally, but changes you make now will be lost when the controller restarts. Nothing has been erased.</p>
+          <p>Ask your installer to repair it.${backup}</p>`;
+      }
+      const newer = nvsRecovery().reason === "new_version" || nvsRecovery().new_version;
+      return `<p>The controller's settings memory is damaged and couldn't be read, so the controller started with default settings. The heat pump keeps running. Your saved settings are still stored and have not been erased.</p>
+        ${newer ? `<p>They were saved by a newer firmware version. Installing that version again should bring them back.</p>
+        <div class="notice bad" data-testid="settings-memory-newer-warning"><strong>Don't restart the controller or install an older version.</strong> The older firmware still on this controller may erase these settings for good when it starts, and a restart may switch back to it.</div>` : ""}
+        <p>Until it's repaired:</p><ul>
+          <li>WiFi: set it up again in Settings → WiFi.</li>
+          <li>Web interface: open Settings → Security → Show One-Time Code, then enter the code in the web interface to choose a password.</li>
+          <li>Home Assistant: pair it again.</li></ul>
+        <p>These steps have to be repeated each time the controller restarts. Ask your installer to repair it.</p>`;
+    }
+    // The backup is the boot snapshot: it exists only after a recovery (else /nvs-image is 404).
+    function settingsBackupAvailable() {
+      return state.auth.loggedIn && !state.auth.changeRequired && !!nvsRecovery().backup_available;
+    }
+    function settingsBackupError() {
+      return state.smBackupError ? `<div class="notice bad sm-backup-error" role="alert" style="margin-top:10px">Couldn't download the backup.
+        <div class="btn-row" style="margin-top:8px"><button type="button" class="btn" data-action="settings-backup">Try again</button>
+        <button type="button" class="btn" data-action="settings-backup-dismiss">Dismiss</button></div></div>` : "";
+    }
+    // Plain HTTP (no certificate installed): the download crosses the network unencrypted.
+    function settingsBackupHttpWarning() {
+      return location.protocol === "http:" ? `<div class="notice" data-testid="settings-backup-http"><strong>This connection isn't encrypted.</strong> Anyone on your network could read the file as it downloads. Download it only on a network you trust.</div>` : "";
+    }
+    function settingsBackupButton() {
+      return `<button type="button" class="btn" data-action="settings-backup" data-testid="settings-backup-download"${state.smBackupBusy ? " disabled" : ""}>${state.smBackupBusy ? "Preparing…" : "Download settings backup"}</button>`;
+    }
+    function showSettingsMemoryDialog() {
+      if (!settingsMemoryActive()) return;
+      const el = showOverlay(`<div class="confirm-dialog sm-dialog" role="dialog" aria-modal="true" aria-labelledby="sm-title" data-testid="settings-memory-dialog">
+        <h3 id="sm-title">${esc(SM_TITLE[nvsMode()])}</h3>${settingsMemoryBody()}
+        <p class="sm-details" data-testid="settings-memory-details"><strong>Details:</strong> ${esc(settingsMemoryDetailsLine())}</p>
+        ${settingsBackupAvailable() ? `<div class="notice" data-testid="settings-backup-secrets"><strong>The backup contains passwords.</strong> It includes your WiFi password and sign-in keys. Only share it with someone you trust.</div>${settingsBackupHttpWarning()}` : ""}
+        <div class="sm-backup-slot">${settingsBackupAvailable() ? settingsBackupError() : ""}</div>
+        <div class="btn-row"><button type="button" class="btn${settingsBackupAvailable() ? "" : " primary"}" data-action="settings-memory-close">Close</button>
+          ${settingsBackupAvailable() ? settingsBackupButton() : ""}</div></div>`);
+      el.querySelector('[data-action="settings-memory-close"]').focus({ preventScroll: true });
+      el.addEventListener("click", event => { if (event.target === el) closeOverlay(); });
+    }
+    // Re-draws the backup controls in place (System page fold and/or open modal).
+    function refreshSettingsBackupControls() {
+      document.querySelectorAll('[data-testid="settings-backup-download"]').forEach(b => { b.outerHTML = settingsBackupButton(); });
+      document.querySelectorAll(".sm-backup-error").forEach(e => e.remove());
+      document.querySelectorAll(".sm-backup-slot").forEach(s => { s.innerHTML = settingsBackupError(); });
+    }
+    async function downloadSettingsBackup() {
+      if (state.smBackupBusy) return;
+      state.smBackupBusy = true; state.smBackupError = false;
+      refreshSettingsBackupControls();
+      try {
+        const r = await fetch("/api/diagnostics/nvs-image", { cache: "no-store" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const blob = await r.blob();
+        const cd = r.headers.get("Content-Disposition") || "";
+        const name = (cd.match(/filename="?([^";]+)"?/) || [])[1] || "arctic-settings-backup.bin";
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob); a.download = name;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      } catch {
+        state.smBackupError = true;
+      } finally {
+        state.smBackupBusy = false;
+        refreshSettingsBackupControls();
+      }
+    }
     const eventNames = {
       system_start: "Controller started", power_on: "Power turned on", power_off: "Power turned off",
       mode_changed: "Operating mode changed", setpoint_changed: "Setpoint changed",
@@ -2139,7 +2262,8 @@
       wifi_roamed: "WiFi access point changed", firmware_updated: "Firmware updated", param_changed: "Advanced parameter changed",
       https_fallback: "HTTPS unavailable",
       ext_sensor_lost: "Temp sensor lost", ext_sensor_restored: "Temp sensor restored",
-      fault_capture_suppressed: "Repeated problem, less detail saved"
+      fault_capture_suppressed: "Repeated problem, less detail saved",
+      settings_memory_damaged: "Settings memory damaged", settings_backup_downloaded: "Settings backup downloaded"
     };
     // Colour and icon per event type, matching the device's Events screen.
     const eventTones = {
@@ -2148,8 +2272,14 @@
       error_appeared: "bad", brownout_reset: "bad", application_crash: "bad", watchdog_reset: "bad",
       network_unreachable: "warn", web_server_down: "warn", https_fallback: "warn", wifi_lost: "warn", wifi_unstable: "warn", ext_sensor_lost: "warn", defrost_start: "defrost", defrost_end: "defrost",
       mode_changed: "info", setpoint_changed: "info", system_start: "info", wifi_roamed: "info", firmware_updated: "info", param_changed: "info",
-      fault_capture_suppressed: "muted"
+      fault_capture_suppressed: "muted", settings_backup_downloaded: "info"
     };
+    // Per-event tone: a settings-memory event is amber in RAM mode and red in Defaults
+    // mode (matches the device's event_log_screen.cpp).
+    function eventTone(e) {
+      if (e.type === "settings_memory_damaged") return e.mode === "ram" ? "warn" : "bad";
+      return eventTones[e.type] || "muted";
+    }
     const eventIcons = {
       system_start: "↻", power_on: "⏻", power_off: "⏻", mode_changed: "⇄", setpoint_changed: "✎",
       compressor_on: "⚙\uFE0E", compressor_off: "⚙\uFE0E", fan_on: "✻", fan_off: "✻",
@@ -2158,6 +2288,7 @@
       connected: "⇆", disconnected: "⇆", brownout_reset: "⚠\uFE0E", application_crash: "⚠\uFE0E",
       watchdog_reset: "⚠\uFE0E", network_unreachable: "⚠\uFE0E", network_recovered: "✓",
       web_server_down: "⚠\uFE0E", web_server_recovered: "✓",
+      settings_memory_damaged: "⚠\uFE0E", settings_backup_downloaded: "⬇\uFE0E",
       wifi_lost: "⚠\uFE0E", wifi_restored: "✓", wifi_unstable: "⚠\uFE0E", wifi_roamed: "⇆", firmware_updated: "⬇\uFE0E", param_changed: "✎\uFE0E",
       https_fallback: "⚠\uFE0E", ext_sensor_lost: "⚠\uFE0E", ext_sensor_restored: "✓",
       fault_capture_suppressed: "‖"
@@ -2216,6 +2347,11 @@
         }
         case "wifi_unstable": return event.drops != null ? `${event.drops} short drops in an hour` : "";
         case "wifi_roamed": return event.to_rssi_dbm != null ? `${event.from_rssi_dbm} → ${event.to_rssi_dbm} dBm, channel ${event.channel}` : "";
+        case "settings_memory_damaged":
+          if (event.mode === "ram") return event.not_loaded > 0
+            ? `${event.not_loaded === 1 ? "1 setting" : `${event.not_loaded} settings`} not loaded; changes won't be kept after a restart`
+            : "Settings loaded; changes won't be kept after a restart";
+          return event.new_version ? "Saved by a newer firmware; using default settings" : "Using default settings until repaired";
         case "firmware_updated": return event.to_version ? `${event.from_version || "?"} → ${event.to_version}` : "";
         case "param_changed": {
           if (event.diag === "register_written")
@@ -2275,7 +2411,7 @@
     function eventMarkup(e) {
       const detail = eventDetail(e);
       const help = (e.type === "error_appeared" || e.type === "fault_capture_suppressed") ? helpLink(e.help_url) : "";
-      return `<article class="event tone-${eventTones[e.type] || "muted"}" data-event-type="${esc(e.type)}">
+      return `<article class="event tone-${eventTone(e)}" data-event-type="${esc(e.type)}">
         <span class="event-icon" aria-hidden="true">${eventIcons[e.type] || "•"}</span>
         <div><div class="event-title">${esc(eventName(e))}</div>${detail ? `<div class="event-detail">${esc(detail)}</div>` : ""}${
           help ? `<div class="event-help">${help}</div>` : ""}</div>
@@ -2596,7 +2732,7 @@
       return `<div class="grid"><section class="card"><h2>Authentication</h2>
         <div class="notice">Web login and API-key authentication are always required.</div>
         <h3 style="margin-top:24px">Credentials</h3><form data-form="credentials" data-gate><div class="field"><label>Username</label><input name="username" autocapitalize="none" autocorrect="off" spellcheck="false" value="${esc(state.security.username || "arctic")}"></div>
-          <div class="field"><label>New password</label><input name="password" type="password" minlength="8" autocomplete="new-password"></div><button class="btn" type="submit">Save credentials</button></form>
+          <div class="field"><label>New password</label><input name="password" type="password" minlength="8" autocomplete="new-password"></div>${nvsMode() === "degraded" ? `<div class="field"><label for="sec_pairing_code">One-time code</label><input id="sec_pairing_code" name="pairing_code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required data-testid="security-pairing-code"><div class="metric-sub">The saved settings aren't loaded, so a change needs the code from the controller's screen: Settings &rarr; Security &rarr; Show One-Time Code.</div></div>` : ""}<button class="btn" type="submit">Save credentials</button></form>
         <h3 style="margin-top:24px">API key</h3><div class="field"><input readonly value="${esc(state.security.api_key || "")}"></div>
         <div class="btn-row"><button class="btn" data-action="copy-key">Copy</button><button class="btn danger" data-action="regenerate-key">Regenerate</button></div></section>
         <section class="card"><div class="card-head"><h2>TLS certificate</h2><span class="badge ${state.tls.https_active?"good":state.tls.https_failed?"bad":""}" data-tls-badge>${state.tls.https_active?"HTTPS":state.tls.https_failed?"HTTPS failed":state.tls.has_certs?"Restart required":"HTTP"}</span></div>
@@ -2929,7 +3065,13 @@
         <div class="kv"><span>Platform</span><strong>${esc(state.info.platform || "--")}</strong></div>
         <div class="kv"><span>Free memory</span><strong>${fmtBytes(state.info.free_heap)}</strong></div>
         <p><button class="btn" data-action="reboot">Restart controller</button></p>
+        ${settingsBackupAvailable() ? `<details class="fold" data-fold="settings-backup" ${foldOpen("settings-backup")}><summary>Settings backup</summary>
+          <p>Download a copy of the controller's saved settings. Your installer or support can use it to recover them if the settings memory is damaged.</p>
+          <div class="notice"><strong>This file contains passwords.</strong> It includes your WiFi password and the keys that Home Assistant and other apps use to sign in to this controller. Only share it with someone you trust, and never post it publicly.</div>
+          <p class="metric-sub">This is the copy taken when the controller last started. Changes made since then aren't in it.</p>${settingsBackupHttpWarning()}
+          <p>${settingsBackupButton()}</p><div class="sm-backup-slot">${settingsBackupError()}</div></details>` : ""}
         <details class="fold danger" data-fold="factory-reset" ${foldOpen("factory-reset")}><summary>Factory reset</summary>
+          ${settingsMemoryActive() ? `<div class="notice" data-testid="factory-reset-settings-memory-notice">${esc(smFactoryNotice())}</div>` : ""}
           <div class="notice bad">Permanently erases WiFi, settings, certificates, event history, and stored files.</div>
           <p><button class="btn danger" data-action="factory-reset">Erase and reset</button></p></details></section>`;
     }
@@ -2959,7 +3101,7 @@
       const hint = auth.loginFailures >= LOGIN_RECOVERY_HINT_AFTER && cooldown === 0
         ? `<br><span class="login-hint">Forgotten it? Use <strong>Forgot password?</strong> below to reset it with a code from the controller screen.</span>` : "";
       return `<div class="login"><form class="card login-card${auth.loginShake ? " shake" : ""}" data-form="login"><div class="brand" style="margin-bottom:20px"><div class="brand-mark">A</div><span>Arctic Controller</span></div>
-        <h1>Sign in</h1><p class="metric-sub">Enter the controller credentials.</p>
+        ${settingsMemoryBanner()}<h1>Sign in</h1><p class="metric-sub">Enter the controller credentials.</p>
         <div class="login-error" role="alert" aria-live="assertive">${message ? `<div class="notice bad" style="margin:0 0 16px"><span class="login-message">${esc(message)}</span>${hint}</div>` : ""}</div>
         <div class="field"><label>Username</label><input name="username" value="${esc(auth.loginUsername)}" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required></div>
         <div class="field"><label>Password</label><input name="password" type="password" autocomplete="current-password"${failed ? ` aria-invalid="true"` : ""} required></div>
@@ -3000,8 +3142,9 @@
       const recovering = state.auth.recovering && !state.auth.changeRequired;
       return `<div class="login"><form class="card login-card" data-form="change-credentials">
         <div class="brand" style="margin-bottom:20px"><div class="brand-mark">A</div><span>Arctic Controller</span></div>
-        <h1>${recovering ? "Reset your password" : "Secure this controller"}</h1>
+        ${settingsMemoryBanner()}<h1>${recovering ? "Reset your password" : "Secure this controller"}</h1>
         <p class="metric-sub">Enter the six-digit code from the controller's screen${recovering ? " to choose a new username and password." : " to set your own password."}</p>
+        ${nvsMode() === "degraded" ? `<div class="notice" style="margin:0 0 16px" data-testid="secure-settings-memory-notice">The controller couldn't load its saved settings, so your usual password won't work for now. Enter the code from the controller's screen to set a temporary one. It lasts until the controller restarts.</div>` : ""}
         ${state.auth.recoveryError ? `<div class="notice bad" style="margin:0 0 16px">${esc(state.auth.recoveryError)}</div>` : ""}
         <div class="field">
           <div class="field-label"><label for="pairing_code">One-time code</label>
@@ -4317,6 +4460,7 @@
           state.auth.loginUsername = "";
           state.auth.loginCooldownUntil = 0;
           const auth = await api("/api/auth/status");
+          state.auth.nvsMode = auth.nvs_recovery?.mode || "flash";
           state.auth.loggedIn = !!auth.session_valid;
           state.auth.changeRequired = !!auth.credentials_change_required;
           if (!state.auth.changeRequired) await loadCore();
@@ -4450,7 +4594,9 @@
         await loadSettings(); render();
       }
       if (type === "credentials") {
-        await mutate("/api/auth/credentials", jsonOptions("POST", { username: data.get("username"), password: data.get("password") }), "Credentials saved");
+        const credBody = { username: data.get("username"), password: data.get("password") };
+        if (data.get("pairing_code")) credBody.pairing_code = data.get("pairing_code");
+        await mutate("/api/auth/credentials", jsonOptions("POST", credBody), "Credentials saved");
         state.security.username = data.get("username");
         render();
       }
@@ -5239,8 +5385,14 @@
       if (action === "clear-logs" && await askConfirm({ title: "Clear controller logs?", confirmLabel: "Clear logs", danger: true })) {
         await mutate("/api/logs", { method: "DELETE" }, "Logs cleared"); state.logs = []; state.logSeq = 0; render();
       }
+      if (action === "settings-memory-details") showSettingsMemoryDialog();
+      if (action === "settings-memory-close") closeOverlay();
+      if (action === "settings-backup") await downloadSettingsBackup();
+      if (action === "settings-backup-dismiss") { state.smBackupError = false; refreshSettingsBackupControls(); }
       if (action === "factory-reset" && await askConfirm({ title: "Factory reset this controller?",
-        message: "This permanently erases all settings, history, and pairings. It cannot be undone.",
+        ...(settingsMemoryActive()
+          ? { html: `<div class="notice" style="margin-bottom:10px" data-testid="factory-reset-settings-memory-notice">${esc(SM_FACTORY_NOTICE)}</div><p>This permanently erases all settings, history, and pairings. It cannot be undone.</p>` }
+          : { message: "This permanently erases all settings, history, and pairings. It cannot be undone." }),
         confirmLabel: "Erase controller", danger: true, typePhrase: "factory-reset" })) {
         await mutate("/api/factory-reset", jsonOptions("POST", { confirm: "factory-reset" }), "Factory reset started");
       }
@@ -5429,17 +5581,47 @@
     window.addEventListener("hashchange", navigateFromLocation);
     window.addEventListener("popstate", navigateFromLocation);
 
+    // The first request after a Wi-Fi blip can lose its response on the
+    // controller's side; lwIP resends it only after its retransmit timeout
+    // (~3 s, doubling), which would leave the page blank. Give up after 4 s,
+    // closing that connection, and ask again on a fresh one. Only network
+    // errors and timeouts are retried; an HTTP or JSON error is not. A
+    // non-2xx answer is rejected before its body is read (no retry), so an
+    // error body is never taken for auth state.
+    async function fetchAuthStatus(attempts = 3, timeoutMs = 4000) {
+      for (let attempt = 1; ; attempt++) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), timeoutMs);
+        try {
+          const response = await fetch("/api/auth/status", { signal: ctl.signal });
+          if (!response.ok) {
+            response.body?.cancel().catch(() => {});
+            const error = new Error(`HTTP ${response.status}`);
+            error.status = response.status;
+            throw error;
+          }
+          return await response.json();
+        } catch (error) {
+          const network = error?.name === "AbortError" || error instanceof TypeError;
+          if (!network || attempt >= attempts) throw error;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+
     async function init() {
       routeFromHash();
       state.otaInstall = restoreInstall();
       try {
-        const auth = await fetch("/api/auth/status").then(r => r.json());
+        const auth = await fetchAuthStatus();
         state.auth = {
           ...state.auth,
           checked: true,
           required: true,
           loggedIn: !!auth.session_valid,
-          changeRequired: !!auth.credentials_change_required
+          changeRequired: !!auth.credentials_change_required,
+          nvsMode: auth.nvs_recovery?.mode || "flash"
         };
         if (state.auth.loggedIn && !state.auth.changeRequired) {
           render();
@@ -5462,7 +5644,8 @@
         }
       } catch (error) {
         state.auth.checked = true;
-        toast(`Controller unavailable: ${error.message}`, "bad");
+        // 401 means "not signed in": the login card, as before, no toast.
+        if (error.status !== 401) toast(`Controller unavailable: ${error.message}`, "bad");
       }
       if (state.route === "events" && document.activeElement?.id === "event-search") refreshEventResults();
       else render();

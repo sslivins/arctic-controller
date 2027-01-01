@@ -10,6 +10,8 @@
 #include "dhcp_hostname.h"
 #include "wifi_supervisor.h"
 #include "app_preferences.h"
+#include "nvs_guard.h"
+#include "net_diag.h"
 #include <string.h>
 #include <esp_wifi.h>
 #include <esp_event.h>
@@ -233,6 +235,15 @@ bool wifi_mgr_init(void)
         ESP_LOGW(TAG, "WiFi manager already initialized");
         return true;
     }
+
+    // No settings store at all (#461): network features stay off for this
+    // boot. Nothing set up now could be kept, the web sign-in would be the
+    // factory one, and Wi-Fi itself keeps its state in NVS. Local control on
+    // the touchscreen keeps working.
+    if (!nvs_guard_has_store()) {
+        ESP_LOGW(TAG, "No settings store: WiFi stays off this boot");
+        return false;
+    }
     
     ESP_LOGI(TAG, "Initializing WiFi manager...");
     
@@ -264,6 +275,7 @@ bool wifi_mgr_init(void)
         ESP_LOGE(TAG, "esp_netif_init failed: %s", esp_err_to_name(ret));
         return false;
     }
+    net_diag_set_tcpip_ready();
     
     // Create default event loop
     ret = esp_event_loop_create_default();

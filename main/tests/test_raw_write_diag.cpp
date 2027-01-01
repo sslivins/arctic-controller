@@ -109,7 +109,20 @@ int main()
     CHECK((int)EVENT_PARAM_CHANGED == 34);
     CHECK((int)EVENT_PARAM_CHANGED < 35);        // v3.16.0's EVENT_TYPE_COUNT
     CHECK((int)EVENT_FAULT_CAPTURE_SUPPRESSED == 35);
-    CHECK((int)EVENT_TYPE_COUNT == 36);
+    // 3.19.0 (#461) appends 36/37; the 3.16.1+ reader skips unknown types.
+    CHECK((int)EVENT_SETTINGS_MEMORY_DAMAGED == 36);
+    CHECK((int)EVENT_SETTINGS_BACKUP_DOWNLOADED == 37);
+    CHECK((int)EVENT_TYPE_COUNT == 38);
+    {
+        const uint32_t p = event_settings_memory_pack(EVENT_SETTINGS_MEMORY_DEFAULTS,
+                                                      EVENT_SETTINGS_MEMORY_REASON_NEW_VERSION, 70000);
+        CHECK(event_settings_memory_mode(p) == EVENT_SETTINGS_MEMORY_DEFAULTS);
+        CHECK(event_settings_memory_reason(p) == EVENT_SETTINGS_MEMORY_REASON_NEW_VERSION);
+        CHECK(event_settings_memory_lost(p) == 0xFFFF);  // clamped
+        const uint32_t q = event_settings_memory_pack(EVENT_SETTINGS_MEMORY_RAM, 1, 3);
+        CHECK(event_settings_memory_mode(q) == 1 && event_settings_memory_reason(q) == 1 &&
+              event_settings_memory_lost(q) == 3);
+    }
     const uint32_t diag[] = {
         raw_write_diag::event_payload(36, true, 129, 1, 0),
         raw_write_diag::event_payload(57, false, 0, 96, (unsigned)arctic::MaconResult::NoResponse),

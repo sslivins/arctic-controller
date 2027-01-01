@@ -5,6 +5,7 @@
 #include "sdkconfig.h"
 #include <cmath>
 #include "api_server.h"
+#include "filename_slug.h"
 #include "settings/settings_display_screen.h"
 #include "app_preferences.h"
 #include "http_response.h"
@@ -19,6 +20,7 @@
 #include "weather.h"
 #include "ota_manager.h"
 #include "ota_commit.h"
+#include "nvs_guard.h"
 #include "auth_manager.h"
 #include "ha_integration.h"
 #include "setup_pairing.h"
@@ -54,6 +56,7 @@
 #include "fault_help_links.h"
 #include "factory_reset.h"
 #include "boot_stats.h"
+#include "boot_evidence.h"
 #include "fault_notice.h"
 #include "ext_sensor_notice.h"
 #include "fault_history.h"
@@ -345,6 +348,7 @@ static esp_err_t notifications_get_handler(httpd_req_t* req);
 static esp_err_t events_get_handler(httpd_req_t* req);
 static esp_err_t events_clear_handler(httpd_req_t* req);
 static esp_err_t brownout_clear_handler(httpd_req_t* req);
+static esp_err_t boot_evidence_get_handler(httpd_req_t* req);
 static esp_err_t fault_notice_clear_handler(httpd_req_t* req);
 static esp_err_t ext_sensor_notice_clear_handler(httpd_req_t* req);
 static esp_err_t display_brightness_get_handler(httpd_req_t* req);
@@ -356,6 +360,7 @@ static esp_err_t logs_get_handler(httpd_req_t* req);
 static esp_err_t logs_clear_handler(httpd_req_t* req);
 static esp_err_t logs_persisted_get_handler(httpd_req_t* req);
 static esp_err_t logs_coredump_get_handler(httpd_req_t* req);
+static esp_err_t diagnostics_nvs_image_get_handler(httpd_req_t* req);
 static esp_err_t logs_coredump_delete_handler(httpd_req_t* req);
 static esp_err_t screenshot_get_handler(httpd_req_t* req);
 
@@ -1797,6 +1802,15 @@ static bool api_server_start_locked(void)
     };
     REGISTER_URI(brownout_clear_uri);
 
+    // GET /api/boot-evidence - Boot evidence ring, pin and platform (#459)
+    httpd_uri_t boot_evidence_get_uri = {
+        .uri = "/api/boot-evidence",
+        .method = HTTP_GET,
+        .handler = boot_evidence_get_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(boot_evidence_get_uri);
+
     // POST /api/heatpump/fault-notice/clear - Acknowledge heat pump problems
     httpd_uri_t fault_notice_clear_uri = {
         .uri = "/api/heatpump/fault-notice/clear",
@@ -1892,6 +1906,15 @@ static bool api_server_start_locked(void)
         .user_ctx = NULL
     };
     REGISTER_URI(logs_coredump_get_uri);
+
+    // GET /api/diagnostics/nvs-image - settings backup (#461; 404 normally)
+    httpd_uri_t nvs_image_uri = {
+        .uri = "/api/diagnostics/nvs-image",
+        .method = HTTP_GET,
+        .handler = diagnostics_nvs_image_get_handler,
+        .user_ctx = NULL
+    };
+    REGISTER_URI(nvs_image_uri);
     httpd_uri_t logs_coredump_delete_uri = {
         .uri = "/api/logs/coredump",
         .method = HTTP_DELETE,
@@ -2725,6 +2748,63 @@ static esp_err_t health_get_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// Settings memory state (#461, nvs_guard). `full` is for authenticated
+// callers: the reason, counts, names of settings that didn't load and the
+// rescue measurements. Without it only the mode is reported, which the sign-in
+// page needs before anyone can sign in.
+static void add_nvs_recovery(cJSON* parent, bool full)
+{
+    cJSON* o = cJSON_AddObjectToObject(parent, "nvs_recovery");
+    if (!o) return;
+    cJSON_AddStringToObject(o, "mode", nvs_guard_mode_key(nvs_guard_mode()));
+    if (!full) return;
+    cJSON_AddStringToObject(o, "reason", nvs_guard_reason_key(nvs_guard_reason()));
+    cJSON_AddBoolToObject(o, "new_version", nvs_guard_new_version());
+    cJSON_AddBoolToObject(o, "persistent", nvs_guard_persistent());
+    cJSON_AddBoolToObject(o, "has_store", nvs_guard_has_store());
+    size_t snap_len = 0;
+    cJSON_AddBoolToObject(o, "backup_available", nvs_guard_snapshot(&snap_len) != nullptr);
+    cJSON_AddNumberToObject(o, "lost", nvs_guard_lost_count());
+    cJSON_AddNumberToObject(o, "absent", nvs_guard_absent_count());
+    cJSON_AddNumberToObject(o, "possibly_replaced", nvs_guard_replaced_count());
+    cJSON_AddNumberToObject(o, "unidentified", nvs_guard_unidentified_count());
+    // scan_complete only for a scan that actually ran (RAM mode); Defaults
+    // and no-store boots never scan, so they report scan_ran false instead.
+    cJSON_AddBoolToObject(o, "scan_ran", nvs_guard_scan_ran());
+    if (nvs_guard_scan_ran()) cJSON_AddBoolToObject(o, "scan_complete", nvs_guard_scan_complete());
+    cJSON* names = cJSON_AddArrayToObject(o, "lost_names");
+    for (uint32_t i = 0; names && i < nvs_guard_lost_name_count(); ++i) {
+        cJSON_AddItemToArray(names, cJSON_CreateString(nvs_guard_lost_name(i)));
+    }
+    cJSON* dropped = cJSON_AddArrayToObject(o, "dropped_groups");
+    for (uint32_t i = 0; dropped && i < nvs_guard_dropped_group_count(); ++i) {
+        cJSON_AddItemToArray(dropped, cJSON_CreateString(nvs_guard_dropped_group(i)));
+    }
+    if (nvs_guard_mode() != NVS_STORE_FLASH) {
+        const nvs_guard_metrics_t* m = nvs_guard_metrics();
+        cJSON* mj = cJSON_AddObjectToObject(o, "metrics");
+        if (m && mj) {
+            cJSON_AddNumberToObject(mj, "total_us", m->total_us);
+            cJSON_AddNumberToObject(mj, "snapshot_us", m->snapshot_us);
+            cJSON_AddNumberToObject(mj, "mount_us", m->mount_us);
+            cJSON_AddNumberToObject(mj, "psram_retained", m->psram_retained);
+            cJSON_AddNumberToObject(mj, "internal_free_before", m->internal_free_before);
+            cJSON_AddNumberToObject(mj, "internal_free_after", m->internal_free_after);
+            cJSON_AddNumberToObject(mj, "internal_largest_after", m->internal_largest_after);
+            cJSON_AddNumberToObject(mj, "stack_hwm_bytes", m->stack_hwm_bytes);
+            cJSON_AddNumberToObject(mj, "max_step_us", m->max_step_us);
+            cJSON_AddNumberToObject(mj, "yields", m->yields);
+            cJSON_AddNumberToObject(mj, "internal_min_free", m->internal_min_free);
+            cJSON_AddNumberToObject(mj, "scan_us", m->scan_us);
+            cJSON_AddNumberToObject(mj, "scan_max_step_us", m->scan_max_step_us);
+            cJSON_AddNumberToObject(mj, "scan_steps", m->scan_steps);
+            cJSON_AddNumberToObject(mj, "scan_yields", m->scan_yields);
+        }
+    }
+    const char* fixture = nvs_guard_fixture();
+    if (fixture) cJSON_AddStringToObject(o, "fixture", fixture);
+}
+
 static esp_err_t status_get_handler(httpd_req_t* req)
 {
     if (!check_api_auth(req)) {
@@ -2740,6 +2820,9 @@ static esp_err_t status_get_handler(httpd_req_t* req)
     cJSON_AddStringToObject(root, "device", "Arctic Heat Pump Controller");
     cJSON_AddStringToObject(root, "hostname", hostname);
     cJSON_AddNumberToObject(root, "uptime_ms", (double)xTaskGetTickCount() * portTICK_PERIOD_MS);
+    add_nvs_recovery(root, true);
+    // This boot's reset marker observation (#459). RAM only.
+    boot_evidence_add_current(root, "boot_evidence");
 
     // arctic-macon library identity: a peer (e.g. the arctic-simulator) built
     // against a different register layout or fault catalog reports different
@@ -4796,6 +4879,9 @@ static esp_err_t auth_status_get_handler(httpd_req_t* req)
     cJSON_AddBoolToObject(
         root, "credentials_change_required",
         auth_mgr_credentials_change_required());
+    // Settings memory mode only (#461): the sign-in and secure pages show the
+    // banner before anyone has signed in. Details are in /api/status.
+    add_nvs_recovery(root, false);
     
     char* json_str = cJSON_PrintUnformatted(root);
     httpd_resp_sendstr(req, json_str);
@@ -4925,11 +5011,15 @@ static esp_err_t auth_credentials_post_handler(httpd_req_t* req)
         return ESP_OK;
     }
 
-    if (auth_mgr_credentials_change_required() || !has_session) {
+    if (auth_mgr_credentials_change_required() || !has_session ||
+        nvs_guard_mode() == NVS_STORE_DEGRADED) {
         // A code is required when the controller still holds the factory
         // sign-in (first-time setup) and when the caller has no session at
         // all (password recovery). Both are cases where presence at the
         // controller is the only thing that can authorise the change.
+        // With the saved settings not loaded (#461) the sign-in was set up
+        // this boot from the controller's screen, so every later change
+        // needs the code too.
         if (!cJSON_IsString(pairing_code) ||
             pairing_code->valuestring == NULL) {
             cJSON_Delete(root);
@@ -9048,14 +9138,58 @@ static esp_err_t brownout_clear_handler(httpd_req_t* req)
         return ESP_OK;
     }
     set_json_content_type(req);
+
+    // #461: outside flash mode nothing here can be saved. Refuse the whole
+    // clear (counters, badge and pin) rather than clearing RAM copies that
+    // would come back at the next restart.
+    if (!nvs_guard_persistent()) {
+        char refused[256];
+        boot_evidence_brownout_clear_refused(refused, sizeof(refused));
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_sendstr(req, refused);
+        return ESP_OK;
+    }
     
-    boot_stats_clear();
+    // RAM counters clear even if saving them fails; the response says which.
+    const esp_err_t counters_err = boot_stats_clear();
     // Also clear the brownout notification badge so acknowledging the counter
     // from the web/API dismisses the bell everywhere.
     bsp_display_lock(0);
     status_bar_clear_notification(STATUS_BAR_NOTIFY_BROWNOUT);
     bsp_display_unlock();
-    httpd_resp_sendstr(req, "{\"success\":true}");
+    // The pinned boot-evidence pair (#459) is cleared here only, never by the
+    // panel's badge acknowledgement (which calls boot_stats_clear() alone).
+    char body[320];
+    const int status = boot_evidence_brownout_clear(counters_err, body, sizeof(body));
+    if (status != 200) httpd_resp_set_status(req, "500 Internal Server Error");
+    httpd_resp_sendstr(req, body);
+    return ESP_OK;
+}
+
+// GET /api/boot-evidence - Boot evidence (#459): marker, platform identity,
+// this boot's record, the last 8 saved boot records and the pinned pair.
+// Read-only; built from a RAM snapshot (no flash I/O).
+static esp_err_t boot_evidence_get_handler(httpd_req_t* req)
+{
+    if (!check_api_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    cJSON* root = boot_evidence_create_json();
+    if (root == nullptr) {
+        send_json_error(req, "503 Service Unavailable", "Out of memory");
+        return ESP_OK;
+    }
+    char* json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (json == nullptr) {
+        send_json_error(req, "503 Service Unavailable", "Out of memory");
+        return ESP_OK;
+    }
+    set_json_content_type(req);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr(req, json);
+    free(json);
     return ESP_OK;
 }
 
@@ -9500,6 +9634,106 @@ static esp_err_t logs_coredump_get_handler(httpd_req_t* req)
     }
     free(buf);
     httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+// GET /api/diagnostics/nvs-image - the settings partition image (#461).
+//
+// Only exists while the unit runs from a RAM copy or defaults: it serves the
+// snapshot nvs_guard took from flash at the failed mount, so it is never a
+// mix of old and new data and never reads live flash. 404 "no_snapshot" in
+// the normal case. The image holds Wi-Fi passwords, API keys and the TLS key,
+// so it needs a completed admin browser session (no API key, no integration
+// credential). In HTTP mode (no admin certificate) it crosses the LAN in the
+// clear, like every other admin response; see docs/openapi.yaml.
+static bool nvs_image_auth_ok(httpd_req_t* req)
+{
+    return auth_mgr_setup_complete() && check_web_auth(req);
+}
+
+static void nvs_image_filename(char* out, size_t n)
+{
+    // Accents fold to ASCII ("Chalet Été" -> "Chalet-Ete"); MAC if nothing is left.
+    char who[40] = "";
+    if (filename_slug::make(app_prefs_get_device_name(), who, sizeof(who)) == 0) {
+        uint8_t mac[6] = {0};
+        if (wifi_mgr_get_mac_addr(mac)) {
+            snprintf(who, sizeof(who), "%02x%02x%02x", mac[3], mac[4], mac[5]);
+        } else {
+            snprintf(who, sizeof(who), "controller");
+        }
+    }
+    time_t now = time(nullptr);
+    struct tm tm_now = {};
+    localtime_r(&now, &tm_now);
+    if (tm_now.tm_year + 1900 >= 2024) {
+        snprintf(out, n, "attachment; filename=\"arctic-settings-backup-%s-%04d-%02d-%02d.bin\"",
+                 who, tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday);
+    } else {
+        snprintf(out, n, "attachment; filename=\"arctic-settings-backup-%s.bin\"", who);
+    }
+}
+
+// The event goes to the flash journal, which must not be written from the
+// slow_req worker (its stack is in PSRAM, and flash writes turn the cache
+// off). A short-lived task with an internal stack records it instead. At
+// most one is pending; a second download while it runs is logged only.
+static std::atomic<bool> s_backup_event_pending{false};
+
+static void backup_event_task(void*)
+{
+    event_log_record(EVENT_SETTINGS_BACKUP_DOWNLOADED, 0);
+    s_backup_event_pending.store(false);
+    vTaskDelete(nullptr);
+}
+
+static void queue_backup_event(void)
+{
+    if (s_backup_event_pending.exchange(true)) return;
+    if (xTaskCreate(backup_event_task, "nvs_bk_evt", 4096, nullptr, 3, nullptr) != pdPASS) {
+        s_backup_event_pending.store(false);
+        ESP_LOGW(TAG, "settings backup event not recorded (no memory for its task)");
+    }
+}
+
+static esp_err_t diagnostics_nvs_image_get_handler(httpd_req_t* req)
+{
+    size_t len = 0;
+    const uint8_t* img = nvs_guard_snapshot(&len);
+    if (!slow_request_on_worker()) {
+        if (!nvs_image_auth_ok(req)) {
+            send_json_error(req, "401 Unauthorized", "Admin sign-in required");
+            return ESP_OK;
+        }
+        if (!img || len == 0) {
+            httpd_resp_set_status(req, "404 Not Found");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            httpd_resp_sendstr(req, "{\"error\":\"no_snapshot\"}");
+            return ESP_OK;
+        }
+        // 64+ chunks over a slow link: off the server thread.
+        return slow_request_defer(req, diagnostics_nvs_image_get_handler);
+    }
+    // Worker. The snapshot is immutable for the rest of the boot (PSRAM).
+    if (!img || len == 0) return ESP_FAIL;
+    char disposition[128];
+    nvs_image_filename(disposition, sizeof(disposition));
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Content-Disposition", disposition);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    constexpr size_t kChunk = 4096;
+    for (size_t off = 0; off < len; off += kChunk) {
+        if (slow_request_aborting()) return ESP_FAIL;
+        const size_t n = (len - off < kChunk) ? len - off : kChunk;
+        if (httpd_resp_send_chunk(req, reinterpret_cast<const char*>(img + off), n) != ESP_OK) {
+            return ESP_FAIL;   // headers are out; cutting the transfer is the signal
+        }
+    }
+    // Only a transfer that went out in full counts as a download.
+    if (httpd_resp_send_chunk(req, NULL, 0) != ESP_OK) return ESP_FAIL;
+    queue_backup_event();
+    ESP_LOGI(TAG, "settings backup downloaded (%u bytes)", (unsigned)len);
     return ESP_OK;
 }
 

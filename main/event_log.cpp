@@ -91,6 +91,8 @@ static const char* s_event_names[] = {
     "ext_sensor_restored",
     "param_changed",
     "fault_capture_suppressed",
+    "settings_memory_damaged",
+    "settings_backup_downloaded",
 };
 
 static_assert(sizeof(s_event_names) / sizeof(s_event_names[0]) == EVENT_TYPE_COUNT,
@@ -419,6 +421,7 @@ event_category_t event_type_category(event_type_t type) {
         case EVENT_HTTPS_FALLBACK:
         case EVENT_EXT_SENSOR_LOST:
         case EVENT_EXT_SENSOR_RESTORED:
+        case EVENT_SETTINGS_MEMORY_DAMAGED:
             return EVENT_CATEGORY_PROBLEMS;
 
         case EVENT_COMPRESSOR_ON:
@@ -445,6 +448,7 @@ event_category_t event_type_category(event_type_t type) {
         case EVENT_WIFI_ROAMED:
         case EVENT_FIRMWARE_UPDATED:
         case EVENT_FAULT_CAPTURE_SUPPRESSED:
+        case EVENT_SETTINGS_BACKUP_DOWNLOADED:
         default:
             return EVENT_CATEGORY_SYSTEM;
     }

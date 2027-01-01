@@ -28,6 +28,8 @@
 #include "../system_restart.h"
 #include "../heatpump_screen.h"
 #include "i18n/i18n.h"
+#include "../settings_memory_ui.h"
+#include "../nvs_guard.h"
 #include "fonts/fonts.h"
 #include "wifi_manager.h"
 #include <esp_log.h>
@@ -631,6 +633,7 @@ static void show_factory_reset_confirmation(void)
     ui_dialog_set_title_color(state.factory_reset_overlay, lv_color_hex(0xff5a5f));
     ui_dialog_add_text(state.factory_reset_overlay,
                        i18n_get(STR_FACTORY_RESET_WARNING));
+    settings_memory_ui_add_factory_reset_notice(state.factory_reset_overlay);
 
     ui_dialog_add_action(state.factory_reset_overlay, i18n_get(STR_CANCEL),
                          "factory_reset_cancel", UI_DIALOG_ACTION_SECONDARY,
@@ -692,6 +695,9 @@ static void create_menu_list(void)
     lv_obj_set_scrollbar_mode(state.list_container, LV_SCROLLBAR_MODE_AUTO);
     
     // Create setting rows
+    // Settings memory warning (#461): first row, hidden when settings are in flash.
+    settings_memory_ui_create_banner(state.list_container);
+
     state.rows[SETTINGS_WIFI] = create_settings_row(
         state.list_container, LV_SYMBOL_WIFI, 
         i18n_get(STR_SETTINGS_WIFI), "settings_wifi");
@@ -755,6 +761,17 @@ static void create_menu_list(void)
         state.list_container, LV_SYMBOL_IMAGE,
         i18n_get(STR_SETTINGS_WEB),
         "settings_web");
+
+    // No settings store (#461): the network is off this boot, so hide the
+    // network setup that couldn't work or be kept, and Update (it needs the
+    // network). The banner explains.
+    if (nvs_guard_show_no_store()) {
+        const int net_rows[] = {SETTINGS_WIFI, SETTINGS_FIRMWARE, SETTINGS_SECURITY,
+                                SETTINGS_HOME_ASSISTANT, SETTINGS_WEB};
+        for (int r : net_rows) {
+            if (state.rows[r]) lv_obj_add_flag(state.rows[r], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 
     lv_obj_t* name_row = create_settings_row(
         state.list_container, LV_SYMBOL_EDIT,

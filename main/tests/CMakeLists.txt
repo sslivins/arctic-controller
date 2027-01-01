@@ -41,6 +41,7 @@ set(MAIN_HOST_SRCS
   ${MAIN_DIR}/event_log.cpp
   ${MAIN_DIR}/log_persist.cpp
   ${MAIN_DIR}/boot_stats.cpp
+  ${MAIN_DIR}/boot_evidence_store.cpp
   ${MAIN_DIR}/fault_notice.cpp
   ${MAIN_DIR}/ext_sensor_notice.cpp
   ${MAIN_DIR}/fault_history.cpp
@@ -120,6 +121,13 @@ add_executable(test_i18n test_i18n.cpp)
 target_link_libraries(test_i18n PRIVATE arctic_main_host)
 add_test(NAME i18n COMMAND test_i18n)
 
+add_executable(test_filename_slug test_filename_slug.cpp)
+target_include_directories(test_filename_slug PRIVATE ${MAIN_DIR})
+add_test(NAME filename_slug COMMAND test_filename_slug)
+add_executable(test_ota_commit_policy test_ota_commit_policy.cpp)
+target_include_directories(test_ota_commit_policy PRIVATE ${MAIN_DIR})
+add_test(NAME ota_commit_policy COMMAND test_ota_commit_policy)
+
 add_executable(test_nvs_fake test_nvs_fake.cpp)
 target_link_libraries(test_nvs_fake PRIVATE arctic_main_host)
 add_test(NAME nvs_fake COMMAND test_nvs_fake)
@@ -165,6 +173,12 @@ add_test(NAME log_persist COMMAND test_log_persist)
 add_executable(test_boot_stats test_boot_stats.cpp)
 target_link_libraries(test_boot_stats PRIVATE arctic_main_host)
 add_test(NAME boot_stats COMMAND test_boot_stats)
+
+# boot_evidence_store: the boot record ring, the pin rule and the NVS blob
+# (#459). Each "boot" is one store_boot() after reset_for_test().
+add_executable(test_boot_evidence test_boot_evidence.cpp)
+target_link_libraries(test_boot_evidence PRIVATE arctic_main_host)
+add_test(NAME boot_evidence COMMAND test_boot_evidence)
 
 # The "heat pump problems" bell entry: count, flash write throttle, restore on
 # reboot (forked children, like boot_stats) and the localized text.

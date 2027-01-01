@@ -118,6 +118,22 @@ def _open_energy(page: Page, neighbours: bool = True) -> None:
                 page.get_by_role("tab", name="Energy").click()
 
 
+def _settled_hit(page: Page, day: dt.date):
+    """The hit target for ``day`` in the live 30-day view, after the chart has
+    settled.
+
+    The first render already has the window's hit targets; the neighbour
+    fetch then redraws the chart, which replaces every node. If that redraw
+    lands between resolving the locator and measuring it, bounding_box()
+    returns None. A bar for the day before the window exists only after the
+    neighbour redraw, so wait for it first."""
+    before = (TODAY - dt.timedelta(days=30)).isoformat()
+    expect(page.locator(f'.en-chart .tsbars-bar[data-key="{before}"]').first).to_be_attached()
+    hit = page.locator(f'.en-chart .tsbars-hit[data-key="{day.isoformat()}"]')
+    expect(hit).to_be_visible()  # laid out, so bounding_box() isn't None
+    return hit, hit.bounding_box()
+
+
 def _drag(page: Page, x: float, y: float, dx: float, release: bool = True) -> None:
     page.mouse.move(x, y)
     page.mouse.down()
@@ -227,9 +243,7 @@ class TestEnergyPage:
         _open_energy(page)
         rng = page.locator(".en-range-text")
         latest_text = rng.inner_text()
-        hit = page.locator(f'.en-chart .tsbars-hit[data-key="{(TODAY - dt.timedelta(days=15)).isoformat()}"]')
-        expect(hit).to_have_count(1)  # neighbour bars render after their fetch
-        box = hit.bounding_box()
+        _, box = _settled_hit(page, TODAY - dt.timedelta(days=15))
         x, y, day_px = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, box["width"]
 
         # Mid-drag the bars (and the days before the window) slide; the axes don't.
@@ -260,10 +274,7 @@ class TestEnergyPage:
     def test_drag_past_today_springs_back(self, mocked_energy: Page, page_errors):
         page = mocked_energy
         _open_energy(page)
-        hit = page.locator(f'.en-chart .tsbars-hit[data-key="{(TODAY - dt.timedelta(days=15)).isoformat()}"]')
-        expect(hit).to_have_count(1)  # neighbour bars render after their fetch
-        expect(hit).to_be_visible()  # laid out, so bounding_box() isn't None
-        box = hit.bounding_box()
+        _, box = _settled_hit(page, TODAY - dt.timedelta(days=15))
         _drag(page, box["x"], box["y"] + box["height"] / 2, -box["width"] * 6)
         chart = page.locator(".en-chart")
         expect(chart).not_to_have_class(re.compile("panning"))

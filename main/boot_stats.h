@@ -77,8 +77,10 @@ const char* boot_stats_reset_reason_name(esp_reset_reason_t reason);
 
 /**
  * @brief Reset the persistent brownout counter to zero (e.g. before a test).
+ *        The RAM counters are always cleared. Returns ESP_OK only when the
+ *        zeroed counters were committed to NVS; otherwise the first NVS error.
  */
-void boot_stats_clear(void);
+esp_err_t boot_stats_clear(void);
 
 /**
  * @brief Number of consecutive crash-induced reboots (panic / task WDT /

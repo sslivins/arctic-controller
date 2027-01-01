@@ -144,6 +144,8 @@ static string_id_t event_type_to_str_id(event_type_t type) {
         case EVENT_EXT_SENSOR_RESTORED: return STR_EVENT_EXT_SENSOR_RESTORED;
         case EVENT_PARAM_CHANGED:       return STR_EVENT_PARAM_CHANGED;
         case EVENT_FAULT_CAPTURE_SUPPRESSED: return STR_EVENT_FAULT_CAPTURE_SUPPRESSED;
+        case EVENT_SETTINGS_MEMORY_DAMAGED: return STR_EVENT_SETTINGS_MEMORY_DAMAGED;
+        case EVENT_SETTINGS_BACKUP_DOWNLOADED: return STR_EVENT_SETTINGS_BACKUP_DOWNLOADED;
         default:                    return STR_EVENT_SYSTEM_START;
     }
 }
@@ -201,6 +203,8 @@ static const char* event_type_icon(event_type_t type) {
         case EVENT_EXT_SENSOR_RESTORED: return LV_SYMBOL_OK;
         case EVENT_PARAM_CHANGED:       return LV_SYMBOL_EDIT;
         case EVENT_FAULT_CAPTURE_SUPPRESSED: return LV_SYMBOL_PAUSE;
+        case EVENT_SETTINGS_MEMORY_DAMAGED: return LV_SYMBOL_WARNING;
+        case EVENT_SETTINGS_BACKUP_DOWNLOADED: return LV_SYMBOL_DOWNLOAD;
         default:                    return LV_SYMBOL_FILE;
     }
 }
@@ -245,12 +249,23 @@ static lv_color_t event_type_color(event_type_t type) {
         case EVENT_PARAM_CHANGED:
         case EVENT_SYSTEM_START:
         case EVENT_FIRMWARE_UPDATED:
+        case EVENT_SETTINGS_BACKUP_DOWNLOADED:
             return COLOR_ACCENT;
         
         case EVENT_FAULT_CAPTURE_SUPPRESSED:
         default:
             return COLOR_TEXT_DIM;
     }
+}
+
+// Tone for one entry: the settings-memory event is amber when the settings
+// were loaded (RAM) and red when the controller runs on defaults (#461).
+static lv_color_t event_entry_color(const event_entry_t* evt) {
+    if (evt->type == EVENT_SETTINGS_MEMORY_DAMAGED) {
+        return event_settings_memory_mode(evt->payload) == EVENT_SETTINGS_MEMORY_RAM
+                   ? COLOR_WARNING : COLOR_ERROR;
+    }
+    return event_type_color(evt->type);
 }
 
 static const char* mode_name_i18n(int mode) {
@@ -435,6 +450,24 @@ static void format_event_detail(char* buf, size_t buf_size, const event_entry_t*
             snprintf(buf, buf_size, i18n_get(STR_EVENT_WIFI_ROAMED_FMT),
                      -(int)(p & 0xFF), -(int)((p >> 8) & 0xFF), (unsigned)((p >> 16) & 0xFF));
             break;
+        case EVENT_SETTINGS_MEMORY_DAMAGED: {
+            const uint32_t lost = event_settings_memory_lost(p);
+            if (event_settings_memory_mode(p) == EVENT_SETTINGS_MEMORY_RAM) {
+                if (lost == 1) {
+                    snprintf(buf, buf_size, "%s", i18n_get(STR_EVENT_SETTINGS_MEMORY_RAM_LOST_ONE));
+                } else if (lost > 0) {
+                    snprintf(buf, buf_size, i18n_get(STR_EVENT_SETTINGS_MEMORY_RAM_LOST_FMT),
+                             (unsigned)lost);
+                } else {
+                    snprintf(buf, buf_size, "%s", i18n_get(STR_EVENT_SETTINGS_MEMORY_RAM));
+                }
+            } else if (event_settings_memory_reason(p) == EVENT_SETTINGS_MEMORY_REASON_NEW_VERSION) {
+                snprintf(buf, buf_size, "%s", i18n_get(STR_EVENT_SETTINGS_MEMORY_NEWER));
+            } else {
+                snprintf(buf, buf_size, "%s", i18n_get(STR_EVENT_SETTINGS_MEMORY_DEFAULTS));
+            }
+            break;
+        }
         case EVENT_FIRMWARE_UPDATED: {
             char from[16], to[16];
             event_firmware_version_format(event_firmware_from(p), from, sizeof(from));
@@ -724,7 +757,7 @@ static void create_event_row(lv_obj_t* parent, const event_entry_t* evt) {
     lv_obj_set_style_pad_column(top_row, 12, LV_PART_MAIN);
 
     // Color indicator bar on left
-    lv_color_t evt_color = event_type_color(evt->type);
+    lv_color_t evt_color = event_entry_color(evt);
     lv_obj_t* indicator = lv_obj_create(top_row);
     lv_obj_add_flag(indicator, LV_OBJ_FLAG_IGNORE_LAYOUT);
     lv_obj_set_size(indicator, 4, LV_PCT(100));

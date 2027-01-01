@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <atomic>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_wifi.h>
@@ -61,8 +62,15 @@ static void count_pcbs_on_tcpip(void* arg)
     xSemaphoreGive(w->done);
 }
 
+// Published by wifi_manager after esp_netif_init(), read from other tasks.
+static std::atomic<bool> s_tcpip_ready{false};
+
+void net_diag_set_tcpip_ready(void) { s_tcpip_ready.store(true, std::memory_order_release); }
+bool net_diag_tcpip_ready(void) { return s_tcpip_ready.load(std::memory_order_acquire); }
+
 static bool sample_pcbs(net_diag_t* out)
 {
+    if (!s_tcpip_ready) return false;
     pcb_walk_t w;
     memset(&w, 0, sizeof(w));
     w.done = xSemaphoreCreateBinary();
@@ -203,6 +211,12 @@ void net_diag_sample_counters(net_diag_counters_t* out)
     uint32_t q = 0, sent = 0, rx = 0;
     esp_hosted_get_sta_pkt_counts(&q, &sent, &rx);
 
+    if (!s_tcpip_ready) {
+        out->hosted_q = q;
+        out->hosted_sent = sent;
+        out->hosted_rx = rx;
+        return;
+    }
     if (!s_counter_done) {
         s_counter_done = xSemaphoreCreateBinary();
     }
@@ -277,6 +291,10 @@ void net_diag_log_snapshot(void)
                  d.free_internal, d.min_free_internal, d.largest_free_internal,
                  d.free_psram,
                  d.tcp_active, d.tcp_time_wait, d.tcp_bound, d.tcp_listen, wifi);
+    } else if (!s_tcpip_ready) {
+        ESP_LOGI(TAG, "heap int=%u (min %u, largest %u) psram=%u | tcp n/a (network stack not started) | %s",
+                 d.free_internal, d.min_free_internal, d.largest_free_internal,
+                 d.free_psram, wifi);
     } else {
         // A timed-out PCB walk is itself a strong wedge signal: the tcpip thread
         // did not service our callback within 1s.

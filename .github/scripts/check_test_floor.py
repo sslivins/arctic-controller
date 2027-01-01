@@ -119,6 +119,10 @@ BENIGN_SKIP_PATTERNS = [
     # otherwise.
     r"no bacnet device discoverable",
     r"no bacnet discovery/manual control available",
+    # Boot evidence hardware checks (#459) reset the device: manual runs on a
+    # desk unit only, and each module needs the matching marker-write build.
+    r"resets the device; manual only",
+    r"^write-(?:disabled|enabled) build: run ",
 ]
 
 # Deliberate, tracked gaps: the test is skipped because the feature or the

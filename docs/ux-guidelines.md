@@ -44,6 +44,13 @@ rather than matching the surrounding legacy layout.
   parameters.
 - **Dismissing never commits.** Closing, backing out or tapping outside
   discards. Only an explicit Save commits.
+- **Button labels are never clipped.** A button grows, or its label
+  wraps, to fit the longest language (FR and ES run longer). Check every
+  dialog button in all three languages.
+- **A dialog never runs off the screen.** When its content in the
+  longest language is taller than the window (720 × 1280 touch screen,
+  or the browser viewport), the dialog body scrolls, opens at the title,
+  and its buttons stay reachable. Check the longest state in FR and ES.
 - **Touch targets are at least 60 px tall on the touch screen.**
 - **Web touch targets are at least 44 CSS px** (buttons, icon buttons,
   inputs) in `pointer: coarse` layouts, the same size used across the
@@ -75,6 +82,13 @@ rather than matching the surrounding legacy layout.
 - **Disconnected is red text with a warning icon** (`⚠ Heat pump not
   connected`) in the error colour, the same on every screen and on both
   interfaces.
+- **A controller-wide condition is shown everywhere.** A condition that
+  isn't tied to one screen (such as damaged settings memory) gets a
+  status-bar icon on every device screen, a full banner on Home and at
+  the top of the Settings list, and a banner on every web page,
+  including the sign-in pages. Banners stack in a fixed order: the
+  controller condition, then Demo mode, then the heat pump fault or
+  disconnected banner.
 - **Make controls view-only instead of failing.** If an action can't
   succeed (a write while disconnected), hide or disable it rather than
   letting the user try and then showing an error.
@@ -95,6 +109,16 @@ rather than matching the surrounding legacy layout.
 - Plain, natural wording, not the OEM's terse labels ("Water temperature
   difference too large", not "Temp. difference too large PT."). Don't
   abbreviate words to make them fit; change the layout instead.
+- **Menu paths quote the exact menu labels**, joined with `→`
+  ("Settings → Security → Show One-Time Code"). Build them from the
+  label strings where practical, so a rename can't leave stale text.
+  `›` is not in the device fonts.
+- **A download that contains secrets says so next to its button**, in
+  plain words: what is in it (WiFi password, sign-in keys) and who it is
+  safe to share with.
+- **Don't name a cause the controller hasn't confirmed.** State the
+  condition ("Settings memory damaged"), not a guess at why ("power
+  cut").
 - Canadian spelling ("cancelled", "colour"), but prefer words that read
   naturally in both Canada and the US ("support site", not "support
   centre").
@@ -133,6 +157,12 @@ rather than matching the surrounding legacy layout.
   dark themes (`data-theme`, following `prefers-color-scheme`). Accent is
   Arctic crimson (`#b11f4b` light, `#fd8ea1` dark). Use the variables;
   never hard-code colours.
+- **Amber warnings on the web use an amber border, tint and icon with
+  normal text colour.** Amber text on the light theme fails contrast.
+- **Red is for a fault or something already lost; amber is for a
+  caution.** A notice that says "be careful before you do this" is
+  amber, even when the risk is serious. Notices that caution about the
+  same action use the same colour.
 - **Touch screen**: `UI_COLOR_*` in `main/ui_common.h`. Use these
   constants; never call `lv_color_hex` inline in a screen.
 - **Severity colours** (success, warning, error) mean the same thing on
@@ -184,6 +214,13 @@ part of unrelated work.
   problem, less detail saved"; "Error Cleared" vs "Problem cleared"),
   and the device's fallback detail for an unknown fault ("Error N") is
   not translated.
+- **The web UI is English only.** The touch screen ships EN/FR/ES, but
+  the web UI hard-codes English. Device text that points to a web page
+  ("Settings → System") therefore names a translated label that the
+  web page doesn't show in FR or ES.
+- **Home bottom strip overlaps in French.** On the device Home screen
+  the Running / Starts / Discharge strip runs together in FR
+  ("24 minDémarrages 0/hRefoulement").
 - **Web icon buttons in dark theme.** Outlined icon buttons (such as the
   paired-client remove button) and neutral badges have almost no visible
   edge or fill on dark cards.

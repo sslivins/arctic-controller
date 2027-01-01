@@ -39,6 +39,11 @@
 #include "fonts/fonts.h"
 #include "heatpump_controller.h"
 #include "auth_manager.h"
+#include "nvs_guard.h"
+#include "psa/crypto.h"
+#include "ota_manager.h"
+#include "system_restart.h"
+#include <esp_partition.h>
 #include "setup_pairing.h"
 #include "tls_manager.h"
 #include "app_preferences.h"
@@ -60,6 +65,9 @@
 #include "status_bar.h"
 #include "display_idle.h"
 #include <esp_timer.h>
+#include <hal/wdt_hal.h>
+#include <soc/timer_group_struct.h>
+#include "boot_evidence.h"
 #include "png_encoder.h"
 #include "screenshot_top_layer.h"
 #include "slow_request.h"
@@ -3755,6 +3763,171 @@ static esp_err_t ui_stall_post_handler(httpd_req_t* req)
     return ESP_OK;
 }
 
+// ============================================================================
+// POST /api/test/hw-reset {"kind":"mwdt"|"rwdt_system"|"rwdt_rtc"|"restart",
+//                          "marker":"keep"|"clear"|"0x<hex>"}
+// Forces a specific hardware reset so the boot evidence (#459) can be checked
+// against exact raw reset codes:
+//   mwdt        - TIMG1 (interrupt watchdog) stage 0 set to RESET_SYSTEM -> 0x07
+//   rwdt_system - RTC watchdog stage 0 RESET_SYSTEM                     -> 0x09
+//   rwdt_rtc    - RTC watchdog stage 0 RESET_RTC (resets the LP domain) -> 0x10
+//   restart     - esp_restart()                                         -> 0x03/0x0C
+// `marker` first sets the LP STORE15 marker (default keep). The reset runs from
+// a task pinned to core 0, the core whose tick hook feeds and reconfigures the
+// interrupt watchdog, inside a critical section, so nothing can feed it or put
+// stage 0 back to an interrupt before it fires. Answers 202 first.
+// ============================================================================
+
+enum class HwResetKind : uint8_t { Mwdt, RwdtSystem, RwdtRtc, RwdtRtcNoSpin, Restart };
+
+struct HwResetArgs {
+    HwResetKind kind;
+    bool set_marker;
+    uint32_t marker;
+};
+
+// One reset in flight: set when a request is accepted, never cleared on
+// success (the device resets). Each task gets its own copy of the arguments,
+// so a later request can't change what an accepted one does.
+static portMUX_TYPE s_hw_reset_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_hw_reset_in_flight = false;
+
+static void hw_reset_task(void* arg)
+{
+    const HwResetArgs a = *static_cast<const HwResetArgs*>(arg);
+    free(arg);
+    // Let the 202 reach the client.
+    vTaskDelay(pdMS_TO_TICKS(400));
+    if (a.set_marker) boot_evidence_write_marker(a.marker);
+    ESP_LOGW(TAG, "test: hw-reset kind=%d marker=0x%08lx", (int)a.kind,
+             (unsigned long)boot_evidence_read_marker());
+    if (a.kind == HwResetKind::Restart) {
+        esp_restart();
+    }
+    if (a.kind == HwResetKind::RwdtRtcNoSpin) {
+        // Arm the RTC watchdog's RESET_RTC and carry on: shows whether that
+        // action resets the HP system at all or only the LP domain (#459 V7).
+        wdt_hal_context_t ctx = RWDT_HAL_CONTEXT_DEFAULT();
+        wdt_hal_write_protect_disable(&ctx);
+        wdt_hal_config_stage(&ctx, WDT_STAGE0, 50000, WDT_STAGE_ACTION_RESET_RTC);
+        wdt_hal_enable(&ctx);
+        wdt_hal_feed(&ctx);
+        wdt_hal_write_protect_enable(&ctx);
+        vTaskDelete(nullptr);
+        return;
+    }
+    static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    portENTER_CRITICAL(&mux);
+    if (a.kind == HwResetKind::Mwdt) {
+        wdt_hal_context_t ctx = {};
+        ctx.inst = WDT_MWDT1;
+        ctx.mwdt_dev = &TIMERG1;
+        wdt_hal_write_protect_disable(&ctx);
+        // IWDT ticks are microseconds (int_wdt.c programs its timeouts in us).
+        wdt_hal_config_stage(&ctx, WDT_STAGE0, 100000, WDT_STAGE_ACTION_RESET_SYSTEM);
+        wdt_hal_config_stage(&ctx, WDT_STAGE1, 100000, WDT_STAGE_ACTION_RESET_SYSTEM);
+        wdt_hal_feed(&ctx);
+        wdt_hal_write_protect_enable(&ctx);
+    } else {
+        wdt_hal_context_t ctx = RWDT_HAL_CONTEXT_DEFAULT();
+        const wdt_stage_action_t act = (a.kind == HwResetKind::RwdtRtc)
+                                           ? WDT_STAGE_ACTION_RESET_RTC
+                                           : WDT_STAGE_ACTION_RESET_SYSTEM;
+        wdt_hal_write_protect_disable(&ctx);
+        // RTC slow clock ticks (~136 kHz on the P4): ~0.4 s.
+        wdt_hal_config_stage(&ctx, WDT_STAGE0, 50000, act);
+        wdt_hal_enable(&ctx);
+        wdt_hal_feed(&ctx);
+        wdt_hal_write_protect_enable(&ctx);
+    }
+    for (;;) {
+        // Spin with interrupts off on this core until the watchdog fires.
+    }
+}
+
+// Destructive: unlike most test endpoints this one needs the API key.
+static bool hw_reset_authorized(httpd_req_t* req)
+{
+    if (auth_mgr_credentials_change_required()) return false;
+    char key[AUTH_API_KEY_LEN + 1] = {0};
+    if (httpd_req_get_hdr_value_str(req, "X-API-Key", key, sizeof(key)) != ESP_OK) return false;
+    return auth_mgr_validate_api_key(key);
+}
+
+static esp_err_t hw_reset_post_handler(httpd_req_t* req)
+{
+    if (!hw_reset_authorized(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    CHECK_SESSION_LOCK(req);
+    cJSON* body = nullptr;
+    if (!read_small_json(req, &body) || !body) {
+        cJSON_Delete(body);
+        send_json_error(req, "400 Bad Request", "Body must be {\"kind\":...,\"marker\":...}");
+        return ESP_OK;
+    }
+    const cJSON* kind = cJSON_GetObjectItem(body, "kind");
+    const cJSON* marker = cJSON_GetObjectItem(body, "marker");
+    HwResetArgs a = {HwResetKind::Restart, false, 0};
+    bool ok = cJSON_IsString(kind);
+    if (ok) {
+        if (strcmp(kind->valuestring, "mwdt") == 0) a.kind = HwResetKind::Mwdt;
+        else if (strcmp(kind->valuestring, "rwdt_system") == 0) a.kind = HwResetKind::RwdtSystem;
+        else if (strcmp(kind->valuestring, "rwdt_rtc") == 0) a.kind = HwResetKind::RwdtRtc;
+        else if (strcmp(kind->valuestring, "rwdt_rtc_nospin") == 0) a.kind = HwResetKind::RwdtRtcNoSpin;
+        else if (strcmp(kind->valuestring, "restart") == 0) a.kind = HwResetKind::Restart;
+        else ok = false;
+    }
+    if (ok && marker != nullptr) {
+        if (!cJSON_IsString(marker)) {
+            ok = false;
+        } else if (strcmp(marker->valuestring, "keep") == 0) {
+            a.set_marker = false;
+        } else if (strcmp(marker->valuestring, "clear") == 0) {
+            a.set_marker = true;
+            a.marker = 0;
+        } else {
+            char* end = nullptr;
+            const unsigned long v = strtoul(marker->valuestring, &end, 16);
+            ok = end != marker->valuestring && *end == '\0';
+            a.set_marker = true;
+            a.marker = (uint32_t)v;
+        }
+    }
+    cJSON_Delete(body);
+    if (!ok) {
+        send_json_error(req, "400 Bad Request",
+                        "kind must be mwdt, rwdt_system, rwdt_rtc or restart; "
+                        "marker keep, clear or hex");
+        return ESP_OK;
+    }
+    bool busy;
+    portENTER_CRITICAL(&s_hw_reset_mux);
+    busy = s_hw_reset_in_flight;
+    s_hw_reset_in_flight = true;
+    portEXIT_CRITICAL(&s_hw_reset_mux);
+    if (busy) {
+        send_json_error(req, "409 Conflict", "A reset is already scheduled");
+        return ESP_OK;
+    }
+    HwResetArgs* args = static_cast<HwResetArgs*>(malloc(sizeof(HwResetArgs)));
+    if (args != nullptr) *args = a;
+    if (args == nullptr ||
+        xTaskCreatePinnedToCore(hw_reset_task, "hw_reset", 3072, args, 20, NULL, 0) != pdPASS) {
+        free(args);
+        portENTER_CRITICAL(&s_hw_reset_mux);
+        s_hw_reset_in_flight = false;
+        portEXIT_CRITICAL(&s_hw_reset_mux);
+        send_json_error(req, "503 Service Unavailable", "Cannot start the reset task");
+        return ESP_OK;
+    }
+    set_json_content_type(req);
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_sendstr(req, "{\"success\":true}");
+    return ESP_OK;
+}
+
 static esp_err_t wifi_bounce_post_handler(httpd_req_t* req)
 {
     if (!wifi_mgr_has_saved_credentials()) {
@@ -3936,9 +4109,192 @@ void test_endpoints_register_websocket(httpd_handle_t server)
     reg_test_uri(server, &websocket_feasibility_uri);
 }
 
+// ============================================================================
+// Settings memory rescue fixture (#461). testfw only, API key required,
+// one-shot (RTC memory), refused while an OTA image awaits verification.
+// The armed boot reads the live settings partition and never writes it; the
+// report carries the partition SHA-256 read at that boot and the current one.
+// ============================================================================
+
+static bool nvs_fixture_auth(httpd_req_t* req)
+{
+    char key[64] = {0};
+    if (auth_mgr_credentials_change_required()) return false;
+    if (httpd_req_get_hdr_value_str(req, "X-API-Key", key, sizeof(key)) != ESP_OK) return false;
+    key[AUTH_API_KEY_LEN] = '\0';
+    return auth_mgr_validate_api_key(key);
+}
+
+static void nvs_fixture_restart_task(void*)
+{
+    vTaskDelay(pdMS_TO_TICKS(1000));   // let the 202 reach the client
+    system_safe_restart();
+    vTaskDelete(nullptr);
+}
+
+// POST /api/test/nvs-rescue-boot {"variant":"ram|ram_lost|new_version|no_store|no_store_nonet|defaults_ui|no_store_ui|new_version_ui"}
+static esp_err_t nvs_rescue_boot_post_handler(httpd_req_t* req)
+{
+    if (!nvs_fixture_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    if (ota_mgr_is_pending_verify() || ota_mgr_is_busy()) {
+        send_json_error(req, "409 Conflict", "An update is pending; commit it first");
+        return ESP_OK;
+    }
+    char body[96];
+    const int n = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (n <= 0) {
+        send_json_error(req, "400 Bad Request", "Empty request body");
+        return ESP_OK;
+    }
+    body[n] = '\0';
+    cJSON* root = cJSON_Parse(body);
+    const cJSON* v = root ? cJSON_GetObjectItem(root, "variant") : nullptr;
+    // Optional "fault": "reject" | "unmount" (UI variants) exercises the
+    // rejection path; "restart_task" fakes a failed restart scheduling.
+    const cJSON* f = root ? cJSON_GetObjectItem(root, "fault") : nullptr;
+    const char* fs = cJSON_IsString(f) ? f->valuestring : "";
+    const uint32_t fault = strcmp(fs, "reject") == 0    ? NVS_GUARD_TEST_FAULT_REJECT
+                           : strcmp(fs, "unmount") == 0 ? NVS_GUARD_TEST_FAULT_UNMOUNT
+                                                        : NVS_GUARD_TEST_FAULT_NONE;
+    const bool fail_task = strcmp(fs, "restart_task") == 0;
+    // reject/unmount are honoured only by the *_ui fixtures; the other
+    // variants mount through the real failure path and would ignore them.
+    const size_t vlen = cJSON_IsString(v) ? strlen(v->valuestring) : 0;
+    const bool ui_variant = vlen > 3 && strcmp(v->valuestring + vlen - 3, "_ui") == 0;
+    const bool bad_fault = (f != nullptr && fault == NVS_GUARD_TEST_FAULT_NONE && !fail_task) ||
+                           (fault != NVS_GUARD_TEST_FAULT_NONE && !ui_variant);
+    // Optional "auth_setup": "factory" | "incomplete" fakes the sign-in setup
+    // state for that boot only (the backup export's guard sees it).
+    const cJSON* a = root ? cJSON_GetObjectItem(root, "auth_setup") : nullptr;
+    const char* as = cJSON_IsString(a) ? a->valuestring : "";
+    const uint32_t auth_setup = strcmp(as, "factory") == 0      ? NVS_GUARD_TEST_AUTH_FACTORY
+                                : strcmp(as, "incomplete") == 0 ? NVS_GUARD_TEST_AUTH_INCOMPLETE
+                                                                : NVS_GUARD_TEST_AUTH_REAL;
+    const bool bad_auth = a != nullptr && auth_setup == NVS_GUARD_TEST_AUTH_REAL;
+    const bool armed = !bad_fault && !bad_auth && cJSON_IsString(v) &&
+                       nvs_guard_test_arm(v->valuestring, fault, auth_setup);
+    cJSON_Delete(root);
+    if (!armed) {
+        send_json_error(req, "400 Bad Request",
+                        "variant must be ram, ram_lost, new_version, no_store, no_store_nonet, defaults_ui, no_store_ui or new_version_ui; fault, if given, reject, unmount or restart_task (reject and unmount need a *_ui variant); auth_setup, if given, factory or incomplete");
+        return ESP_OK;
+    }
+    // Schedule the restart before answering: if it can't be scheduled, the arm
+    // must not survive to be picked up by some later, unrelated reboot.
+    if (fail_task ||
+        xTaskCreate(nvs_fixture_restart_task, "nvs_fix_arm", 3072, nullptr, 1, nullptr) != pdPASS) {
+        nvs_guard_test_disarm();
+        send_json_error(req, "503 Service Unavailable", "Could not schedule the restart; not armed");
+        return ESP_OK;
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, "{\"success\":true,\"restarting\":true}");
+    return ESP_OK;
+}
+
+static void hex32(char out[65], const uint8_t in[32])
+{
+    for (int i = 0; i < 32; ++i) snprintf(out + i * 2, 3, "%02x", in[i]);
+}
+
+// GET /api/test/nvs-rescue-report: the last fixture boot's report (kept in RTC
+// memory across the restart that ends it) and the live partition's SHA-256 now.
+static esp_err_t nvs_rescue_report_get_handler(httpd_req_t* req)
+{
+    if (!nvs_fixture_auth(req)) {
+        send_json_error(req, "401 Unauthorized", "API key required");
+        return ESP_OK;
+    }
+    cJSON* root = cJSON_CreateObject();
+    const esp_partition_t* part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, "nvs");
+    uint8_t sha[32] = {0};
+    char hex[65];
+    if (part && esp_partition_get_sha256(part, sha) == ESP_OK) {
+        hex32(hex, sha);
+        cJSON_AddStringToObject(root, "nvs_sha256_now", hex);
+    }
+    cJSON_AddStringToObject(root, "mode_now", nvs_guard_mode_key(nvs_guard_mode()));
+    const char* fixture = nvs_guard_fixture();
+    if (fixture) cJSON_AddStringToObject(root, "fixture_now", fixture);
+    {
+        const uint32_t fake = nvs_guard_test_auth_setup();
+        cJSON_AddStringToObject(root, "auth_setup_now",
+                                fake == NVS_GUARD_TEST_AUTH_FACTORY      ? "factory"
+                                : fake == NVS_GUARD_TEST_AUTH_INCOMPLETE ? "incomplete"
+                                                                         : "real");
+        cJSON_AddBoolToObject(root, "setup_complete_now", auth_mgr_setup_complete());
+    }
+    // The snapshot GET /api/diagnostics/nvs-image serves this boot. For the
+    // ram/new_version fixtures it is the damaged copy, so it differs from the
+    // live partition's SHA, which must stay unchanged before and after.
+    size_t snap_len = 0;
+    const uint8_t* snap = nvs_guard_snapshot(&snap_len);
+    size_t out_len = 0;
+    if (snap && psa_hash_compute(PSA_ALG_SHA_256, snap, snap_len, sha, sizeof(sha), &out_len) ==
+                    PSA_SUCCESS) {
+        hex32(hex, sha);
+        cJSON_AddStringToObject(root, "served_snapshot_sha256", hex);
+        cJSON_AddNumberToObject(root, "served_snapshot_bytes", snap_len);
+    }
+    nvs_guard_test_report_t r;
+    if (nvs_guard_test_report(&r)) {
+        cJSON* rep = cJSON_AddObjectToObject(root, "report");
+        cJSON_AddStringToObject(rep, "variant", r.variant);
+        cJSON_AddStringToObject(rep, "mode", r.mode);
+        cJSON_AddStringToObject(rep, "reason", r.reason);
+        if (r.rejected[0]) cJSON_AddStringToObject(rep, "rejected", r.rejected);
+        cJSON_AddNumberToObject(rep, "lost", r.lost);
+        cJSON_AddBoolToObject(rep, "auto_restarted", r.auto_restarted);
+        cJSON_AddNumberToObject(rep, "uptime_s", r.uptime_s);
+        hex32(hex, r.nvs_sha256_at_boot);
+        cJSON_AddStringToObject(rep, "nvs_sha256_at_boot", hex);
+        cJSON* m = cJSON_AddObjectToObject(rep, "metrics");
+        cJSON_AddNumberToObject(m, "total_us", r.metrics.total_us);
+        cJSON_AddNumberToObject(m, "snapshot_us", r.metrics.snapshot_us);
+        cJSON_AddNumberToObject(m, "mount_us", r.metrics.mount_us);
+        cJSON_AddNumberToObject(m, "psram_retained", r.metrics.psram_retained);
+        cJSON_AddNumberToObject(m, "internal_free_before", r.metrics.internal_free_before);
+        cJSON_AddNumberToObject(m, "internal_free_after", r.metrics.internal_free_after);
+        cJSON_AddNumberToObject(m, "internal_largest_after", r.metrics.internal_largest_after);
+        cJSON_AddNumberToObject(m, "stack_hwm_bytes", r.metrics.stack_hwm_bytes);
+        cJSON_AddNumberToObject(m, "max_step_us", r.metrics.max_step_us);
+        cJSON_AddNumberToObject(m, "yields", r.metrics.yields);
+        cJSON_AddNumberToObject(m, "internal_min_free", r.metrics.internal_min_free);
+        cJSON_AddNumberToObject(m, "scan_us", r.metrics.scan_us);
+        cJSON_AddNumberToObject(m, "scan_max_step_us", r.metrics.scan_max_step_us);
+        cJSON_AddNumberToObject(m, "scan_steps", r.metrics.scan_steps);
+        cJSON_AddNumberToObject(m, "scan_yields", r.metrics.scan_yields);
+    }
+    char* s = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    set_json_content_type(req);
+    httpd_resp_sendstr(req, s ? s : "{}");
+    free(s);
+    return ESP_OK;
+}
+
 void test_endpoints_register(httpd_handle_t server)
 {
     s_test_uri_reg_failures = 0;
+    httpd_uri_t nvs_rescue_boot_uri = {
+        .uri = "/api/test/nvs-rescue-boot",
+        .method = HTTP_POST,
+        .handler = nvs_rescue_boot_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &nvs_rescue_boot_uri);
+    httpd_uri_t nvs_rescue_report_uri = {
+        .uri = "/api/test/nvs-rescue-report",
+        .method = HTTP_GET,
+        .handler = nvs_rescue_report_get_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &nvs_rescue_report_uri);
     httpd_uri_t integration_identity_uri = {
         .uri = "/api/test/ha-identity",
         .method = HTTP_GET,
@@ -4186,6 +4542,14 @@ void test_endpoints_register(httpd_handle_t server)
         .user_ctx = NULL
     };
     reg_test_uri(server, &ui_stall_uri);
+
+    httpd_uri_t hw_reset_uri = {
+        .uri = "/api/test/hw-reset",
+        .method = HTTP_POST,
+        .handler = hw_reset_post_handler,
+        .user_ctx = NULL
+    };
+    reg_test_uri(server, &hw_reset_uri);
 
     httpd_uri_t type_text_uri = {
         .uri = "/api/test/type-text",

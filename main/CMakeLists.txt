@@ -62,6 +62,9 @@ idf_component_register(
         "ui_watch.cpp"
         "ota_manager.cpp"
         "ota_commit.cpp"
+        "nvs_guard.cpp"
+        "nvs_raw_scan.cpp"
+        "settings_memory_ui.cpp"
         "auth_manager.cpp"
         "ha_integration.cpp"
         "setup_pairing.cpp"
@@ -98,6 +101,8 @@ idf_component_register(
         "ui_dialog.cpp"
         "ui_overlay.cpp"
         "boot_stats.cpp"
+        "boot_evidence.cpp"
+        "boot_evidence_store.cpp"
         "fault_notice.cpp"
         "ext_sensor_notice.cpp"
         "fault_history.cpp"
@@ -186,6 +191,8 @@ idf_component_register(
         cjson
         esp_https_ota
         app_update
+        bootloader_support
+        esp_hal_wdt
         esp_http_client
         esp-tls
         mbedtls

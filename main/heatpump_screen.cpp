@@ -18,6 +18,7 @@
 #include "home_last_run.h"
 #include "home_stats.h"
 #include "i18n/i18n.h"
+#include "settings_memory_ui.h"
 #include "macon_faults.h"
 #include "nav_bar.h"
 #include "tab_shell.h"
@@ -1033,6 +1034,9 @@ void heatpump_screen_create(lv_obj_t* parent, int y_offset) {
     lv_obj_set_style_text_align(state.device_name_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_label_set_long_mode(state.device_name_label, LV_LABEL_LONG_DOT);
     lv_obj_set_user_data(state.device_name_label, (void*)"home_device_name");
+
+    // Settings memory warning (#461): above the demo and fault banners.
+    settings_memory_ui_create_banner(state.container);
 
     // Demo mode banner
     state.demo_banner = lv_obj_create(state.container);

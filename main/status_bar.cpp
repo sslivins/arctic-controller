@@ -12,6 +12,7 @@
 #include "i18n/i18n.h"
 #include "fault_notice.h"
 #include "ext_sensor_notice.h"
+#include "settings_memory_ui.h"
 #include <esp_log.h>
 #include <string.h>
 #include <stdio.h>
@@ -233,6 +234,27 @@ lv_obj_t* status_bar_create(const status_bar_config_t* config)
     
     // Dropdown starts as NULL (created on demand)
     bar_state.notify_dropdown = NULL;
+
+    // Settings memory warning (#461): only when the saved settings didn't
+    // load from flash. The mode can't change during a boot, so it's set once.
+    if (settings_memory_ui_active()) {
+        lv_obj_t* sm_btn = lv_btn_create(bar_state.container);
+        lv_obj_set_size(sm_btn, 70, 70);
+        lv_obj_align_to(sm_btn, bar_state.notify_btn, LV_ALIGN_OUT_LEFT_MID, -5, 0);
+        lv_obj_set_style_bg_opa(sm_btn, LV_OPA_0, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(sm_btn, LV_OPA_30, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_color(sm_btn, lv_color_hex(0xffffff), LV_STATE_PRESSED);
+        lv_obj_set_style_shadow_width(sm_btn, 0, LV_PART_MAIN);
+        lv_obj_set_style_radius(sm_btn, 8, LV_PART_MAIN);
+        lv_obj_add_event_cb(sm_btn, [](lv_event_t*) { settings_memory_ui_show_dialog(); },
+                            LV_EVENT_CLICKED, NULL);
+        lv_obj_set_user_data(sm_btn, (void*)"status_settings_memory");
+        lv_obj_t* sm_icon = lv_label_create(sm_btn);
+        lv_label_set_text(sm_icon, LV_SYMBOL_WARNING);
+        lv_obj_set_style_text_font(sm_icon, FONT_STATUS_BAR_ICON, LV_PART_MAIN);
+        lv_obj_set_style_text_color(sm_icon, settings_memory_ui_color(), LV_PART_MAIN);
+        lv_obj_center(sm_icon);
+    }
     
     // Update time immediately
     status_bar_update_time();

@@ -36,6 +36,9 @@ WRITE_WORDS = re.compile(   # a summary that starts with a write verb
 #   /api/ota/releases   asks GitHub for the latest release; changes nothing here
 #   /api/screenshot     renders the current screen into a buffer it frees
 #   /api/v1/events      WebSocket upgrade; the stream only sends state
+#   /api/diagnostics/nvs-image  streams the boot snapshot from PSRAM; its only
+#                       side effect is the settings_backup_downloaded audit event
+#   /api/boot-evidence  copies the in-RAM boot record ring; no flash writes
 REVIEWED_GETS = {
     "/api/health", "/api/status", "/api/time", "/api/time/config", "/api/location",
     "/api/location/search", "/api/weather", "/api/wifi", "/api/wifi/networks", "/api/info",
@@ -48,7 +51,7 @@ REVIEWED_GETS = {
     "/api/events", "/api/heatpump/fault-captures", "/api/heatpump/fault-captures/{id}",
     "/api/display/brightness", "/api/preferences", "/api/logs", "/api/logs/persisted",
     "/api/logs/coredump", "/api/screenshot", "/api/v1/capabilities", "/api/v1/state",
-    "/api/v1/diagnostics", "/api/v1/events",
+    "/api/v1/diagnostics", "/api/v1/events", "/api/diagnostics/nvs-image", "/api/boot-evidence",
 }
 
 

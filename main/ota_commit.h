@@ -53,11 +53,18 @@ void ota_commit_eval(void);
  * Why the image has not been committed yet, for telemetry and tests.
  *
  * One of: "committed", "not_pending" (nothing to commit), "waiting_for_ui",
- * "waiting_for_network", or "waiting_for_network_grace".
+ * "waiting_for_network", "waiting_for_network_grace", "held", or
+ * "held_nvs_new_version" (settings written by newer firmware, #461).
  */
 const char* ota_commit_status(void);
 
-/** True once this device has ever reached the network, persisted across boots. */
+/**
+ * True once this device has ever reached the network, persisted across boots.
+ * Also true when the latch can't be trusted: unreadable, or missing from
+ * settings that didn't load from flash (#461). Only a latch that is known
+ * clear (missing from settings loaded from flash) is false.
+ * Decision table: ota_commit_policy.h.
+ */
 bool ota_commit_is_commissioned(void);
 
 /** True while the testfw commit hold keeps a pending image uncommitted. */

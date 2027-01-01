@@ -38,6 +38,13 @@ typedef struct {
 // Gather a snapshot (blocks briefly on the tcpip thread for the PCB walk).
 void net_diag_sample(net_diag_t* out);
 
+// Call once esp_netif_init() has succeeded. Until then the PCB and counter
+// samples are skipped: lwIP's tcpip_callback() asserts ("Invalid mbox") when
+// the tcpip thread doesn't exist, e.g. in no-store mode if network start-up
+// failed (#461). Heap figures are still logged.
+void net_diag_set_tcpip_ready(void);
+bool net_diag_tcpip_ready(void);
+
 // Gather + emit an ESP_LOGI("netdiag", ...) line. Convenience wrapper.
 void net_diag_log_snapshot(void);
 

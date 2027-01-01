@@ -13,6 +13,8 @@
 #include <esp_timer.h>
 #include <esp_system.h>
 #include <nvs_flash.h>
+#include "nvs_guard.h"
+#include "settings_memory_ui.h"
 #include <mooncake_log.h>
 #include "startup_anim.h"
 #include "wifi_manager.h"
@@ -63,8 +65,11 @@
 #include "log_persist.h"
 #include "ext_temp_sensors.h"
 #include "crash_dump.h"
+#include "boot_evidence.h"
 #include "ui_watch.h"
 #include "esp_task_wdt.h"
+#include "esp_netif.h"
+#include "net_diag.h"
 #include <cJSON.h>
 
 static const char* TAG = "main";
@@ -217,6 +222,10 @@ extern "C" void app_main(void)
     // so pin it to receive before anything else can delay us.
     macon_master::drive_de_low_early();
 
+    // Boot evidence (#459): read and arm the LP STORE15 reset marker before
+    // anything else runs. Observation only; RAM until boot_evidence_record().
+    boot_evidence_arm_marker();
+
     // Initialize log buffer first to capture boot logs
     log_buffer_init();
 
@@ -259,17 +268,10 @@ extern "C" void app_main(void)
 
     mclog::tagInfo(TAG, "Arctic Heat Pump Controller Starting...");
 
-    // Initialize NVS (required for storing settings like timezone, WiFi credentials, etc.)
+    // Mount the settings store. Never erases it: on a damaged or newer-format
+    // partition the unit runs from a RAM copy or built-in defaults (#461).
     mclog::tagInfo(TAG, "Initializing NVS...");
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        mclog::tagWarn(TAG, "NVS partition needs to be erased, erasing...");
-        nvs_flash_erase();
-        ret = nvs_flash_init();
-    }
-    if (ret != ESP_OK) {
-        mclog::tagError(TAG, "Failed to initialize NVS: {}", ret);
-    }
+    nvs_guard_init();
 
     // Initialize i18n (localization) system
     i18n_init();
@@ -369,6 +371,20 @@ extern "C" void app_main(void)
     // NVS, which was initialized above.
     boot_stats_init(reset_reason, raw_reset_reason);
     event_log_record_reset_reason(reset_reason, raw_reset_reason);
+    // After the crash accounting and the reset event are persisted, so a
+    // failing evidence write can't get in the way of crash recovery.
+    boot_evidence_record(reset_reason, raw_reset_reason);
+
+    // Settings memory (#461): record once per boot when the saved settings
+    // didn't mount from flash. The event log lives on the history partition,
+    // not NVS, so this survives the restart that ends RAM/Defaults mode.
+    if (nvs_guard_mode() != NVS_STORE_FLASH) {
+        event_log_record(EVENT_SETTINGS_MEMORY_DAMAGED,
+                         event_settings_memory_pack(
+                             static_cast<uint32_t>(nvs_guard_mode()),
+                             static_cast<uint32_t>(nvs_guard_reason()),
+                             nvs_guard_lost_count()));
+    }
 
     // Note a firmware update (or rollback) in the event log. The first boot of
     // a freshly OTA'd image is still pending verification, so the other slot
@@ -534,7 +550,27 @@ extern "C" void app_main(void)
 
     // Start WiFi initialization in background task (runs parallel to animation)
     // Internal stack: wifi_init_task writes NVS.
-    if (xTaskCreate(wifi_init_task, "wifi_init", 4096, NULL, 5, NULL) != pdPASS) {
+    // With no settings store at all (#461) the network stays off this boot:
+    // no Wi-Fi, so no web/API, Home Assistant or OTA. wifi_mgr_init() refuses
+    // too, so the touchscreen can't start it either.
+    if (!nvs_guard_has_store()) {
+        mclog::tagWarn(TAG, "No settings store: network features off this boot");
+        // Still start lwIP's tcpip thread (no Wi-Fi, no interface): without it
+        // any lwIP call (net_diag's PCB sample from log_persist, sockets,
+        // getaddrinfo) asserts "Invalid mbox" and panics, which boot-loops a
+        // unit whose settings memory can't be used. With it they just fail.
+        // If even that fails, net_diag skips its tcpip samples (the flag
+        // stays clear) and nothing else here touches lwIP.
+        const char* fx = nvs_guard_fixture();
+        const bool fake_fail = fx != nullptr && strcmp(fx, "no_store_nonet") == 0;  // testfw
+        esp_err_t nerr = fake_fail ? ESP_ERR_NO_MEM : esp_netif_init();
+        if (nerr == ESP_OK) {
+            net_diag_set_tcpip_ready();
+        } else {
+            mclog::tagError(TAG, "esp_netif_init failed: {}", esp_err_to_name(nerr));
+        }
+        wifi_init_complete = true;
+    } else if (xTaskCreate(wifi_init_task, "wifi_init", 4096, NULL, 5, NULL) != pdPASS) {
         // Silent failure here means the device never joins WiFi and never says
         // why - the single most confusing way for this board to come up.
         ESP_LOGE(TAG, "Failed to create wifi_init task (largest free internal block=%u)",
@@ -543,7 +579,7 @@ extern "C" void app_main(void)
 
     // Start the WiFi health supervisor: recovers from prolonged connection loss
     // (reconnect, then reboot as a last resort). Passive while WiFi is healthy.
-    wifi_supervisor_start();
+    if (nvs_guard_has_store()) wifi_supervisor_start();
 
     // Start the persistent debug-log task now that the network stack is up: it
     // periodically snapshots the log tail to flash and emits netdiag lines
@@ -678,6 +714,7 @@ void create_ui(void)
         .on_notify_item_click = on_status_bar_notify_item_click,
     };
     status_bar_create(&bar_config);
+    settings_memory_ui_set_wifi_handler(on_status_bar_wifi_click);
     
     // Start the status-bar weather service. The periodic timer and the
     // on-WiFi-connect trigger (see the WIFI_MGR_STATE_CONNECTED handler) drive
@@ -874,6 +911,13 @@ static void on_wifi_state_changed(wifi_mgr_state_t state, const char* ssid)
 
 static void on_status_bar_wifi_click(void)
 {
+    if (nvs_guard_show_no_store()) {
+        // No settings store (#461): WiFi is off this boot; explain instead.
+        bsp_display_lock(0);
+        settings_memory_ui_show_dialog();
+        bsp_display_unlock();
+        return;
+    }
     mclog::tagInfo(TAG, "Status bar WiFi clicked - opening WiFi settings directly");
     
     // WiFi manager is initialized at startup, but check just in case

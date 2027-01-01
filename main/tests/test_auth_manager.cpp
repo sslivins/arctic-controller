@@ -339,6 +339,25 @@ void a_hash_failure_while_issuing_a_token_is_not_accepted() {
     CHECK(!nvs_fake::peek_blob(NS, KEY_INTEGRATION_HASH, nullptr));
 }
 
+// The settings-backup export gate (#461) must fail closed: if hashing the
+// factory password fails, setup is not proven complete.
+void a_hash_failure_never_reports_setup_complete() {
+    boot_with_credentials();
+    CHECK(auth_mgr_setup_complete());
+    psa_fake::fail_next_hash(1);
+    CHECK(!auth_mgr_setup_complete());
+    // And recovers once hashing works again.
+    CHECK(auth_mgr_setup_complete());
+}
+
+void factory_credentials_are_not_setup_complete() {
+    nvs_fake::reset();
+    psa_fake::reset();
+    auth_mgr_init();  // no saved credentials: factory sign-in
+    CHECK(auth_mgr_credentials_change_required());
+    CHECK(!auth_mgr_setup_complete());
+}
+
 // The other half of the same fail-open: even with a good stored digest, a hash
 // failure while VALIDATING must reject rather than compare zeroes.
 void a_hash_failure_while_validating_rejects_the_token() {
@@ -1391,6 +1410,10 @@ int main() {
          a_hash_failure_while_issuing_a_token_is_not_accepted);
     TEST("a hash failure while validating rejects the token",
          a_hash_failure_while_validating_rejects_the_token);
+    TEST("a hash failure never reports setup complete",
+         a_hash_failure_never_reports_setup_complete);
+    TEST("factory credentials are not setup complete",
+         factory_credentials_are_not_setup_complete);
     TEST("a zeroed digest left by old firmware never validates",
          a_zeroed_digest_left_by_old_firmware_never_validates);
 
