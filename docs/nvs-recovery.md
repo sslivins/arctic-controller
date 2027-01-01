@@ -165,7 +165,9 @@ target, at the victim-erase boundary.
     normal boot after mounting its RAM store, `unmount` also fails that
     store's unmount (the fixture then restarts without freeing anything and
     reports `rejected: "unmount"`), and `restart_task` fails to create the
-    restart task, so the request answers 503 and nothing is armed;
+    restart task, so the request answers 503 and nothing is armed.
+    `reject` and `unmount` apply only to the `*_ui` variants; with any other
+    variant the request answers 400;
   - `defaults_ui`, `no_store_ui`, `new_version_ui`: the Defaults, no-store
     or newer-format Defaults screens over a RAM copy of the live settings, so the unit stays reachable for
     screenshots.

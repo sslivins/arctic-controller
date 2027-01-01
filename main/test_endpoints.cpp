@@ -4160,12 +4160,17 @@ static esp_err_t nvs_rescue_boot_post_handler(httpd_req_t* req)
                            : strcmp(fs, "unmount") == 0 ? NVS_GUARD_TEST_FAULT_UNMOUNT
                                                         : NVS_GUARD_TEST_FAULT_NONE;
     const bool fail_task = strcmp(fs, "restart_task") == 0;
-    const bool bad_fault = f != nullptr && fault == NVS_GUARD_TEST_FAULT_NONE && !fail_task;
+    // reject/unmount are honoured only by the *_ui fixtures; the other
+    // variants mount through the real failure path and would ignore them.
+    const size_t vlen = cJSON_IsString(v) ? strlen(v->valuestring) : 0;
+    const bool ui_variant = vlen > 3 && strcmp(v->valuestring + vlen - 3, "_ui") == 0;
+    const bool bad_fault = (f != nullptr && fault == NVS_GUARD_TEST_FAULT_NONE && !fail_task) ||
+                           (fault != NVS_GUARD_TEST_FAULT_NONE && !ui_variant);
     const bool armed = !bad_fault && cJSON_IsString(v) && nvs_guard_test_arm(v->valuestring, fault);
     cJSON_Delete(root);
     if (!armed) {
         send_json_error(req, "400 Bad Request",
-                        "variant must be ram, ram_lost, new_version, no_store, no_store_nonet, defaults_ui, no_store_ui or new_version_ui; fault, if given, reject, unmount or restart_task");
+                        "variant must be ram, ram_lost, new_version, no_store, no_store_nonet, defaults_ui, no_store_ui or new_version_ui; fault, if given, reject, unmount or restart_task (reject and unmount need a *_ui variant)");
         return ESP_OK;
     }
     // Schedule the restart before answering: if it can't be scheduled, the arm
