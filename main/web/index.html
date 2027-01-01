@@ -5581,11 +5581,32 @@
     window.addEventListener("hashchange", navigateFromLocation);
     window.addEventListener("popstate", navigateFromLocation);
 
+    // The first request after a Wi-Fi blip can lose its response on the
+    // controller's side; lwIP resends it only after its retransmit timeout
+    // (~3 s, doubling), which would leave the page blank. Give up after 4 s,
+    // closing that connection, and ask again on a fresh one. Only network
+    // errors and timeouts are retried; an HTTP or JSON error is not.
+    async function fetchAuthStatus(attempts = 3, timeoutMs = 4000) {
+      for (let attempt = 1; ; attempt++) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), timeoutMs);
+        try {
+          const response = await fetch("/api/auth/status", { signal: ctl.signal });
+          return await response.json();
+        } catch (error) {
+          const network = error?.name === "AbortError" || error instanceof TypeError;
+          if (!network || attempt >= attempts) throw error;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+
     async function init() {
       routeFromHash();
       state.otaInstall = restoreInstall();
       try {
-        const auth = await fetch("/api/auth/status").then(r => r.json());
+        const auth = await fetchAuthStatus();
         state.auth = {
           ...state.auth,
           checked: true,
