@@ -41,7 +41,9 @@ test_tls_isolation_load_selftest.py). PLAN fixes the phases, 29 s in all:
                    (in-flight operations end within 3 s, then every thread is
                    joined), stopping the heap window, and checking that every
                    listener still answers
-  reserve    1 s   final cleanup: stop the heap window if recovery couldn't
+  reserve    1 s   final cleanup: retry a heap-window stop the device hasn't
+                   confirmed (up to 3 tries), ending 0.1 s early so closing
+                   every socket also fits. The test fails past 29.0 s.
 Every connection in every phase goes through one gate: 40 starts/s with a
 burst of 4, and never more than 44 in any rolling second (asserted on the
 logged connect() calls). The internal-heap minimum over the load comes from
@@ -109,10 +111,35 @@ def _base():
     return parts.hostname, parts.port or (443 if https else 80), https
 
 
+HEAP_FIELDS = ("internal_min", "internal_free", "internal_largest")
+STOP_ATTEMPTS = 3   # in the reserve, if recovery's stop wasn't confirmed
+
+
+def heap_fields(body: bytes):
+    """The whitelisted numeric fields of a confirmed stop, or None. Nothing
+    else from the device's answer reaches the report."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("window") != "stopped":
+        return None
+    out = {}
+    for key in HEAP_FIELDS:
+        v = data.get(key)
+        if type(v) is not int or not 0 <= v < 1 << 32:
+            return None
+        out[key] = v
+    return out
+
+
 class HeapWindow:
     """/api/test/heap-window, started in preflight and always stopped.
     state: off, started, ambiguous (a start that may have taken effect),
-    stopped, or incomplete (firmware without the endpoint)."""
+    stopped (the device confirmed the window ended), or incomplete
+    (firmware without the endpoint). Only a confirmation clears a pending
+    window: a 200 with the window's numbers, or a 409 (no window running).
+    Anything else (a 423, a 5xx, an error) leaves it pending for a retry."""
 
     def __init__(self, ip, host, port, https):
         self.target = (ip, port)
@@ -120,7 +147,8 @@ class HeapWindow:
         self.tls = insecure_tls() if https else None
         self.state = "off"
         self.result = None
-        self.problem = None
+        self.problems: list[str] = []         # failures that stand
+        self.failed_attempts: list[str] = []  # stop attempts that didn't confirm
 
     def _post(self, run, action):
         return http_request(run, self.target, self.host, "POST",
@@ -146,28 +174,51 @@ class HeapWindow:
     def pending(self):
         return self.state in ("started", "ambiguous")
 
+    @property
+    def problem(self):
+        """What failed, or None. A window still pending at the end is
+        unresolved: reported with every failed stop attempt. A stop that
+        failed and then was confirmed by a retry is not a failure (the
+        attempts are in the report)."""
+        if self.pending:
+            tail = "; ".join(self.failed_attempts) or "no stop was confirmed"
+            return f"heap-window cleanup unresolved (monitor may still be running): {tail}"
+        return "; ".join(self.problems) or None
+
     def stop(self, run):
-        """Stop a window that may be running; a no-op otherwise (e.g. the
-        stock firmware's 404 left nothing to stop)."""
+        """One stop attempt for a window that may be running; a no-op
+        otherwise (e.g. the stock firmware's 404 left nothing to stop)."""
         if not self.pending:
             return
         try:
             status, _, body = self._post(run, "stop")
         except NET_ERRORS as exc:
-            self.problem = f"heap-window stop failed: {type(exc).__name__}: {exc}"
+            self.failed_attempts.append(f"stop failed: {type(exc).__name__}: {exc}")
             return
-        was = self.state
-        self.state = "stopped"
         if status == 200:
-            self.problem = None
-            try:
-                self.result = json.loads(body)
-            except ValueError:
-                self.problem = "heap-window stop answered 200 without JSON"
-        elif status == 409 and was == "ambiguous":
-            self.problem = None   # the start never took effect
+            # The stop handler ends the monitor before it answers.
+            self.state = "stopped"
+            self.result = heap_fields(body)
+            if self.result is None:
+                self.problems.append("heap-window stop answered 200 without valid heap fields")
+        elif status == 409:
+            # The device says no window is running: it has ended.
+            if self.state == "started":
+                self.problems.append("heap-window had already ended (409): no minimum")
+            self.state = "stopped"
         else:
-            self.problem = f"heap-window stop answered {status}"
+            self.failed_attempts.append(f"stop answered {status}")
+
+    def stop_in_reserve(self, run):
+        """Retry a pending stop within the reserve phase's budget."""
+        for _ in range(STOP_ATTEMPTS):
+            if not self.pending:
+                return
+            try:
+                run.budget.op_timeout()
+            except BudgetExpired:
+                return
+            self.stop(run)
 
 
 def _recovery(run, ip, host, port, https):
@@ -197,6 +248,24 @@ def _recovery(run, ip, host, port, https):
         elif name == "8443 capabilities" and status not in (200, 401, 403):
             problems.append(f"{name}: status {status}")
     return problems
+
+
+def _cleanup(phases, heap):
+    """The reserve phase: retry a heap-window stop that recovery couldn't
+    confirm, then close every socket of every phase."""
+    try:
+        if heap is not None and heap.pending:
+            heap.stop_in_reserve(phases.reserve())
+    finally:
+        phases.close()
+
+
+def _cleanup_after_failure(exc, phases, heap):
+    """Clean up after a failure without replacing it: an unresolved heap
+    window is added to the original exception as a note."""
+    _cleanup(phases, heap)
+    if heap is not None and heap.problem and hasattr(exc, "add_note"):
+        exc.add_note(heap.problem)
 
 
 def test_failed_tls_handshakes_do_not_cross_connections(record_property):
@@ -247,15 +316,16 @@ def test_failed_tls_handshakes_do_not_cross_connections(record_property):
         rec = phases.recovery(run)
         heap.stop(rec)
         recovery_problems = _recovery(rec, ip, host, port, https)
-    finally:
-        if heap is not None and heap.pending:
-            heap.stop(phases.reserve())
-        phases.close()
+    except BaseException as exc:
+        _cleanup_after_failure(exc, phases, heap)
+        raise
+    _cleanup(phases, heap)
+    elapsed = phases.elapsed()
 
     gate = phases.gate
     report = {
         "mode": "https" if https else "http",
-        "elapsed_s": round(phases.elapsed(), 2),
+        "elapsed_s": round(elapsed, 3),
         "listeners": {k: v.summary() for k, v in run.tallies.items()},
         "connection_starts": len(gate.starts),
         "max_starts_in_1s": gate.max_starts_in_window(1.0),
@@ -264,6 +334,7 @@ def test_failed_tls_handshakes_do_not_cross_connections(record_property):
         "threads_alive": run.alive_after_join,
         "sockets_left": sum(r.sockets.live_count() for r in phases.runs),
         "heap_window": heap.result,
+        "heap_stop_failed_attempts": heap.failed_attempts,
         "recovery": recovery_problems,
     }
     record_property("tls_isolation", report)
@@ -297,7 +368,7 @@ def test_failed_tls_handshakes_do_not_cross_connections(record_property):
     if report["max_starts_in_1s"] > MAX_STARTS_PER_S:
         load_problems.append(f"{report['max_starts_in_1s']} connection starts in one second "
                              f"(ceiling {MAX_STARTS_PER_S})")
-    if report["elapsed_s"] > TOTAL_BUDGET_S + 0.5:
+    if elapsed > TOTAL_BUDGET_S:
         load_problems.append(f"took {report['elapsed_s']} s (budget {TOTAL_BUDGET_S} s)")
     if heap.problem:
         load_problems.append(heap.problem)

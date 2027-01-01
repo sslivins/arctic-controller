@@ -26,8 +26,9 @@ What the engine guarantees, because it runs against shared hardware:
   - A worker that raises anything unexpected records it and stops the run, so
     a bug in a worker ends the run instead of leaving threads behind. Every
     thread is joined (or reported alive) before the load phase returns.
-  - Reports never contain a peer's bytes, only their length and the first 16
-    bytes in hex: this bug hands one connection another connection's data.
+  - Reports never contain a peer's bytes, in any encoding: only a category
+    (http, tls-record, text, binary) and the length. This bug hands one
+    connection another connection's data.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ from dataclasses import dataclass, field
 
 OP_TIMEOUT_S = 3.0
 JOIN_GRACE_S = 0.5
+CLOSE_MARGIN_S = 0.1
 TRAILING_CHECK_S = 0.02
 RATE_PER_S = 40.0
 BURST = 4
@@ -88,9 +90,20 @@ class BrokenResponse(ValueError):
     response's worth: a failure, never a transport error."""
 
 
-def peek(data: bytes) -> str:
-    """How reports show a peer's bytes: the length and the first 16 in hex."""
-    return f"{len(data)} B [{data[:16].hex()}]"
+def describe(data: bytes) -> str:
+    """How reports show a peer's bytes: a category and the length, never any
+    content (this bug hands one connection another connection's data)."""
+    if not data:
+        category = "empty"
+    elif data.startswith(b"HTTP/"):
+        category = "http"
+    elif len(data) >= 3 and 20 <= data[0] <= 23 and data[1] == 3:
+        category = "tls-record"
+    elif all(32 <= b < 127 or b in (9, 10, 13) for b in data):
+        category = "text"
+    else:
+        category = "binary"
+    return f"{category}, {len(data)} B"
 
 
 class Budget:
@@ -154,6 +167,12 @@ class ConnectGate:
                         self._recent.popleft()
                     head = self._queue[0] == ticket
                     if head and self._tokens >= 1.0 and len(self._recent) < self.window_cap:
+                        # Re-checked at the grant, under the lock: a slot that
+                        # comes free after stop or past the deadline is not used.
+                        if stop.is_set():
+                            raise Stopped("stopping")
+                        if budget.remaining() <= 0:
+                            raise BudgetExpired("phase budget spent at the grant")
                         self._tokens -= 1.0
                         self._recent.append(now)
                         self.starts.append(now)
@@ -457,8 +476,10 @@ class PhasedRun:
         return self._run(start, p.recovery_s, p.preflight_s + p.load_s + p.recovery_s)
 
     def reserve(self) -> LoadRun:
+        """Ends CLOSE_MARGIN_S before the plan's total, so closing the last
+        sockets and stopping the clock also fit inside it."""
         p = self.plan
-        return self._run(self._clock(), p.reserve_s, p.total_s)
+        return self._run(self._clock(), p.reserve_s, p.total_s - CLOSE_MARGIN_S)
 
     def close(self) -> None:
         for run in self.runs:
@@ -528,7 +549,7 @@ def alert_probe(addr: tuple, rand_source):
             raise
         except OSError as exc:
             if got:
-                return Outcome.VIOLATION, f"{addr[1]}: {_transport_kind(exc)} after {peek(got)}"
+                return Outcome.VIOLATION, f"{addr[1]}: {_transport_kind(exc)} after {describe(got)}"
             return Outcome.TRANSPORT, _transport_kind(exc)
         finally:
             if sock is not None:
@@ -537,7 +558,7 @@ def alert_probe(addr: tuple, rand_source):
             return Outcome.OK, ""
         if not got:
             return Outcome.TRANSPORT, "eof"
-        return Outcome.VIOLATION, f"{addr[1]}: {peek(got)} instead of the alert"
+        return Outcome.VIOLATION, f"{addr[1]}: {describe(got)} instead of the alert"
 
     return op
 
@@ -568,36 +589,37 @@ def read_http_response(run: LoadRun, sock) -> tuple[int, dict, bytes]:
     buf = b""
     while b"\r\n\r\n" not in buf:
         if len(buf) > MAX_HEADER_BYTES:
-            raise ValueError(f"headers over {MAX_HEADER_BYTES} bytes: {peek(buf)}")
+            raise ValueError(f"headers over {MAX_HEADER_BYTES} bytes: {describe(buf)}")
         chunk = more(1024)
         if not chunk:
             if not buf:
                 raise ConnectionAbortedError("closed before any response byte")
-            raise BrokenResponse(f"closed mid-headers after {peek(buf)}")
+            raise BrokenResponse(f"closed mid-headers after {describe(buf)}")
         buf += chunk
     head, _, body = buf.partition(b"\r\n\r\n")
     lines = head.split(b"\r\n")
     parts = lines[0].split(b" ", 2)
-    if len(parts) < 2 or not parts[0].startswith(b"HTTP/1.") or not parts[1].isdigit():
-        raise ValueError(f"not an HTTP status line: {peek(lines[0])}")
+    if len(parts) < 2 or not parts[0].startswith(b"HTTP/1.") or len(parts[1]) != 3 \
+            or not parts[1].isdigit():
+        raise ValueError(f"not an HTTP status line: {describe(lines[0])}")
     headers = {}
     for line in lines[1:]:
         k, sep, v = line.partition(b":")
         if not sep:
-            raise ValueError(f"bad header line: {peek(line)}")
+            raise ValueError(f"bad header line: {describe(line)}")
         headers[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1")
     if "content-length" not in headers or not headers["content-length"].isdigit():
-        raise ValueError(f"no Content-Length in {peek(head)}")
+        raise ValueError(f"no Content-Length in {describe(head)}")
+    if len(headers["content-length"]) > 5 or int(headers["content-length"]) > MAX_BODY_BYTES:
+        raise ValueError(f"Content-Length over {MAX_BODY_BYTES}")
     length = int(headers["content-length"])
-    if length > MAX_BODY_BYTES:
-        raise ValueError(f"Content-Length {length} over {MAX_BODY_BYTES}")
     while len(body) < length:
         chunk = more(length - len(body))
         if not chunk:
             raise BrokenResponse(f"closed after {len(body)}/{length} body bytes")
         body += chunk
     if len(body) != length:
-        raise BrokenResponse(f"{peek(body[length:])} past Content-Length")
+        raise BrokenResponse(f"{describe(body[length:])} past Content-Length")
     try:
         extra = run.recv(sock, 64, cap=TRAILING_CHECK_S)
     except (Stopped, BudgetExpired):
@@ -607,7 +629,7 @@ def read_http_response(run: LoadRun, sock) -> tuple[int, dict, bytes]:
     except OSError as exc:
         raise BrokenResponse(f"{_transport_kind(exc)} after a complete response") from None
     if extra:
-        raise BrokenResponse(f"{peek(extra)} after a complete response")
+        raise BrokenResponse(f"{describe(extra)} after a complete response")
     return int(parts[1]), headers, body
 
 
@@ -635,14 +657,14 @@ def http_get(run: LoadRun, addr: tuple, host: str, path: str, tls: ssl.SSLContex
 def check_health(status: int, body: bytes) -> str | None:
     """None if this is /api/health's answer, else what's wrong with it."""
     if status != 200:
-        return f"status {status}: {peek(body)}"
+        return f"status {status}: {describe(body)}"
     try:
         data = json.loads(body)
     except ValueError:
-        return f"not JSON: {peek(body)}"
+        return f"not JSON: {describe(body)}"
     if not isinstance(data, dict) or data.get("status") != "ok" or \
             not isinstance(data.get("uptime_ms"), int):
-        return f"not a health answer: {peek(body)}"
+        return f"not a health answer: {describe(body)}"
     return None
 
 

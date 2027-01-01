@@ -31,6 +31,7 @@ from tls_isolation_load import (
     Stopped,
     alert_probe,
     client_hello_null_cipher,
+    describe,
     health_churn,
     read_http_response,
     resolve,
@@ -407,6 +408,42 @@ def test_gate_drops_a_stopped_waiter():
     assert not gate._queue
 
 
+class _MustNotConnect:
+    def connect_ex(self, addr):
+        raise AssertionError("connect issued after the deadline or stop")
+
+
+def test_gate_expired_head_with_a_free_slot_does_not_connect():
+    """A slot is free and the caller is at the head, but its phase is over:
+    no connect, no logged start, the ticket is retired."""
+    gate = ConnectGate(rate=40, burst=4, window_cap=44)
+    stopped = threading.Event()
+    with pytest.raises(BudgetExpired):
+        gate.start(_MustNotConnect(), None, stopped, Budget(0.0))
+    assert gate.starts == [] and not gate._queue
+    assert gate._tokens == 4        # the slot was not spent
+
+
+class _StopsBetweenChecks(threading.Event):
+    """An event that reads clear at the first check and set after that: stop
+    arriving between the loop's check and the grant."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def is_set(self):
+        self.calls += 1
+        return self.calls > 1
+
+
+def test_gate_stop_at_the_grant_does_not_connect():
+    gate = ConnectGate(rate=40, burst=4, window_cap=44)
+    with pytest.raises(Stopped):
+        gate.start(_MustNotConnect(), None, _StopsBetweenChecks(), Budget(5.0))
+    assert gate.starts == [] and not gate._queue
+
+
 def test_rate_ceiling_holds_and_counts_every_phase():
     """Three workers against a fast server are held to the gate, and the
     preflight and recovery connections are started through the same gate."""
@@ -476,7 +513,72 @@ def test_reset_before_any_byte_is_transport():
 def test_foreign_bytes_are_reported_without_the_payload():
     outcome, detail = _one(wrong_bytes_server, _probe)
     assert outcome == Outcome.VIOLATION
-    assert "HTTP" not in detail and b"HTTP/1.1 200 OK\r\n"[:16].hex() in detail
+    assert detail.endswith("http, 17 B instead of the alert")
+    assert "HTTP" not in detail and b"HTTP/"[:4].hex() not in detail
+
+
+SECRET = b"SECRETxPAYLOADx0123456789abcdefSECRET"
+
+
+def _leaks(text: str) -> list[str]:
+    """Any trace of SECRET in text: raw, hex (either case), base64, or any
+    4-byte window of it in hex."""
+    import base64
+    low = text.lower()
+    found = [w for w in ("secret", "payload", "0123456789abcdef") if w in low]
+    if SECRET.hex() in low or base64.b64encode(SECRET).decode() in text:
+        found.append("encoded")
+    found += [f"hex@{i}" for i in range(len(SECRET) - 3) if SECRET[i:i + 4].hex() in low]
+    return found
+
+
+def _sends(payload):
+    def handler(conn, stop):
+        conn.settimeout(2)
+        conn.recv(1024)
+        conn.sendall(payload)
+        stop.wait(30)
+    return handler
+
+
+@pytest.mark.parametrize("payload,op", [
+    (SECRET, _probe),                                                   # instead of the alert
+    (EXACT_ALERT[:3] + SECRET, _probe),
+    (SECRET + b"\r\n\r\n", _health),                                    # bad status line
+    (b"HTTP/1.1 200 OK\r\n" + SECRET + b"\r\n\r\n", _health),           # bad header
+    (b"HTTP/1.1 200 OK\r\nX: " + SECRET + b"\r\n\r\n", _health),        # no Content-Length
+    (b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(SECRET), SECRET), _health),
+    (b"HTTP/1.1 500 X\r\nContent-Length: %d\r\n\r\n%s" % (len(SECRET), SECRET), _health),
+    (HEALTH + SECRET, _health),                                         # trailing bytes
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 99" + SECRET[:8].hex().encode() + b"\r\n\r\n",
+     _health),                                                          # digits from the peer
+])
+def test_no_peer_payload_reaches_a_report(payload, op):
+    outcome, detail = _one(_sends(payload), op)
+    assert outcome == Outcome.VIOLATION
+    assert _leaks(detail) == [], detail
+
+
+def test_no_peer_payload_reaches_the_run_summary():
+    """End to end through a worker: the tally a report is built from holds
+    no trace of what a wrong peer sent."""
+    with FakeServer(_sends(SECRET)) as a, FakeServer(_sends(HEALTH + SECRET)) as h:
+        run = LoadRun(Budget(3.0, op_s=0.5))
+        run.add_worker("a", "alert", alert_probe(a.addr, os.urandom))
+        run.add_worker("h", "health", health_churn(h.addr, "x"))
+        run.execute(1.0, 1.0)
+        text = str({k: t.summary() for k, t in run.tallies.items()}) + str(run.worker_errors)
+        assert run.tallies["alert"].violations and run.tallies["health"].violations
+        assert _leaks(text) == [], text
+        assert_clean(run)
+
+
+def test_describe_is_category_and_length_only():
+    assert describe(b"") == "empty, 0 B"
+    assert describe(b"HTTP/1.1 400 Bad Request") == "http, 24 B"
+    assert describe(EXACT_ALERT) == "tls-record, 7 B"
+    assert describe(b"\x08\x00\x12\x34ABCDEFGH") == "binary, 12 B"
+    assert describe(SECRET) == f"text, {len(SECRET)} B"
 
 
 def test_health_ok_with_the_connection_left_open():
@@ -617,18 +719,119 @@ def test_heap_window_start_timeout_stays_pending_until_stopped():
         assert_clean(run)
 
 
-def test_heap_window_stop_reports_the_minimum():
+def _json_server(bodies):
+    """Answers the n-th request with bodies[n] = (status, body)."""
+    seen = []
+
     def handler(conn, stop):
         conn.settimeout(2)
         conn.recv(1024)
-        body = b'{"window":"stopped","internal_min":150000}'
-        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        status, body = bodies[min(len(seen), len(bodies) - 1)]
+        seen.append(status)
+        conn.sendall(b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n\r\n%s" % (status, len(body), body))
         stop.wait(30)
 
-    with FakeServer(handler) as srv:
+    handler.seen = seen
+    return handler
+
+
+GOOD_STOP = (200, b'{"window":"stopped","internal_min":150000,"internal_free":160000,'
+                  b'"internal_largest":100000,"note":"SECRETxPAYLOAD","extra":[1,2]}')
+
+
+def test_heap_window_stop_reports_only_the_whitelisted_fields():
+    with FakeServer(_json_server([GOOD_STOP])) as srv:
         run = LoadRun(Budget(5.0, op_s=1.0))
         heap = iso.HeapWindow(srv.addr[0], "x", srv.addr[1], False)
         heap.state = "started"
         heap.stop(run)
-        assert heap.result["internal_min"] == 150000 and heap.problem is None
+        assert heap.result == {"internal_min": 150000, "internal_free": 160000,
+                               "internal_largest": 100000}
+        assert heap.problem is None and not heap.pending
         run.halt()
+
+
+@pytest.mark.parametrize("body", [
+    b'{"window":"stopped","internal_min":"150000","internal_free":1,"internal_largest":1}',
+    b'{"window":"stopped","internal_min":true,"internal_free":1,"internal_largest":1}',
+    b'{"window":"stopped","internal_min":-1,"internal_free":1,"internal_largest":1}',
+    b'{"window":"running","internal_min":1,"internal_free":1,"internal_largest":1}',
+    b'{"window":"stopped","internal_min":1}',
+    b'SECRETxPAYLOAD',
+])
+def test_heap_window_invalid_fields_are_a_problem_not_a_result(body):
+    with FakeServer(_json_server([(200, body)])) as srv:
+        run = LoadRun(Budget(5.0, op_s=1.0))
+        heap = iso.HeapWindow(srv.addr[0], "x", srv.addr[1], False)
+        heap.state = "started"
+        heap.stop(run)
+        assert heap.result is None and "without valid heap fields" in heap.problem
+        assert "SECRET" not in heap.problem
+        run.halt()
+
+
+def test_heap_window_rejected_stop_stays_pending_and_the_reserve_retries():
+    """A 423 (the handler never ran) doesn't clear the window; the reserve's
+    retry does, once the device confirms."""
+    handler = _json_server([(423, b"{}"), (503, b"{}"), GOOD_STOP])
+    with FakeServer(handler) as srv:
+        phases = PhasedRun(PhasePlan(preflight_s=0.5, load_s=0.5, recovery_s=1.5,
+                                     reserve_s=1.0, drain_s=0.5, op_s=0.5))
+        heap = iso.HeapWindow(srv.addr[0], "x", srv.addr[1], False)
+        heap.state = "started"
+        heap.stop(phases.recovery(None))
+        assert heap.pending and "unresolved" in heap.problem and "423" in heap.problem
+        iso._cleanup(phases, heap)
+        assert handler.seen == [423, 503, 200]
+        assert not heap.pending and heap.problem is None
+        assert heap.failed_attempts == ["stop answered 423", "stop answered 503"]
+        assert_clean(*phases.runs)
+        assert phases.elapsed() <= phases.plan.total_s
+
+
+def test_heap_window_unconfirmed_after_the_reserve_is_unresolved():
+    handler = _json_server([(423, b"{}")])
+    with FakeServer(handler) as srv:
+        phases = PhasedRun(PhasePlan(preflight_s=0.5, load_s=0.5, recovery_s=1.5,
+                                     reserve_s=1.0, drain_s=0.5, op_s=0.5))
+        heap = iso.HeapWindow(srv.addr[0], "x", srv.addr[1], False)
+        heap.state = "started"
+        heap.stop(phases.recovery(None))
+        iso._cleanup(phases, heap)
+        assert handler.seen == [423] * (1 + iso.STOP_ATTEMPTS)
+        assert heap.pending
+        assert heap.problem.startswith("heap-window cleanup unresolved")
+        assert heap.problem.count("stop answered 423") == 1 + iso.STOP_ATTEMPTS
+        assert_clean(*phases.runs)
+
+
+def test_cleanup_failure_is_noted_on_the_original_failure(monkeypatch):
+    """A failure before recovery keeps its own message, with the unresolved
+    cleanup added as a note."""
+    monkeypatch.setattr(iso, "IN_CI", False)
+    handler = _json_server([(200, b"{}"), (423, b"{}")])
+
+    class Boom(Exception):
+        pass
+
+    with FakeServer(handler) as srv:
+        phases = PhasedRun(PhasePlan(preflight_s=0.5, load_s=0.5, recovery_s=1.5,
+                                     reserve_s=1.0, drain_s=0.5, op_s=0.5))
+        heap = iso.HeapWindow(srv.addr[0], "x", srv.addr[1], False)
+        with pytest.raises(Boom) as info:
+            try:
+                assert heap.start(phases.preflight()) is None
+                raise Boom("load failed")
+            except BaseException as exc:
+                iso._cleanup_after_failure(exc, phases, heap)
+                raise
+        assert str(info.value) == "load failed"
+        assert any("cleanup unresolved" in n for n in info.value.__notes__)
+        assert_clean(*phases.runs)
+
+
+def test_reserve_ends_before_the_total():
+    phases = PhasedRun(PhasePlan(preflight_s=0.5, load_s=0.5, recovery_s=1.5, reserve_s=1.0,
+                                 drain_s=0.5, op_s=0.5))
+    reserve = phases.reserve()
+    assert reserve.budget.deadline <= phases.t0 + phases.plan.total_s - 0.1 + 1e-9
