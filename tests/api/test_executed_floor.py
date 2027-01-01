@@ -242,3 +242,53 @@ def test_every_skip_message_in_the_tree_is_classified():
         "(the case genuinely does not apply) in .github/scripts/check_test_floor.py:\n  "
         + "\n  ".join(unclassified)
     )
+
+
+# ---- --require-passed (#466) ------------------------------------------------
+
+_ISO = "test_tls_socket_isolation::test_failed_tls_handshakes_do_not_cross_connections"
+
+
+def _write_cases(path: Path, case_xml: str, *, tests: int = 400, skipped: int = 0, failures: int = 0):
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?><testsuites>'
+        f'<testsuite name="pytest" tests="{tests}" failures="{failures}" errors="0" skipped="{skipped}">'
+        f"{case_xml}</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+
+
+_CASE = ('<testcase classname="tests.api.test_tls_socket_isolation" '
+         'name="test_failed_tls_handshakes_do_not_cross_connections">{}</testcase>')
+
+
+@pytest.mark.parametrize("inner,skipped,failures,expected", [
+    ("", 0, 0, 0),
+    ('<skipped message="opt-in stress test: x"/>', 1, 0, 1),
+    ('<failure message="boom"/>', 0, 1, 1),
+])
+def test_require_passed(tmp_path, inner, skipped, failures, expected):
+    xml = tmp_path / "api.xml"
+    _write_cases(xml, _CASE.format(inner), skipped=skipped, failures=failures)
+    floors = tmp_path / "floors.json"
+    floors.write_text(json.dumps({"api": 1}), encoding="utf-8")
+    assert mod.main([f"api={xml}", "--floors", str(floors),
+                     "--require-passed", f"api={_ISO}"]) == expected
+
+
+def test_require_passed_missing_test_fails(tmp_path):
+    xml = tmp_path / "api.xml"
+    _write_cases(xml, '<testcase classname="tests.api.other" name="test_x"/>')
+    floors = tmp_path / "floors.json"
+    floors.write_text(json.dumps({"api": 1}), encoding="utf-8")
+    assert mod.main([f"api={xml}", "--floors", str(floors),
+                     "--require-passed", f"api={_ISO}"]) == 1
+    assert mod.main([f"api={xml}", "--floors", str(floors),
+                     "--require-passed", f"ui={_ISO}"]) == 1
+
+
+def test_workflow_requires_the_isolation_test():
+    """The full HTTPS API job must show the #466 isolation test passed, not
+    merely that it didn't fail."""
+    text = WORKFLOW.read_text(encoding="utf-8", errors="replace")
+    assert f"--require-passed api={_ISO}" in text

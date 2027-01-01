@@ -35,21 +35,53 @@ Both are upstream on esp-idf `master` and are not on `release/v6.1`:
      socket when `open_fn` fails (`close_fn` if set, else the server).
 
 Resulting ownership: each failure path closes the accepted descriptor exactly
-once; on success the session owns it. `main/tests/test_httpd_fd_ownership.cpp`
-pins this against both this copy and the stock v6.1 sources.
+once; on success the session owns it. `main/tests/httpd_fd/test_httpd_fd_ownership.c`
+pins this: the native build (`main/tests/CMakeLists.txt`, no IDF needed)
+compiles it twice, against this copy (`test_httpd_fd_ownership`) and against
+the stock v6.1 sources in `main/tests/fixtures/idf_v6_1_httpd/`
+(`test_httpd_fd_ownership_stock`, which shows the double close). That CMake
+file also checks each fixture file against `idf_v6_1_manifest.txt`.
 
-## Updating to a new IDF
+## When the guard runs
 
-1. If the new IDF has both commits, delete this directory and
-   `main/tests/fixtures/idf_v6_1_httpd/`, and drop the ownership test's stock
-   build.
-2. Otherwise copy the new IDF's `components/esp_http_server` over this
-   directory (without `test_apps/`), keeping `README.md`,
-   `idf_esp_http_server_guard.cmake` and `idf_v6_1_manifest.txt`, re-apply the
-   changes above (search for `Arctic`) and re-add the guard `include()` at the
-   end of `CMakeLists.txt`.
-3. Print the new hash and manifest, and paste them into
-   `ARCTIC_ESP_HTTP_SERVER_BASE_SHA256` and `idf_v6_1_manifest.txt`:
-   `cmake -DIDF_PATH=<idf> -DARCTIC_PRINT_HASH=1 -P idf_esp_http_server_guard.cmake`
-4. Run `idf.py reconfigure` in existing build directories, then the host
-   tests (`main/tests`).
+- At configure time (`idf.py build` in a new build directory, `idf.py
+  reconfigure`), from `CMakeLists.txt`.
+- On every build, before this component compiles: the
+  `arctic_esp_http_server_guard` target runs the same script, so a build
+  directory configured before IDF's files changed still fails.
+
+`ARCTIC_PRINT_HASH` only works when you run the script yourself with `-P`;
+builds never pass it. Before printing anything, the script checks that
+`idf_v6_1_manifest.txt` still matches `ARCTIC_ESP_HTTP_SERVER_BASE_SHA256`,
+so keep the two in step (they are, unless one was edited by hand).
+
+## Updating to a new IDF (it still lacks the fix)
+
+1. Copy the new IDF's `components/esp_http_server` over this directory,
+   without `test_apps/`, keeping `README.md`, `idf_esp_http_server_guard.cmake`
+   and `idf_v6_1_manifest.txt`. Re-apply the changes above (search the old
+   copy for `Arctic`) and the guard block at the end of `CMakeLists.txt`.
+2. Print the new IDF's hash and manifest (this works because the old
+   manifest and pin still match each other):
+   `cmake -DIDF_PATH=<new idf> -DARCTIC_PRINT_HASH=1 -P components/esp_http_server/idf_esp_http_server_guard.cmake`
+   The first line is the hash; the rest is the manifest. Put the hash in
+   `ARCTIC_ESP_HTTP_SERVER_BASE_SHA256` and the rest, one `path:sha256` per
+   line, in `idf_v6_1_manifest.txt`, in the same commit.
+3. Copy the same six stock files from the new IDF into
+   `main/tests/fixtures/idf_v6_1_httpd/` (the list is `HTTPD_FIXTURE_FILES` in
+   `main/tests/CMakeLists.txt`); the native build fails until they match the
+   new manifest. If the new stock code no longer double-closes, the stock
+   test's expectations (`FDT_STOCK_BASELINE` in the test) need updating too.
+4. Run the native tests (`cmake -S main/tests ...`, see the repo's skill or
+   CI's main-native-tests job) and a firmware build.
+
+## Removing it (the IDF in use has both commits)
+
+1. Delete this directory.
+2. In `main/tests/CMakeLists.txt`, delete the "esp_http_server fd ownership
+   (#466)" block (from `set(HTTPD_VENDORED ...)` to the
+   `target_compile_definitions(test_httpd_fd_ownership_stock ...)` line), and
+   delete `main/tests/httpd_fd/` and `main/tests/fixtures/idf_v6_1_httpd/`.
+   The native build references all of these, so remove them together.
+3. Run `idf.py reconfigure` in existing build directories (so they pick up
+   IDF's own component again), then the native tests and a firmware build.

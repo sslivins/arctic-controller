@@ -12,7 +12,9 @@
 #
 # `cmake -DIDF_PATH=<idf> -DARCTIC_PRINT_HASH=1 -P idf_esp_http_server_guard.cmake`
 # prints the hash and the per-file manifest. ARCTIC_PRINT_HASH is honoured only
-# in that script mode: when a build includes this file the check always runs.
+# in that script mode: when a build includes this file the check always runs,
+# and the build-time target in CMakeLists.txt runs it with -P but never passes
+# the flag, so it checks too.
 set(ARCTIC_ESP_HTTP_SERVER_BASE_SHA256
     "68b89fce3527c942644b4db5f75afc97f7a63be4385185163b9b4e5ea5295be7")
 

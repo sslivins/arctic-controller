@@ -15,7 +15,17 @@ idf_component_register(SRCS "src/httpd_main.c"
                     REQUIRES ${requires}
                     PRIV_REQUIRES ${priv_req})
 
-# Arctic: guard against building this v6.1 copy against a different IDF.
+# Arctic: guard against building this v6.1 copy against a different IDF. The
+# include checks at configure time; the target re-runs the same check before
+# this component compiles on every build, so a build directory configured
+# before IDF's files changed (an in-place IDF update, a new espressif/idf
+# image over an old build dir) can't compile against stale sources either.
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     include(${CMAKE_CURRENT_LIST_DIR}/idf_esp_http_server_guard.cmake)
+    add_custom_target(arctic_esp_http_server_guard
+        COMMAND ${CMAKE_COMMAND} -DIDF_PATH=${IDF_PATH}
+                -P ${CMAKE_CURRENT_LIST_DIR}/idf_esp_http_server_guard.cmake
+        COMMENT "Checking IDF's esp_http_server against the v6.1 copy it overrides"
+        VERBATIM)
+    add_dependencies(${COMPONENT_LIB} arctic_esp_http_server_guard)
 endif()

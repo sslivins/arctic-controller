@@ -1969,6 +1969,10 @@ jobs:
         # OTA rollback tests that need a serial harness (#217 T05/T06) and the
         # unmapped aux-heater reading -- so that real debts stay visible instead
         # of blending into the permanent-by-design pile. See issue #217 (T19).
+        #
+        # --require-passed names tests that must have run and passed in the
+        # full suite (a skip fails too): the #466 socket-isolation test, which
+        # only runs in HTTPS mode here.
         run: |
           set -euo pipefail
           python3 .github/scripts/check_test_floor.py \
@@ -1979,6 +1983,7 @@ jobs:
             wifi=wifi-test-results.xml \
             --floors tests/executed_floor.json \
             --enforce-infra-skips \
+            --require-passed api=test_tls_socket_isolation::test_failed_tls_handshakes_do_not_cross_connections \
             --report executed-floor-report.json
 
       - name: Upload JUnit results

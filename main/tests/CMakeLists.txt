@@ -373,8 +373,15 @@ add_test(NAME register_catalog COMMAND test_register_catalog)
 set(HTTPD_VENDORED ${CMAKE_CURRENT_SOURCE_DIR}/../../components/esp_http_server)
 set(HTTPD_STOCK ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/idf_v6_1_httpd)
 file(STRINGS ${HTTPD_VENDORED}/idf_v6_1_manifest.txt HTTPD_MANIFEST)
-foreach(rel include/esp_http_server.h src/esp_httpd_priv.h src/httpd_main.c
-            src/httpd_sess.c src/port/esp32/osal.h src/util/ctrl_sock.h)
+set(HTTPD_FIXTURE_FILES include/esp_http_server.h src/esp_httpd_priv.h src/httpd_main.c
+                        src/httpd_sess.c src/port/esp32/osal.h src/util/ctrl_sock.h)
+# Re-run this check when the manifest or a fixture file changes.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${HTTPD_VENDORED}/idf_v6_1_manifest.txt)
+foreach(rel IN LISTS HTTPD_FIXTURE_FILES)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${HTTPD_STOCK}/${rel})
+endforeach()
+foreach(rel IN LISTS HTTPD_FIXTURE_FILES)
   file(READ ${HTTPD_STOCK}/${rel} content HEX)
   string(REPLACE "0d0a" "0a" content "${content}")
   string(SHA256 h "${content}")
