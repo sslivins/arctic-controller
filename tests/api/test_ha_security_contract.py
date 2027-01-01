@@ -165,10 +165,21 @@ def test_credential_change_without_a_session_requires_a_one_time_code() -> None:
     handler = handler[: handler.index("\n}\n")]
 
     assert "const bool has_session = check_web_auth(req);" in handler
-    assert (
-        "if (auth_mgr_credentials_change_required() || !has_session) {"
-        in handler
-    )
+    # The code gate is a pure OR of the conditions that demand a code. Extra
+    # OR terms only ever demand the code in more cases (#461 adds "settings
+    # not loaded"); an && or a negation around the chain could weaken it, so
+    # neither is allowed.
+    start = handler.index("if (auth_mgr_credentials_change_required()")
+    cond = handler[start + len("if ("): handler.index(") {", start)]
+    terms = [" ".join(t.split()) for t in cond.split("||")]
+    assert "&&" not in cond and "?" not in cond, cond
+    assert terms[0] == "auth_mgr_credentials_change_required()", terms
+    assert "!has_session" in terms, terms
+    assert "nvs_guard_mode() == NVS_STORE_DEGRADED" in terms, terms
+    assert all(t.count("(") == t.count(")") for t in terms), terms
+    # The first statement inside the gate refuses a request with no code.
+    body = handler[handler.index(") {", start):]
+    assert body.index("One-time code required") < body.index("}")
     assert "setup_pairing_authorize(code)" in handler
     # The code must be verified before the credentials are written, not after.
     assert handler.index("setup_pairing_authorize(code)") < handler.index(
