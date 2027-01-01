@@ -287,55 +287,18 @@ def dashboard_page(page: Page, base_url: str, request) -> Page:
     """
     _ensure_auth_disabled(base_url)
 
-    # Track the first load, so a stall can name the request that never came
-    # back and a page error is never retried away.
-    pending: dict = {}
-    page_errors: list = []
-    on_request = lambda r: pending.__setitem__(id(r), r.url)
-    on_done = lambda r: pending.pop(id(r), None)
-    on_error = lambda e: page_errors.append(str(e))
-    page.on("request", on_request)
-    page.on("requestfinished", on_done)
-    page.on("requestfailed", on_done)
-    page.on("pageerror", on_error)
-
     watch = NetworkWatch(urlparse(base_url).hostname)
     try:
         with watch:
             _load_dashboard(page, base_url)
         return page
-    except PlaywrightError as first:
+    except PlaywrightError:
         if not watch.saw_outage:
             if not watch.available:
                 print("net_watch: 'ping' unavailable, so a network outage "
                       "can't be told apart from a dashboard failure")
-            stalled = sorted(urlparse(u).path for u in pending.values())
-            # A response lost in the device's Wi-Fi path (the controller
-            # logs "ping_sock: send error" when its transmit fails) is resent
-            # only after lwIP's retransmit timeout: ~3 s, then doubling. The
-            # runner's pings can still all be answered, yet the shell misses
-            # the 10 s wait. Reload once, only for that shape: the shell
-            # never drew, the page threw nothing, the device kept answering
-            # and a request was still outstanding. A broken page fails the
-            # second load too.
-            if (page_errors or not stalled or not watch.available
-                    or "rail, .login-card" not in str(first)):
-                raise
-            _report_network_outage(
-                request.node.nodeid,
-                f"the dashboard shell did not draw within 10 s while "
-                f"{watch.host} answered {watch.sent - watch.missed} of "
-                f"{watch.sent} pings; still waiting for {', '.join(stalled)}. "
-                f"Reloaded once. Check the controller serial log for "
-                f"'ping_sock: send error' (device transmit failure).")
-            _load_dashboard(page, base_url)
-            return page
+            raise
         first_error_missed, first_error_sent = watch.missed, watch.sent
-    finally:
-        page.remove_listener("request", on_request)
-        page.remove_listener("requestfinished", on_done)
-        page.remove_listener("requestfailed", on_done)
-        page.remove_listener("pageerror", on_error)
 
     host = watch.host
     waited = wait_until_reachable(host, timeout_s=60)
