@@ -17,7 +17,7 @@
 # existing stub over weakening a source's dependencies to suit the host build.
 
 cmake_minimum_required(VERSION 3.16)
-project(arctic_main_host_tests CXX)
+project(arctic_main_host_tests C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -361,3 +361,40 @@ add_test(NAME fc_transport COMMAND test_fc_transport)
 add_executable(test_register_catalog test_register_catalog.cpp)
 target_link_libraries(test_register_catalog PRIVATE arctic_main_host)
 add_test(NAME register_catalog COMMAND test_register_catalog)
+
+# esp_http_server fd ownership (#466). The test #includes the real httpd_sess.c
+# and httpd_main.c, compiled as C, and drives httpd_accept_conn() with fake
+# sockets. One build uses the vendored fix in components/esp_http_server and
+# must close each failed accept exactly once. The other uses stock ESP-IDF v6.1
+# (fixtures/idf_v6_1_httpd) and asserts the stock behaviour, double close
+# included, so the harness is shown to detect the bug; run
+# `test_httpd_fd_ownership_stock --contract` to see the fixed contract fail there.
+# The fixture must match the stock sources the override's guard is pinned to.
+set(HTTPD_VENDORED ${CMAKE_CURRENT_SOURCE_DIR}/../../components/esp_http_server)
+set(HTTPD_STOCK ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/idf_v6_1_httpd)
+file(STRINGS ${HTTPD_VENDORED}/idf_v6_1_manifest.txt HTTPD_MANIFEST)
+foreach(rel include/esp_http_server.h src/esp_httpd_priv.h src/httpd_main.c
+            src/httpd_sess.c src/port/esp32/osal.h src/util/ctrl_sock.h)
+  file(READ ${HTTPD_STOCK}/${rel} content HEX)
+  string(REPLACE "0d0a" "0a" content "${content}")
+  string(SHA256 h "${content}")
+  list(FIND HTTPD_MANIFEST "${rel}:${h}" found)
+  if(found EQUAL -1)
+    message(FATAL_ERROR "fixtures/idf_v6_1_httpd/${rel} isn't the stock ESP-IDF v6.1 file "
+                        "listed in components/esp_http_server/idf_v6_1_manifest.txt")
+  endif()
+endforeach()
+
+function(add_httpd_fd_test name root)
+  add_executable(${name} httpd_fd/test_httpd_fd_ownership.c)
+  target_include_directories(${name} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/httpd_fd/stubs
+    ${root}/include ${root}/src ${root}/src/port/esp32 ${root}/src/util)
+  set_target_properties(${name} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
+  target_compile_options(${name} PRIVATE -Wall -Wno-unused-function -Wno-unused-variable
+                         -Wno-unused-but-set-variable)
+  add_test(NAME ${name} COMMAND ${name})
+endfunction()
+add_httpd_fd_test(test_httpd_fd_ownership ${HTTPD_VENDORED})
+add_httpd_fd_test(test_httpd_fd_ownership_stock ${HTTPD_STOCK})
+target_compile_definitions(test_httpd_fd_ownership_stock PRIVATE FDT_STOCK_BASELINE=1)
