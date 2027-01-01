@@ -758,16 +758,38 @@ def test_heap_window_stop_reports_only_the_whitelisted_fields():
     b'{"window":"running","internal_min":1,"internal_free":1,"internal_largest":1}',
     b'{"window":"stopped","internal_min":1}',
     b'SECRETxPAYLOAD',
+    b'',
 ])
-def test_heap_window_invalid_fields_are_a_problem_not_a_result(body):
+def test_heap_window_malformed_200_is_not_a_confirmation(body):
+    """A 200 whose body doesn't confirm the window ended leaves it pending
+    (retried like a rejection), with no payload in the report."""
     with FakeServer(_json_server([(200, body)])) as srv:
         run = LoadRun(Budget(5.0, op_s=1.0))
         heap = iso.HeapWindow(srv.addr[0], "x", srv.addr[1], False)
         heap.state = "started"
         heap.stop(run)
-        assert heap.result is None and "without valid heap fields" in heap.problem
+        assert heap.pending and heap.state == "started" and heap.result is None
+        assert "unresolved" in heap.problem and "200 without a confirmation" in heap.problem
         assert "SECRET" not in heap.problem
         run.halt()
+
+
+def test_heap_window_malformed_200_is_retried_until_confirmed():
+    handler = _json_server([(200, b'{"window":"running"}'), (200, b"not json"), GOOD_STOP])
+    with FakeServer(handler) as srv:
+        phases = PhasedRun(PhasePlan(preflight_s=0.5, load_s=0.5, recovery_s=1.5,
+                                     reserve_s=1.0, drain_s=0.5, op_s=0.5))
+        heap = iso.HeapWindow(srv.addr[0], "x", srv.addr[1], False)
+        heap.state = "started"
+        heap.stop(phases.recovery(None))
+        assert heap.pending
+        iso._cleanup(phases, heap)
+        assert handler.seen == [200, 200, 200]
+        assert not heap.pending and heap.problem is None
+        assert heap.result["internal_min"] == 150000
+        assert len(heap.failed_attempts) == 2
+        assert all("200 without a confirmation" in a for a in heap.failed_attempts)
+        assert_clean(*phases.runs)
 
 
 def test_heap_window_rejected_stop_stays_pending_and_the_reserve_retries():

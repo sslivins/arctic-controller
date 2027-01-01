@@ -71,6 +71,7 @@ from tls_isolation_load import (
     Stopped,
     alert_probe,
     check_health,
+    describe,
     health_churn,
     http_get,
     http_request,
@@ -138,8 +139,9 @@ class HeapWindow:
     state: off, started, ambiguous (a start that may have taken effect),
     stopped (the device confirmed the window ended), or incomplete
     (firmware without the endpoint). Only a confirmation clears a pending
-    window: a 200 with the window's numbers, or a 409 (no window running).
-    Anything else (a 423, a 5xx, an error) leaves it pending for a retry."""
+    window: a 200 whose body says window "stopped" with the window's
+    numbers, or a 409 (no window running). Anything else (a malformed or
+    unconfirmed 200, a 423, a 5xx, an error) leaves it pending for a retry."""
 
     def __init__(self, ip, host, port, https):
         self.target = (ip, port)
@@ -196,11 +198,16 @@ class HeapWindow:
             self.failed_attempts.append(f"stop failed: {type(exc).__name__}: {exc}")
             return
         if status == 200:
-            # The stop handler ends the monitor before it answers.
+            # Only a body that says the window ended (window == "stopped"
+            # plus valid heap fields) confirms it. A malformed or
+            # unconfirmed 200 leaves it pending for a retry, like a rejection.
+            fields = heap_fields(body)
+            if fields is None:
+                self.failed_attempts.append(
+                    f"stop answered 200 without a confirmation ({describe(body)})")
+                return
             self.state = "stopped"
-            self.result = heap_fields(body)
-            if self.result is None:
-                self.problems.append("heap-window stop answered 200 without valid heap fields")
+            self.result = fields
         elif status == 409:
             # The device says no window is running: it has ended.
             if self.state == "started":
