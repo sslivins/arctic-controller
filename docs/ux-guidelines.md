@@ -47,6 +47,10 @@ rather than matching the surrounding legacy layout.
 - **Button labels are never clipped.** A button grows, or its label
   wraps, to fit the longest language (FR and ES run longer). Check every
   dialog button in all three languages.
+- **A dialog never runs off the screen.** When its content in the
+  longest language is taller than the window (720 × 1280 touch screen,
+  or the browser viewport), the dialog body scrolls, opens at the title,
+  and its buttons stay reachable. Check the longest state in FR and ES.
 - **Touch targets are at least 60 px tall on the touch screen.**
 - **Web touch targets are at least 44 CSS px** (buttons, icon buttons,
   inputs) in `pointer: coarse` layouts, the same size used across the
@@ -155,6 +159,10 @@ rather than matching the surrounding legacy layout.
   never hard-code colours.
 - **Amber warnings on the web use an amber border, tint and icon with
   normal text colour.** Amber text on the light theme fails contrast.
+- **Red is for a fault or something already lost; amber is for a
+  caution.** A notice that says "be careful before you do this" is
+  amber, even when the risk is serious. Notices that caution about the
+  same action use the same colour.
 - **Touch screen**: `UI_COLOR_*` in `main/ui_common.h`. Use these
   constants; never call `lv_color_hex` inline in a screen.
 - **Severity colours** (success, warning, error) mean the same thing on
