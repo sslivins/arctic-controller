@@ -5585,13 +5585,21 @@
     // controller's side; lwIP resends it only after its retransmit timeout
     // (~3 s, doubling), which would leave the page blank. Give up after 4 s,
     // closing that connection, and ask again on a fresh one. Only network
-    // errors and timeouts are retried; an HTTP or JSON error is not.
+    // errors and timeouts are retried; an HTTP or JSON error is not. A
+    // non-2xx answer is rejected before its body is read (no retry), so an
+    // error body is never taken for auth state.
     async function fetchAuthStatus(attempts = 3, timeoutMs = 4000) {
       for (let attempt = 1; ; attempt++) {
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), timeoutMs);
         try {
           const response = await fetch("/api/auth/status", { signal: ctl.signal });
+          if (!response.ok) {
+            response.body?.cancel().catch(() => {});
+            const error = new Error(`HTTP ${response.status}`);
+            error.status = response.status;
+            throw error;
+          }
           return await response.json();
         } catch (error) {
           const network = error?.name === "AbortError" || error instanceof TypeError;
@@ -5636,7 +5644,8 @@
         }
       } catch (error) {
         state.auth.checked = true;
-        toast(`Controller unavailable: ${error.message}`, "bad");
+        // 401 means "not signed in": the login card, as before, no toast.
+        if (error.status !== 401) toast(`Controller unavailable: ${error.message}`, "bad");
       }
       if (state.route === "events" && document.activeElement?.id === "event-search") refreshEventResults();
       else render();
