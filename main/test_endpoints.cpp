@@ -4166,11 +4166,20 @@ static esp_err_t nvs_rescue_boot_post_handler(httpd_req_t* req)
     const bool ui_variant = vlen > 3 && strcmp(v->valuestring + vlen - 3, "_ui") == 0;
     const bool bad_fault = (f != nullptr && fault == NVS_GUARD_TEST_FAULT_NONE && !fail_task) ||
                            (fault != NVS_GUARD_TEST_FAULT_NONE && !ui_variant);
-    const bool armed = !bad_fault && cJSON_IsString(v) && nvs_guard_test_arm(v->valuestring, fault);
+    // Optional "auth_setup": "factory" | "incomplete" fakes the sign-in setup
+    // state for that boot only (the backup export's guard sees it).
+    const cJSON* a = root ? cJSON_GetObjectItem(root, "auth_setup") : nullptr;
+    const char* as = cJSON_IsString(a) ? a->valuestring : "";
+    const uint32_t auth_setup = strcmp(as, "factory") == 0      ? NVS_GUARD_TEST_AUTH_FACTORY
+                                : strcmp(as, "incomplete") == 0 ? NVS_GUARD_TEST_AUTH_INCOMPLETE
+                                                                : NVS_GUARD_TEST_AUTH_REAL;
+    const bool bad_auth = a != nullptr && auth_setup == NVS_GUARD_TEST_AUTH_REAL;
+    const bool armed = !bad_fault && !bad_auth && cJSON_IsString(v) &&
+                       nvs_guard_test_arm(v->valuestring, fault, auth_setup);
     cJSON_Delete(root);
     if (!armed) {
         send_json_error(req, "400 Bad Request",
-                        "variant must be ram, ram_lost, new_version, no_store, no_store_nonet, defaults_ui, no_store_ui or new_version_ui; fault, if given, reject, unmount or restart_task (reject and unmount need a *_ui variant)");
+                        "variant must be ram, ram_lost, new_version, no_store, no_store_nonet, defaults_ui, no_store_ui or new_version_ui; fault, if given, reject, unmount or restart_task (reject and unmount need a *_ui variant); auth_setup, if given, factory or incomplete");
         return ESP_OK;
     }
     // Schedule the restart before answering: if it can't be scheduled, the arm
@@ -4212,6 +4221,14 @@ static esp_err_t nvs_rescue_report_get_handler(httpd_req_t* req)
     cJSON_AddStringToObject(root, "mode_now", nvs_guard_mode_key(nvs_guard_mode()));
     const char* fixture = nvs_guard_fixture();
     if (fixture) cJSON_AddStringToObject(root, "fixture_now", fixture);
+    {
+        const uint32_t fake = nvs_guard_test_auth_setup();
+        cJSON_AddStringToObject(root, "auth_setup_now",
+                                fake == NVS_GUARD_TEST_AUTH_FACTORY      ? "factory"
+                                : fake == NVS_GUARD_TEST_AUTH_INCOMPLETE ? "incomplete"
+                                                                         : "real");
+        cJSON_AddBoolToObject(root, "setup_complete_now", auth_mgr_setup_complete());
+    }
     // The snapshot GET /api/diagnostics/nvs-image serves this boot. For the
     // ram/new_version fixtures it is the damaged copy, so it differs from the
     // live partition's SHA, which must stay unchanged before and after.

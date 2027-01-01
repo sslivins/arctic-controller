@@ -43,7 +43,10 @@ In `ram` and `degraded` modes:
   without clearing anything. Other NVS writers write to the RAM store only.
 
 An admin can download the boot-time snapshot as a backup from
-`GET /api/diagnostics/nvs-image`. It needs a completed admin session. The
+`GET /api/diagnostics/nvs-image`. It needs a completed admin session: a
+valid web session cookie, and `auth_mgr_setup_complete()` (a password is set
+and it isn't the factory one). The API key and HA tokens are refused, and
+with no boot snapshot (normal `flash` mode) the answer is 404. The
 "Settings backup downloaded" event is recorded only after the last chunk is
 sent, from a short-lived internal-stack task (`nvs_bk_evt`), never from the
 PSRAM-stack `slow_req` worker; an aborted transfer records nothing. The
@@ -63,7 +66,10 @@ IDF's own data-CRC checks run:
   namespace and key bytes look plausible: the header CRC covers them. A run
   of such entries (a header and its data entries) counts once.
 
-`scan_complete` is false if the scan was cut short (out of memory); the count
+`scan_ran` is true only in RAM mode, the one mode that scans. Defaults and
+no-store boots never scan, even when they keep a boot snapshot, so they
+report `scan_ran: false` and omit `scan_complete` (the counts are then 0 and
+mean nothing). `scan_complete` is false if the scan was cut short (out of memory); the count
 is then not inflated, but neither side says "read correctly". The scan runs in
 bounded steps (one page, the sort, one blob-index candidate, or 32 settings),
 yields every 4 steps, and tries at most 8 index copies of one blob; its time
@@ -119,6 +125,11 @@ zero refusals.
 - **No repair yet.** Getting back to `flash` mode means rewriting flash.
   That's #461 stage 2: the repair, the dbglog journal and the destructive
   device test.
+- **lwIP start-up in no-store mode.** `main.cpp` handles an error returned
+  by `esp_netif_init()`, but IDF's `tcpip_init()` asserts (a panic, then a
+  restart) if it can't allocate its mailbox, so a heap allocation failure
+  that early in a no-store boot still restarts the unit. It needs both
+  conditions at once; avoiding it would mean patching IDF's tcpip.
 
 ## Root cause covered
 
@@ -170,6 +181,11 @@ target, at the victim-erase boundary.
     variant the request answers 400;
   - `defaults_ui`, `no_store_ui`, `new_version_ui`: the Defaults, no-store
     or newer-format Defaults screens over a RAM copy of the live settings, so the unit stays reachable for
-    screenshots.
+    screenshots;
+  - `"auth_setup"` (testfw only): `factory` or `incomplete` fakes, for that
+    boot only and in RTC memory, a factory sign-in or no password, as seen by
+    `auth_mgr_setup_complete()`. Sign-in and the API key still work, so the
+    export's setup denial can be tested with a real session without touching
+    NVS. `nvs-rescue-report` shows `auth_setup_now` and `setup_complete_now`.
   `GET /api/test/nvs-rescue-report` gives the live partition's SHA-256 at
   boot, the served snapshot's SHA-256 and the rescue measurements.

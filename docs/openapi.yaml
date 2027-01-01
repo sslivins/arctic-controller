@@ -7745,7 +7745,8 @@ components:
         firmware (`new_version`), any other mount error, and a RAM copy that
         couldn't be used. In `ram` and `degraded` the firmware never erases
         or writes the settings partition. The one exception is a factory
-        reset, which the owner asks for and which erases it.    NvsRecovery:
+        reset, which the owner asks for and which erases it.
+    NvsRecovery:
       type: object
       description: Settings-memory state (full form; `/api/auth/status` carries only `mode`).
       properties:
@@ -7776,6 +7777,7 @@ components:
             Settings in the boot copy that the RAM store doesn't serve as they
             were: `absent` + `possibly_replaced` + `unidentified`. 0 with
             `scan_complete` true means every setting loaded as its newest intact copy.
+            Meaningful only when `scan_ran` is true; 0 otherwise.
         absent:
           type: integer
           description: Settings in the boot copy that didn't load at all.
@@ -7790,11 +7792,18 @@ components:
             Damaged entries whose namespace or name can't be trusted (counted, not
             named). An entry whose header CRC fails is always unidentified, with
             the data entries that follow it counted once.
+        scan_ran:
+          type: boolean
+          description: |
+            True if the lost-settings scan of the boot copy ran. It runs only in
+            RAM mode; Defaults and no-store boots (even with a boot snapshot) never
+            scan, so they report false and omit `scan_complete`.
         scan_complete:
           type: boolean
           description: |
-            False if the scan of the boot copy was cut short (out of memory), so
-            `lost` may be too low. The device and web then never say "read correctly".
+            Present only when `scan_ran` is true. False if the scan of the boot
+            copy was cut short (out of memory), so `lost` may be too low. The
+            device and web say "read correctly" only when this is true.
         lost_names:
           type: array
           items: {type: string}

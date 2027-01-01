@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <atomic>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_wifi.h>
@@ -61,10 +62,11 @@ static void count_pcbs_on_tcpip(void* arg)
     xSemaphoreGive(w->done);
 }
 
-static volatile bool s_tcpip_ready = false;
+// Published by wifi_manager after esp_netif_init(), read from other tasks.
+static std::atomic<bool> s_tcpip_ready{false};
 
-void net_diag_set_tcpip_ready(void) { s_tcpip_ready = true; }
-bool net_diag_tcpip_ready(void) { return s_tcpip_ready; }
+void net_diag_set_tcpip_ready(void) { s_tcpip_ready.store(true, std::memory_order_release); }
+bool net_diag_tcpip_ready(void) { return s_tcpip_ready.load(std::memory_order_acquire); }
 
 static bool sample_pcbs(net_diag_t* out)
 {

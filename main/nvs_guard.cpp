@@ -83,7 +83,8 @@ struct State {
     uint32_t absent = 0;        // in the snapshot, not served by the RAM store
     uint32_t replaced = 0;      // served, but possibly an older value
     uint32_t unidentified = 0;  // damaged entries with no trustworthy name
-    bool scan_complete = true;
+    bool scan_ran = false;        // the lost-settings scan ran (RAM mode)
+    bool scan_complete = false;   // ...and finished
     uint32_t lost_names = 0;
     char lost_name[kMaxLostNames][kNameLen] = {};
     uint32_t dropped = 0;
@@ -457,6 +458,7 @@ void report_lost()
     scan_step(nullptr);  // the tail after the last step
     s.metrics.scan_us = us_since(t0);
     s.unidentified = st.unidentified;
+    s.scan_ran = true;
     s.scan_complete = st.complete;
     // An incomplete scan is reported as such (scan_complete), never as an
     // invented lost setting.
@@ -636,17 +638,19 @@ void handle_mount_failure(const esp_partition_t* part, esp_err_t err, bool have_
 // ---------------------------------------------------------------------------
 
 #ifdef CONFIG_TEST_ENDPOINTS
-constexpr uint32_t kArmMagic = 0x4e565331;    // "NVS1"
+constexpr uint32_t kArmMagic = 0x4e565332;    // "NVS2" (layout 2: auth_setup)
 constexpr uint32_t kReportMagic = 0x4e565353;  // "NVSS" (layout 2: scan metrics)
 
 struct Arm {
     uint32_t magic;
     char variant[16];
-    uint32_t fault;  // NVS_GUARD_TEST_FAULT_*
+    uint32_t fault;       // NVS_GUARD_TEST_FAULT_*
+    uint32_t auth_setup;  // NVS_GUARD_TEST_AUTH_*
     uint32_t check;
 };
 
-uint32_t s_fault = 0;  // this boot's injected fixture fault
+uint32_t s_fault = 0;       // this boot's injected fixture fault
+uint32_t s_auth_setup = 0;  // this boot's faked sign-in setup state
 
 RTC_NOINIT_ATTR Arm s_arm;
 RTC_NOINIT_ATTR nvs_guard_test_report_t s_report;
@@ -657,6 +661,7 @@ uint32_t arm_check(const Arm& a)
     uint32_t h = a.magic ^ 0x9e3779b9u;
     for (char c : a.variant) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
     h = (h ^ a.fault) * 16777619u;
+    h = (h ^ a.auth_setup) * 16777619u;
     return h;
 }
 
@@ -674,6 +679,7 @@ const char* take_arm()
         if (strncmp(s_arm.variant, k, sizeof(s_arm.variant)) == 0) v = k;
     }
     s_fault = v ? s_arm.fault : 0;
+    s_auth_setup = v ? s_arm.auth_setup : 0;
     memset(&s_arm, 0, sizeof(s_arm));  // one shot
     return v;
 }
@@ -904,7 +910,8 @@ extern "C" uint32_t nvs_guard_lost_count(void) { return s.lost; }
 extern "C" uint32_t nvs_guard_absent_count(void) { return s.absent; }
 extern "C" uint32_t nvs_guard_replaced_count(void) { return s.replaced; }
 extern "C" uint32_t nvs_guard_unidentified_count(void) { return s.unidentified; }
-extern "C" bool nvs_guard_scan_complete(void) { return s.scan_complete; }
+extern "C" bool nvs_guard_scan_ran(void) { return s.scan_ran; }
+extern "C" bool nvs_guard_scan_complete(void) { return s.scan_ran && s.scan_complete; }
 extern "C" uint32_t nvs_guard_lost_name_count(void) { return s.lost_names; }
 extern "C" const char* nvs_guard_lost_name(uint32_t i)
 {
@@ -949,9 +956,10 @@ extern "C" const char* nvs_guard_reason_key(nvs_guard_reason_t r)
 }
 
 #ifdef CONFIG_TEST_ENDPOINTS
-extern "C" bool nvs_guard_test_arm(const char* variant, uint32_t fault)
+extern "C" bool nvs_guard_test_arm(const char* variant, uint32_t fault, uint32_t auth_setup)
 {
     if (fault > NVS_GUARD_TEST_FAULT_UNMOUNT) return false;
+    if (auth_setup > NVS_GUARD_TEST_AUTH_INCOMPLETE) return false;
     if (variant == nullptr) return false;
     for (const char* k : kVariants) {
         if (strcmp(variant, k) == 0) {
@@ -959,6 +967,7 @@ extern "C" bool nvs_guard_test_arm(const char* variant, uint32_t fault)
             a.magic = kArmMagic;
             strncpy(a.variant, k, sizeof(a.variant) - 1);
             a.fault = fault;
+            a.auth_setup = auth_setup;
             a.check = arm_check(a);
             s_arm = a;
             s_report_magic = 0;
@@ -967,6 +976,8 @@ extern "C" bool nvs_guard_test_arm(const char* variant, uint32_t fault)
     }
     return false;
 }
+
+extern "C" uint32_t nvs_guard_test_auth_setup(void) { return s_auth_setup; }
 
 extern "C" void nvs_guard_test_disarm(void)
 {

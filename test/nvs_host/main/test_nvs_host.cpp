@@ -468,6 +468,15 @@ Verdict boot_rescue(const std::vector<uint8_t>& img, const Oracle& o, nvs_store_
     CHECK(nvs_guard_mode() == want_mode, "mode %s", nvs_guard_mode_key(nvs_guard_mode()));
     CHECK(nvs_guard_reason() == want_reason, "reason %s", nvs_guard_reason_key(nvs_guard_reason()));
     CHECK(!nvs_guard_persistent(), "rescue must not be persistent");
+    // Only a RAM rescue scans; Defaults (even with a snapshot) must never
+    // claim a completed scan (#461 review: scan_complete without a scan).
+    if (want_mode == NVS_STORE_RAM) {
+        CHECK(nvs_guard_scan_ran(), "RAM rescue did not scan");
+    } else {
+        CHECK(!nvs_guard_scan_ran() && !nvs_guard_scan_complete(),
+              "no scan ran, yet scan_ran %d scan_complete %d", nvs_guard_scan_ran(),
+              nvs_guard_scan_complete());
+    }
 
     // The export source is the flash as the failed mount left it (captured at
     // the boundary), and flash never changes after that.
@@ -633,6 +642,9 @@ void case_new_version()
     CHECK(nvs_raw::make_newer_version(img.data(), img.size()), "make newer");
     boot_rescue(img, o, NVS_STORE_DEGRADED, NVS_GUARD_REASON_NEW_VERSION);
     CHECK(nvs_guard_new_version(), "new_version flag");
+    CHECK(nvs_guard_snapshot(nullptr) != nullptr, "Defaults keeps a boot snapshot");
+    CHECK(!nvs_guard_scan_ran() && !nvs_guard_scan_complete() && nvs_guard_lost_count() == 0,
+          "Defaults with a snapshot must not report a completed scan");
     CHECK(nvs_guard_has_store(), "blank store");
     CHECK(read_flash() == img, "flash differs from the newer-format image");
     nvs_handle_t h;

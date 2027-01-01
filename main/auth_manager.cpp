@@ -16,6 +16,9 @@
 #include <stddef.h>
 #include <string.h>
 #include <time.h>
+#ifdef CONFIG_TEST_ENDPOINTS
+#include "nvs_guard.h"
+#endif
 
 static const char* TAG = "auth_mgr";
 
@@ -771,6 +774,19 @@ bool auth_mgr_credentials_change_required(void)
             state.password_hash, default_hash, sizeof(default_hash));
     mbedtls_platform_zeroize(default_hash, sizeof(default_hash));
     return factory_credentials;
+}
+
+bool auth_mgr_setup_complete(void)
+{
+    bool password_set = state.password_set;
+    bool factory = auth_mgr_credentials_change_required();
+#ifdef CONFIG_TEST_ENDPOINTS
+    // testfw fixture (RTC, one boot): fake the setup state without touching NVS.
+    const uint32_t fake = nvs_guard_test_auth_setup();
+    if (fake == NVS_GUARD_TEST_AUTH_FACTORY) factory = true;
+    if (fake == NVS_GUARD_TEST_AUTH_INCOMPLETE) password_set = false;
+#endif
+    return password_set && !factory;
 }
 
 const char* auth_mgr_get_username(void)

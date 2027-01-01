@@ -81,6 +81,12 @@ bool auth_mgr_set_credentials(const char* username, const char* password);
 bool auth_mgr_credentials_change_required(void);
 
 /**
+ * @brief True when web sign-in setup is complete: a password is set and it
+ * isn't the factory one. Gates the settings-backup export.
+ */
+bool auth_mgr_setup_complete(void);
+
+/**
  * @brief Get the current username
  * @return Username string (empty if not set)
  */

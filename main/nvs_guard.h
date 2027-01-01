@@ -88,7 +88,9 @@ uint32_t nvs_guard_lost_count(void);
 uint32_t nvs_guard_absent_count(void);
 uint32_t nvs_guard_replaced_count(void);
 uint32_t nvs_guard_unidentified_count(void);
-/** False if the lost-settings scan was cut short (a bound or an allocation failed). */
+/** True once the lost-settings scan has run (RAM mode only). */
+bool nvs_guard_scan_ran(void);
+/** True only if the scan ran and finished; false if it was cut short or never ran. */
 bool nvs_guard_scan_complete(void);
 /** Up to 8 names "namespace/key" (absent or replaced); index >= count returns NULL. */
 uint32_t nvs_guard_lost_name_count(void);
@@ -134,7 +136,19 @@ const char* nvs_guard_fixture(void);
  * "no_store_nonet" (as "no_store", and the network stack start-up is made to
  * fail). Returns false for an unknown variant.
  */
-bool nvs_guard_test_arm(const char* variant, uint32_t fault);
+bool nvs_guard_test_arm(const char* variant, uint32_t fault, uint32_t auth_setup);
+
+/**
+ * testfw: fake the web sign-in setup state for the armed boot only (RTC, never
+ * NVS; the next boot is real again). Only auth_mgr_setup_complete() sees it,
+ * so sign-in and the API key keep working while the backup export is denied.
+ */
+enum {
+    NVS_GUARD_TEST_AUTH_REAL = 0,
+    NVS_GUARD_TEST_AUTH_FACTORY = 1,     ///< as if the factory sign-in were still in place
+    NVS_GUARD_TEST_AUTH_INCOMPLETE = 2,  ///< as if no password had been set
+};
+uint32_t nvs_guard_test_auth_setup(void);
 
 /** testfw fault injection for nvs_guard_test_arm() (UI variants only). */
 enum {

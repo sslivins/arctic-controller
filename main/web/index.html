@@ -2165,7 +2165,7 @@
       const r = nvsRecovery();
       let line = SM_REASON[r.reason] || "Memory couldn't be read";
       if (nvsMode() === "ram" && r.lost > 0) line += r.lost === 1 ? ". 1 setting couldn't be loaded" : `. ${r.lost} settings couldn't be loaded`;
-      if (nvsMode() === "ram" && r.scan_complete === false) line += ". Not every setting could be checked";
+      if (nvsMode() === "ram" && r.scan_complete !== true) line += ". Not every setting could be checked";
       const groups = nvsMode() === "ram" ? (r.dropped_groups || []).map((g) => SM_GROUP[g]).filter(Boolean) : [];
       if (groups.length) line += `. Not loaded: ${groups.join(", ")}`;
       return line;
@@ -2173,7 +2173,7 @@
     function settingsMemoryBody() {
       if (nvsMode() === "ram") {
         const r = nvsRecovery();
-        const complete = !(r.lost > 0) && !(r.dropped_groups && r.dropped_groups.length) && r.scan_complete !== false;
+        const complete = !(r.lost > 0) && !(r.dropped_groups && r.dropped_groups.length) && r.scan_complete === true;
         const read = complete ? "Your settings were read correctly and the heat pump"
           : "Most of your settings were read, but some couldn't be (see Details). The heat pump";
         const backup = settingsBackupAvailable() ? " Download a settings backup first with the button below."

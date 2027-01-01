@@ -2768,7 +2768,10 @@ static void add_nvs_recovery(cJSON* parent, bool full)
     cJSON_AddNumberToObject(o, "absent", nvs_guard_absent_count());
     cJSON_AddNumberToObject(o, "possibly_replaced", nvs_guard_replaced_count());
     cJSON_AddNumberToObject(o, "unidentified", nvs_guard_unidentified_count());
-    cJSON_AddBoolToObject(o, "scan_complete", nvs_guard_scan_complete());
+    // scan_complete only for a scan that actually ran (RAM mode); Defaults
+    // and no-store boots never scan, so they report scan_ran false instead.
+    cJSON_AddBoolToObject(o, "scan_ran", nvs_guard_scan_ran());
+    if (nvs_guard_scan_ran()) cJSON_AddBoolToObject(o, "scan_complete", nvs_guard_scan_complete());
     cJSON* names = cJSON_AddArrayToObject(o, "lost_names");
     for (uint32_t i = 0; names && i < nvs_guard_lost_name_count(); ++i) {
         cJSON_AddItemToArray(names, cJSON_CreateString(nvs_guard_lost_name(i)));
@@ -9645,7 +9648,7 @@ static esp_err_t logs_coredump_get_handler(httpd_req_t* req)
 // clear, like every other admin response; see docs/openapi.yaml.
 static bool nvs_image_auth_ok(httpd_req_t* req)
 {
-    return !auth_mgr_credentials_change_required() && check_web_auth(req);
+    return auth_mgr_setup_complete() && check_web_auth(req);
 }
 
 static void nvs_image_filename(char* out, size_t n)
