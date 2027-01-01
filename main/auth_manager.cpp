@@ -778,8 +778,17 @@ bool auth_mgr_credentials_change_required(void)
 
 bool auth_mgr_setup_complete(void)
 {
+    // Fail closed: complete only once the comparison has actually run and
+    // shown the password isn't the factory one. A hash error denies
+    // (auth_mgr_credentials_change_required() would report "no change
+    // needed" on that error).
     bool password_set = state.password_set;
-    bool factory = auth_mgr_credentials_change_required();
+    bool factory = true;
+    uint8_t default_hash[32];
+    if (password_set && hash_password(AUTH_FACTORY_PASSWORD, default_hash)) {
+        factory = constant_time_equal(state.password_hash, default_hash, sizeof(default_hash));
+    }
+    mbedtls_platform_zeroize(default_hash, sizeof(default_hash));
 #ifdef CONFIG_TEST_ENDPOINTS
     // testfw fixture (RTC, one boot): fake the setup state without touching NVS.
     const uint32_t fake = nvs_guard_test_auth_setup();
