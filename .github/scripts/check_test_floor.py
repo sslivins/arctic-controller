@@ -123,6 +123,10 @@ BENIGN_SKIP_PATTERNS = [
     # desk unit only, and each module needs the matching marker-write build.
     r"resets the device; manual only",
     r"^write-(?:disabled|enabled) build: run ",
+    # tests/api/test_tls_socket_isolation.py loads the device for ~30 s, so
+    # outside CI it runs only when asked; in CI it always runs and
+    # --require-passed makes the gate insist that it passed.
+    r"^opt-in stress test: ",
 ]
 
 # Deliberate, tracked gaps: the test is skipped because the feature or the
@@ -176,7 +180,16 @@ class SuiteResult:
         self.skipped = 0
         self.failures = 0
         self.skip_messages: list[str] = []
+        self.outcomes: dict[tuple[str, str], str] = {}
         self.error: str | None = None
+
+    def outcome_of(self, module: str, test: str) -> str | None:
+        """'passed', 'skipped' or 'failed' for module::test (module matched
+        as the last component of the JUnit classname), or None if absent."""
+        for (classname, name), outcome in self.outcomes.items():
+            if name == test and (classname == module or classname.endswith("." + module)):
+                return outcome
+        return None
 
     @property
     def infra_skips(self) -> list[str]:
@@ -212,6 +225,13 @@ def parse_suite(name: str, path: Path) -> SuiteResult:
     for case in root.iter("testcase"):
         for skip in case.findall("skipped"):
             result.skip_messages.append(skip.get("message", "") or (skip.text or ""))
+        key = (case.get("classname", ""), case.get("name", ""))
+        if case.find("failure") is not None or case.find("error") is not None:
+            result.outcomes[key] = "failed"
+        elif case.find("skipped") is not None:
+            result.outcomes[key] = "skipped"
+        else:
+            result.outcomes[key] = "passed"
 
     result.executed = total - skipped
     result.skipped = skipped
@@ -229,7 +249,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Fail on infrastructure-class skips instead of only warning.",
     )
     ap.add_argument("--report", help="Write a JSON summary here.")
+    ap.add_argument(
+        "--require-passed",
+        action="append",
+        default=[],
+        metavar="SUITE=MODULE::TEST",
+        help="Fail unless this test ran and passed in SUITE (a skip or a "
+        "missing result fails too). Repeatable.",
+    )
     args = ap.parse_args(argv)
+
+    required: dict[str, list[tuple[str, str]]] = {}
+    for spec in args.require_passed:
+        suite, _, nodeid = spec.partition("=")
+        module, _, test = nodeid.partition("::")
+        if not (suite and module and test):
+            print(f"::error::malformed --require-passed {spec!r}, expected SUITE=MODULE::TEST")
+            return 1
+        required.setdefault(suite, []).append((module, test))
 
     floors_path = Path(args.floors)
     floors = json.loads(floors_path.read_text(encoding="utf-8")) if floors_path.exists() else {}
@@ -276,6 +313,16 @@ def main(argv: list[str] | None = None) -> int:
                 f"errors or a wholesale environment skip."
             )
 
+        for module, test in required.get(name, []):
+            outcome = res.outcome_of(module, test)
+            report[name].setdefault("required", {})[f"{module}::{test}"] = outcome
+            if outcome != "passed":
+                problems.append(
+                    f"{name}: required test {module}::{test} "
+                    f"{'is missing from the results' if outcome is None else outcome}; "
+                    f"it must run and pass in this job."
+                )
+
         if res.infra_skips:
             uniq = sorted(set(res.infra_skips))
             detail = "; ".join(uniq[:8])
@@ -291,6 +338,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"{name}: {len(res.unknown_skips)} unclassified skip(s): "
                 f"{'; '.join(uniq[:8])}"
             )
+
+    for suite in required:
+        if suite not in report:
+            problems.append(f"{suite}: required tests named but no results given for the suite")
 
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

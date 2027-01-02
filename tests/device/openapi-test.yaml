@@ -1415,3 +1415,55 @@ paths:
                 $ref: "#/components/schemas/Error"
         "423":
           $ref: "#/components/responses/Locked"
+
+  /api/test/heap-window:
+    post:
+      tags: [Mocking]
+      summary: Lowest free internal heap over a window (#466)
+      description: |
+        `action=start` begins ESP-IDF's local-minimum heap monitor (a second
+        start restarts the window). `action=stop` reports the lowest free
+        internal RAM since start, the current free size and the largest free
+        block, then ends the monitor. Load tests use it because the 30 s
+        net_diag snapshots can miss a short dip.
+      parameters:
+        - name: action
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [start, stop]
+      responses:
+        "200":
+          description: Window started or stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [window, internal_free]
+                properties:
+                  window:
+                    type: string
+                    enum: [started, stopped]
+                  internal_free:
+                    type: integer
+                  internal_min:
+                    type: integer
+                    description: Lowest free internal heap during the window (stop only)
+                  internal_largest:
+                    type: integer
+                    description: Largest free internal block now (stop only)
+        "400":
+          description: Missing or unknown action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: stop without a running window
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "423":
+          $ref: "#/components/responses/Locked"
